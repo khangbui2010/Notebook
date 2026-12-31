@@ -216,18 +216,21 @@ export function splitDocIntoA5Pages(
   try {
     let safetyCounter = 0;
     const MAX_SPLIT_PAGES = 300;
+    let finished = false;
 
     while (safetyCounter < MAX_SPLIT_PAGES) {
       safetyCounter += 1;
 
       if (!doesViewOverflow(view, maxHeight)) {
         result.push(view.state.doc.toJSON() as JSONContent);
+        finished = true;
         break;
       }
 
       const doc = view.state.doc;
       if (doc.content.size <= 2) {
         result.push(doc.toJSON() as JSONContent);
+        finished = true;
         break;
       }
 
@@ -288,6 +291,10 @@ export function splitDocIntoA5Pages(
         }),
       );
       hydrateMeasureMath(host.editorMount, lineSpacing);
+    }
+
+    if (!finished) {
+      result.push(view.state.doc.toJSON() as JSONContent);
     }
   } finally {
     view.destroy();

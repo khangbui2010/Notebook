@@ -1,3 +1,4 @@
+import {NOTEBOOK_FONTS} from '../editor/fonts';
 import type {
   NotebookLayoutMode,
   NotebookPresetMark,
@@ -19,6 +20,51 @@ const VALID_PRESET_MARK_TYPES = new Set([
   'highlight',
 ]);
 
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SAFE_RGB_COLOR_RE =
+  /^rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/;
+const SAFE_FONT_SIZE_RE = /^(\d{1,2}(?:\.\d{1,2})?)px$/;
+const UNSAFE_CSS_RE = /[;{}()<>\\/*]|url|expression|javascript/i;
+
+const ALLOWED_FONT_VALUES = new Set(
+  NOTEBOOK_FONTS.flatMap((f) => [
+    f.cssFamily.toLowerCase(),
+    f.label.toLowerCase(),
+    f.id.toLowerCase(),
+    f.id.replace(/-/g, ' ').toLowerCase(),
+    `"${f.label.toLowerCase()}"`,
+  ]),
+);
+
+function sanitizeCssColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (SAFE_HEX_COLOR_RE.test(trimmed) || SAFE_RGB_COLOR_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function sanitizeFontSize(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const match = raw.trim().match(SAFE_FONT_SIZE_RE);
+  if (!match) return undefined;
+  const parsed = Number.parseFloat(match[1]);
+  if (!Number.isFinite(parsed) || parsed < 12 || parsed > 48) return undefined;
+  return `${Math.round(parsed)}px`;
+}
+
+function sanitizeFontFamily(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 120) return undefined;
+  if (UNSAFE_CSS_RE.test(trimmed)) return undefined;
+  if (ALLOWED_FONT_VALUES.has(trimmed.toLowerCase())) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 function clampNumber(value: unknown, min: number, max: number): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   return Math.max(min, Math.min(max, value));
@@ -36,9 +82,18 @@ function sanitizePresetMarks(raw: unknown): NotebookPresetMark[] | null | undefi
     }
     const clean: NotebookPresetMark = {type: candidate.type};
     if (candidate.attrs && typeof candidate.attrs === 'object' && !Array.isArray(candidate.attrs)) {
+      const rawAttrs = candidate.attrs as Record<string, unknown>;
       const attrs: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(candidate.attrs)) {
-        if (v !== undefined) attrs[k] = v;
+      if (candidate.type === 'textStyle') {
+        const color = sanitizeCssColor(rawAttrs.color);
+        if (color) attrs.color = color;
+        const fontSize = sanitizeFontSize(rawAttrs.fontSize);
+        if (fontSize) attrs.fontSize = fontSize;
+        const fontFamily = sanitizeFontFamily(rawAttrs.fontFamily);
+        if (fontFamily) attrs.fontFamily = fontFamily;
+      } else if (candidate.type === 'highlight') {
+        const color = sanitizeCssColor(rawAttrs.color);
+        if (color) attrs.color = color;
       }
       if (Object.keys(attrs).length > 0) {
         clean.attrs = attrs;
@@ -85,10 +140,7 @@ export function loadNotebookViewState(notebookId: string): NotebookViewState | n
         ? (parsed.sidebarTab as NotebookSidebarTab)
         : undefined;
     const presetMarks = sanitizePresetMarks(parsed.presetMarks);
-    const lastHighlightColor =
-      typeof parsed.lastHighlightColor === 'string' && parsed.lastHighlightColor.trim()
-        ? parsed.lastHighlightColor
-        : undefined;
+    const lastHighlightColor = sanitizeCssColor(parsed.lastHighlightColor);
     const updatedAt =
       typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString();
 
@@ -140,8 +192,8 @@ export function saveNotebookViewState(
         ? {sidebarTab: state.sidebarTab}
         : {}),
       ...(presetMarks !== undefined ? {presetMarks} : {}),
-      ...(typeof state.lastHighlightColor === 'string' && state.lastHighlightColor.trim()
-        ? {lastHighlightColor: state.lastHighlightColor}
+      ...(sanitizeCssColor(state.lastHighlightColor)
+        ? {lastHighlightColor: sanitizeCssColor(state.lastHighlightColor)}
         : {}),
       updatedAt: new Date().toISOString(),
     };

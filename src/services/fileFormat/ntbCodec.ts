@@ -229,7 +229,7 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
 
     switch (node.type) {
       case 'text': {
-        if (typeof node.text !== 'string') return null;
+        if (typeof node.text !== 'string' || node.text.length === 0) return null;
         const safeText =
           node.text.length > MAX_TEXT_LENGTH_PER_NODE
             ? node.text.slice(0, MAX_TEXT_LENGTH_PER_NODE)
@@ -273,7 +273,12 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
         const children: JSONContent[] = [];
         if (Array.isArray(node.content)) {
           for (const child of node.content) {
-            if (!isRecord(child) || child.type !== 'text' || typeof child.text !== 'string') {
+            if (
+              !isRecord(child) ||
+              child.type !== 'text' ||
+              typeof child.text !== 'string' ||
+              child.text.length === 0
+            ) {
               continue;
             }
             const safeText =
@@ -559,6 +564,7 @@ export async function packNotebookToNtb(
   // Only include binary assets that are actually referenced by at least one page.
   // Duplicate image instances on the same or multiple pages share one assetId.
   const referencedIds = collectReferencedAssetIds(doc.pages);
+  const packedAssetIds = new Set<string>();
   const manifestAssets: NotebookAssetEntry[] = [];
   const assetsFolder = zip.folder(ASSETS_FOLDER);
 
@@ -567,6 +573,7 @@ export async function packNotebookToNtb(
     if (!asset || !SAFE_ASSET_PATH_RE.test(asset.path)) continue;
     const fileNameOnly = asset.path.slice(`${ASSETS_FOLDER}/`.length);
     assetsFolder?.file(fileNameOnly, asset.blob, {binary: true});
+    packedAssetIds.add(assetId);
     manifestAssets.push({
       id: asset.id,
       path: asset.path,
@@ -578,10 +585,15 @@ export async function packNotebookToNtb(
     });
   }
 
+  const usedPageIds = new Set<string>();
   const pagesIndex: NotebookPageIndexEntry[] = doc.pages.map((page) => {
-    const safeId = SAFE_ID_RE.test(page.id) ? page.id : createPageId();
+    let safeId = SAFE_ID_RE.test(page.id) ? page.id : createPageId();
+    while (usedPageIds.has(safeId)) {
+      safeId = createPageId();
+    }
+    usedPageIds.add(safeId);
     const file = `${PAGES_FOLDER}/page-${safeId}.json`;
-    const activeImages = (page.images ?? []).filter((img) => referencedIds.has(img.assetId));
+    const activeImages = (page.images ?? []).filter((img) => packedAssetIds.has(img.assetId));
     const activeTables = page.tables ?? [];
     const activeGraphs = page.graphs ?? [];
     const activeFloats = page.floats ?? [];
@@ -830,6 +842,7 @@ export async function unpackNotebookFromNtb(
     }
 
     const seenIds = new Set<string>();
+    const pageIdHistory: Array<{rawId: string; finalId: string}> = [];
     const pages: NotebookPage[] = [];
 
     for (const rawEntry of rawMeta.pages) {
@@ -864,6 +877,7 @@ export async function unpackNotebookFromNtb(
         pageId = createPageId();
       }
       seenIds.add(pageId);
+      pageIdHistory.push({rawId, finalId: pageId});
 
       const pageImages = isRecord(parsedPage)
         ? sanitizePageImages(parsedPage.images, validAssetIds)
@@ -910,7 +924,15 @@ export async function unpackNotebookFromNtb(
     const finalPages = pages.length > 0 ? pages : [createBlankPage()];
     const hasExplicitToc = Array.isArray(rawMeta.toc);
     const toc = hasExplicitToc
-      ? sanitizeTocItems(rawMeta.toc)
+      ? sanitizeTocItems(rawMeta.toc).map((item) => {
+          if (item.anchorPageId && typeof item.anchorPageNumber === 'number') {
+            const pageMeta = pageIdHistory[item.anchorPageNumber - 1];
+            if (pageMeta && pageMeta.rawId === item.anchorPageId && pageMeta.finalId !== item.anchorPageId) {
+              return {...item, anchorPageId: pageMeta.finalId};
+            }
+          }
+          return item;
+        })
       : migratePageTitlesToToc(finalPages);
 
     return {

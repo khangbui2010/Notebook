@@ -707,11 +707,20 @@ class LatexConverter {
         if (k === tokens.length - 1) {
           out.push(this.parseFunctionCall(t));
         } else {
-          // e.g. `lnx` -> ln(x)
-          const rest = tokens.slice(k + 1).join('*');
+          // Consume only contiguous non-function argument tokens up to the next function
+          // e.g. `lnx` -> ln(x), `sinxcosx` -> sin(x)*cos(x)
+          let end = k + 1;
+          while (end < tokens.length && !KNOWN_FUNCS.has(tokens[end])) {
+            end += 1;
+          }
           const mapped = KNOWN_FUNC_ALIASES[t] ?? t;
-          out.push(`${mapped}(${rest})`);
-          break;
+          if (end > k + 1) {
+            const arg = tokens.slice(k + 1, end).join('*');
+            out.push(`${mapped}(${arg})`);
+            k = end - 1;
+          } else {
+            throw new Error(`Hàm "${t}" thiếu đối số trước hàm "${tokens[end]}".`);
+          }
         }
       } else {
         out.push(t);

@@ -84,6 +84,11 @@ function describeHandleError(error: unknown, fileName: string): string {
   }
 }
 
+function describePackError(error: unknown, fileName: string): string {
+  const detail = error instanceof Error && error.message ? error.message : 'Lỗi không xác định.';
+  return `Không thể đóng gói tệp "${fileName}": ${detail}`;
+}
+
 async function ensureHandleWritePermission(
   handle: FileSystemFileHandle,
 ): Promise<boolean> {
@@ -294,8 +299,21 @@ async function writeBlobToHandle(
   blob: Blob,
 ): Promise<number | null> {
   const writable = await handle.createWritable();
-  await writable.write(blob);
-  await writable.close();
+  let closed = false;
+  try {
+    await writable.write(blob);
+    await writable.close();
+    closed = true;
+  } catch (error) {
+    if (!closed && typeof writable.abort === 'function') {
+      try {
+        await writable.abort();
+      } catch {
+        // Ignore abort errors so the original write error surfaces
+      }
+    }
+    throw error;
+  }
   try {
     const updated = await handle.getFile();
     return Number.isFinite(updated.lastModified) ? updated.lastModified : null;
@@ -394,7 +412,19 @@ export async function saveNtbFile(
       }
     }
 
-    const blob = await packNotebookToNtb(document, assetStore);
+    let blob: Blob;
+    try {
+      blob = await packNotebookToNtb(document, assetStore);
+    } catch (error) {
+      return {
+        saved: false,
+        fileName: targetName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describePackError(error, targetName),
+      };
+    }
     try {
       const writtenModified = await writeBlobToHandle(existingHandle, blob);
       return {
@@ -463,8 +493,20 @@ export async function saveNtbFile(
       };
     }
 
-    const blob = await packNotebookToNtb(document, assetStore);
     const pickedName = pickedHandle.name || suggestedName;
+    let blob: Blob;
+    try {
+      blob = await packNotebookToNtb(document, assetStore);
+    } catch (error) {
+      return {
+        saved: false,
+        fileName: pickedName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describePackError(error, pickedName),
+      };
+    }
     try {
       const writtenModified = await writeBlobToHandle(pickedHandle, blob);
       return {
@@ -497,7 +539,19 @@ export async function saveNtbFile(
   }
 
   // Download fallback ONLY when the browser lacks File System Access API
-  const blob = await packNotebookToNtb(document, assetStore);
+  let blob: Blob;
+  try {
+    blob = await packNotebookToNtb(document, assetStore);
+  } catch (error) {
+    return {
+      saved: false,
+      fileName: suggestedName,
+      fileHandle: null,
+      lastModified: null,
+      usedFallbackDownload: false,
+      errorMessage: describePackError(error, suggestedName),
+    };
+  }
   triggerDownload(blob, suggestedName);
   return {
     saved: true,

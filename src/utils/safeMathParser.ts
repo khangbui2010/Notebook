@@ -333,6 +333,67 @@ class Parser {
   }
 }
 
+function gcdInt(a: number, b: number): number {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function getExactRationalExponent(
+  node: AstNode,
+  x: number,
+): {p: number; q: number} | null {
+  if (node.kind === 'unary') {
+    const inner = getExactRationalExponent(node.operand, x);
+    if (!inner) return null;
+    return node.op === '-' ? {p: -inner.p, q: inner.q} : inner;
+  }
+  if (node.kind === 'binary' && node.op === '/') {
+    const num = evalAst(node.left, x);
+    const den = evalAst(node.right, x);
+    if (!Number.isSafeInteger(num) || !Number.isSafeInteger(den) || den === 0) {
+      return null;
+    }
+    const sign = den < 0 ? -1 : 1;
+    const rawP = num * sign;
+    const rawQ = Math.abs(den);
+    const d = gcdInt(rawP, rawQ);
+    return {p: rawP / d, q: rawQ / d};
+  }
+  return null;
+}
+
+function findSmallOddDenominatorExponent(r: number): {p: number; q: number} | null {
+  for (let q = 3; q <= 99; q += 2) {
+    const p = Math.round(r * q);
+    if (Math.abs(r * q - p) < 1e-10) {
+      const d = gcdInt(p, q);
+      const rq = q / d;
+      if (rq % 2 === 1) {
+        return {p: p / d, q: rq};
+      }
+    }
+  }
+  return null;
+}
+
+function safePow(base: number, exponent: number, exponentNode: AstNode, x: number): number {
+  if (base < 0 && Number.isFinite(exponent) && !Number.isInteger(exponent)) {
+    const frac =
+      getExactRationalExponent(exponentNode, x) ?? findSmallOddDenominatorExponent(exponent);
+    if (frac && frac.q % 2 === 1) {
+      const mag = Math.pow(-base, frac.p / frac.q);
+      return Math.abs(frac.p) % 2 === 1 ? -mag : mag;
+    }
+  }
+  return Math.pow(base, exponent);
+}
+
 function evalAst(node: AstNode, x: number): number {
   switch (node.kind) {
     case 'num':
@@ -356,7 +417,7 @@ function evalAst(node: AstNode, x: number): number {
         case '/':
           return r === 0 ? Number.NaN : l / r;
         case '^':
-          return Math.pow(l, r);
+          return safePow(l, r, node.right, x);
       }
       return Number.NaN;
     }

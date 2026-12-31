@@ -102,7 +102,8 @@ const MathBlockView: React.FC<NodeViewProps> = ({node, getPos, selected}) => {
     // Snap outer block height to an exact multiple of the ruled line height (27px)
     // so every paragraph after the formula stays perfectly locked on the grid.
     const raf = window.requestAnimationFrame(() => {
-      const innerHeight = inner.getBoundingClientRect().height;
+      const innerHeight =
+        inner.offsetHeight > 0 ? inner.offsetHeight : inner.getBoundingClientRect().height;
       const lines = Math.max(2, Math.ceil((innerHeight + 10) / A5_LINE_HEIGHT_PX));
       outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
     });
