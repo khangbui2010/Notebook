@@ -1,0 +1,342 @@
+/* Bundled Vietnamese + Latin fonts (100% offline, zero CDN) */
+@import "@fontsource/patrick-hand/latin-400.css";
+@import "@fontsource/patrick-hand/vietnamese-400.css";
+
+@import "@fontsource/pangolin/latin-400.css";
+@import "@fontsource/pangolin/vietnamese-400.css";
+
+@import "@fontsource/mali/latin-400.css";
+@import "@fontsource/mali/vietnamese-400.css";
+@import "@fontsource/mali/latin-400-italic.css";
+@import "@fontsource/mali/vietnamese-400-italic.css";
+@import "@fontsource/mali/latin-700.css";
+@import "@fontsource/mali/vietnamese-700.css";
+@import "@fontsource/mali/latin-700-italic.css";
+@import "@fontsource/mali/vietnamese-700-italic.css";
+
+@import "@fontsource/dancing-script/latin-400.css";
+@import "@fontsource/dancing-script/vietnamese-400.css";
+@import "@fontsource/dancing-script/latin-700.css";
+@import "@fontsource/dancing-script/vietnamese-700.css";
+
+@import "@fontsource/be-vietnam-pro/latin-400.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-400.css";
+@import "@fontsource/be-vietnam-pro/latin-500.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-500.css";
+@import "@fontsource/be-vietnam-pro/latin-600.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-600.css";
+@import "@fontsource/be-vietnam-pro/latin-700.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-700.css";
+@import "@fontsource/be-vietnam-pro/latin-400-italic.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-400-italic.css";
+@import "@fontsource/be-vietnam-pro/latin-700-italic.css";
+@import "@fontsource/be-vietnam-pro/vietnamese-700-italic.css";
+
+@import "tailwindcss";
+
+/*
+ * Semantic theme tokens (light mode now; future dark mode only needs to
+ * override these variables on `:root.dark`).
+ */
+:root {
+  --desk-bg: #ebe6da;
+  --desk-bg-subtle: #e2dccd;
+  --chrome-bg: #faf7f0;
+  --chrome-border: #d8d0c0;
+  --chrome-hover: #efe9dc;
+  --chrome-active: #e3ebf3;
+  --chrome-active-ink: #1e3a5f;
+
+  --text-primary: #1f242b;
+  --text-secondary: #585f68;
+  --text-muted: #787f87;
+
+  --accent: #1e3a5f;
+  --accent-hover: #162c48;
+  --accent-ink: #ffffff;
+
+  --paper-bg: #fffdf7;
+  --paper-rule: #c4d8e8;
+  --paper-rule-header: #a8c4dc;
+  --paper-margin: #df8282;
+  --paper-margin-soft: #efc2c2;
+  --paper-ink: #1f242b;
+  --paper-shadow: 0 12px 34px -18px rgba(31, 36, 43, 0.28), 0 2px 8px -2px rgba(31, 36, 43, 0.1);
+  --paper-border: #dfd8c8;
+
+  --tape-bg: #2f3844;
+  --tape-stripe: rgba(255, 255, 255, 0.06);
+  --tape-border: #1e252d;
+
+  --ui-font: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --notebook-default-font: "Patrick Hand", "Be Vietnam Pro", sans-serif;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: var(--ui-font);
+    background-color: var(--desk-bg);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+}
+
+/* Tactile fixed A5 notebook paper sheet (148mm × 210mm ≈ 560px × 794px) */
+.notebook-sheet {
+  --line-h: 38px;
+  --lines-per-page: 17;
+  --content-h: calc(var(--line-h) * var(--lines-per-page)); /* 646px */
+  --baseline-y: 27px;
+  --large-pad-top: 12px;
+  --large-pad-bottom: 26px;
+  --indent-step: 28px;
+  --margin-x: 64px;
+  --content-pad-left: 78px;
+  --content-pad-right: 32px;
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 560px;
+  height: 794px;
+  flex-shrink: 0;
+  background-color: var(--paper-bg);
+  border: 1px solid var(--paper-border);
+  box-shadow: var(--paper-shadow);
+  border-radius: 3px;
+  transition: box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.notebook-sheet.is-active-page {
+  box-shadow:
+    0 12px 34px -18px rgba(31, 36, 43, 0.3),
+    0 0 0 1px rgba(30, 58, 95, 0.25);
+}
+
+.notebook-sheet.no-margin {
+  --content-pad-left: 36px;
+}
+
+/* 2-page open book spread styling */
+.notebook-spread .notebook-sheet-left {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: 1px solid #d5cebe;
+}
+
+.notebook-spread .notebook-sheet-right {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: none;
+}
+
+.notebook-spread .notebook-sheet-left::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 28px;
+  pointer-events: none;
+  background: linear-gradient(to left, rgba(25, 29, 36, 0.08), rgba(25, 29, 36, 0));
+}
+
+.notebook-spread .notebook-sheet-right::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 26px;
+  pointer-events: none;
+  background: linear-gradient(to right, rgba(25, 29, 36, 0.08), rgba(25, 29, 36, 0));
+}
+
+/* Vertical red margin line (classic school-notebook double rule) */
+.notebook-margin-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--margin-x);
+  width: 4px;
+  border-left: 1px solid var(--paper-margin);
+  border-right: 1px solid var(--paper-margin-soft);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Fixed 17-line writing area: zero clipping because overflow is split into next page */
+.notebook-lined-area {
+  position: relative;
+  padding: 0 var(--content-pad-right) 0 var(--content-pad-left);
+  height: var(--content-h);
+  overflow: hidden;
+  /* Exact horizontal rules drawn at y = --baseline-y + n * --line-h */
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent calc(var(--line-h) - 1px),
+    var(--paper-rule) calc(var(--line-h) - 1px),
+    var(--paper-rule) var(--line-h)
+  );
+  background-position: 0 calc(var(--baseline-y) + 2px);
+  background-size: 100% var(--line-h);
+  background-repeat: repeat-y;
+}
+
+/* Offscreen measurement container must NOT clip scrollHeight */
+.notebook-sheet-measure {
+  height: auto !important;
+  display: block !important;
+}
+
+.notebook-lined-area-measure {
+  height: auto !important;
+  overflow: visible !important;
+}
+
+/* TipTap / ProseMirror core typography locked to ruled grid */
+.notebook-lined-area .ProseMirror {
+  outline: none;
+  min-height: var(--content-h);
+  color: var(--paper-ink);
+  font-family: var(--notebook-default-font);
+  font-size: 20px;
+  line-height: var(--line-h);
+  caret-color: var(--accent);
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.notebook-lined-area .ProseMirror p {
+  margin: 0;
+  padding: 0;
+  font-family: var(--notebook-default-font);
+  font-size: 20px;
+  line-height: var(--line-h);
+  min-height: var(--line-h);
+}
+
+/* Large text paragraphs (>= 34px) take exactly 2× ruled line height with exact baseline shift */
+.notebook-lined-area .ProseMirror p[data-line-span="2"] {
+  line-height: calc(var(--line-h) * 2);
+  padding-top: var(--large-pad-top);
+  padding-bottom: var(--large-pad-bottom);
+}
+
+/*
+ * CRITICAL: Inline font-family / font-size / mark spans use line-height: 0 and
+ * vertical-align: baseline so changing font or size NEVER expands the line box
+ * height or drifts subsequent lines off the horizontal ruled grid.
+ */
+.notebook-lined-area .ProseMirror span[style*="font-size"],
+.notebook-lined-area .ProseMirror span[style*="font-family"],
+.notebook-lined-area .ProseMirror span[style*="color"] {
+  line-height: 0;
+  vertical-align: baseline;
+}
+
+/* Tab / Shift+Tab paragraph indentation */
+.notebook-lined-area .ProseMirror p[data-indent="1"] { padding-left: calc(var(--indent-step) * 1); }
+.notebook-lined-area .ProseMirror p[data-indent="2"] { padding-left: calc(var(--indent-step) * 2); }
+.notebook-lined-area .ProseMirror p[data-indent="3"] { padding-left: calc(var(--indent-step) * 3); }
+.notebook-lined-area .ProseMirror p[data-indent="4"] { padding-left: calc(var(--indent-step) * 4); }
+.notebook-lined-area .ProseMirror p[data-indent="5"] { padding-left: calc(var(--indent-step) * 5); }
+.notebook-lined-area .ProseMirror p[data-indent="6"] { padding-left: calc(var(--indent-step) * 6); }
+.notebook-lined-area .ProseMirror p[data-indent="7"] { padding-left: calc(var(--indent-step) * 7); }
+.notebook-lined-area .ProseMirror p[data-indent="8"] { padding-left: calc(var(--indent-step) * 8); }
+
+/* Translucent highlighter ink so ruled lines remain visible underneath */
+.notebook-lined-area .ProseMirror mark {
+  border-radius: 2px;
+  padding: 0 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  mix-blend-mode: multiply;
+  line-height: 0;
+  vertical-align: baseline;
+}
+
+/* Placeholder on empty first line */
+.notebook-lined-area .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #9ba3ae;
+  pointer-events: none;
+  height: 0;
+  font-style: italic;
+}
+
+/* "Băng che" masking tape */
+.notebook-lined-area .ProseMirror .ntb-redaction {
+  position: relative;
+  background-color: var(--tape-bg);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    var(--tape-stripe) 5px,
+    var(--tape-stripe) 10px
+  );
+  color: transparent !important;
+  border-radius: 3px;
+  padding: 0 3px;
+  cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  line-height: 0;
+  vertical-align: baseline;
+  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: inset 0 0 0 1px var(--tape-border);
+}
+
+.notebook-lined-area .ProseMirror .ntb-redaction * {
+  color: transparent !important;
+  background-color: transparent !important;
+  text-decoration: none !important;
+}
+
+.notebook-lined-area .ProseMirror .ntb-redaction:hover {
+  background-color: #3c4755;
+}
+
+/* Scrollbar subtlety for desktop desk canvas */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(31, 36, 43, 0.18);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(31, 36, 43, 0.32);
+}
+
+/* Quiet keyboard focus rings */
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

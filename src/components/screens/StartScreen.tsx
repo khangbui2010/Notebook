@@ -1,0 +1,221 @@
+import {FolderOpen, History, Plus, RotateCcw} from 'lucide-react';
+import React from 'react';
+import type {StoredDraftRecord} from '../../types/notebook';
+import {NotebookCover} from '../common/NotebookCover';
+import {PWAInstallButton} from '../common/PWAInstallButton';
+import {PWAUpdateButton} from '../common/PWAUpdateButton';
+
+interface StartScreenProps {
+  activeDraft: StoredDraftRecord | null;
+  backupDraft: StoredDraftRecord | null;
+  isInstalled: boolean;
+  isInstallable: boolean;
+  hasUpdate: boolean;
+  onInstall: () => void;
+  onShowInstallGuide: () => void;
+  onApplyUpdate: () => void;
+  onOpenNewModal: () => void;
+  onOpenFile: () => void;
+  onResumeDraft: (draft: StoredDraftRecord) => void;
+}
+
+function formatSavedTime(iso: string): string {
+  try {
+    const date = new Date(iso);
+    const time = date.toLocaleTimeString('vi-VN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const day = date.toLocaleDateString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+    return `${time}, ${day}`;
+  } catch {
+    return '';
+  }
+}
+
+export const StartScreen: React.FC<StartScreenProps> = ({
+  activeDraft,
+  backupDraft,
+  isInstalled,
+  isInstallable,
+  hasUpdate,
+  onInstall,
+  onShowInstallGuide,
+  onApplyUpdate,
+  onOpenNewModal,
+  onOpenFile,
+  onResumeDraft,
+}) => {
+  return (
+    <div className="flex min-h-full flex-col bg-[var(--desk-bg)] text-[var(--text-primary)]">
+      {/* Clean minimal header bar */}
+      <header className="flex items-center justify-between gap-8 border-b border-[var(--chrome-border)] bg-[var(--chrome-bg)]/85 px-6 py-4 backdrop-blur-sm sm:px-10">
+        <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+          <img
+            src="/icon.svg"
+            alt=""
+            className="h-7 w-7 rounded-md"
+            aria-hidden="true"
+          />
+          <span className="text-lg font-semibold tracking-tight text-[var(--accent)]">
+            Vở Ghi Chép
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          <PWAUpdateButton hasUpdate={hasUpdate} onUpdate={onApplyUpdate} />
+          <PWAInstallButton
+            isInstalled={isInstalled}
+            isInstallable={isInstallable}
+            onInstall={onInstall}
+            onShowGuide={onShowInstallGuide}
+          />
+        </div>
+      </header>
+
+      {/* Main quiet desk hero */}
+      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center px-6 py-12 sm:px-10">
+        <section className="grid items-center gap-12 lg:grid-cols-[1.15fr_0.85fr]">
+          <div className="flex flex-col items-start">
+            <h1
+              className="max-w-xl text-4xl font-semibold leading-[1.18] tracking-tight text-[var(--text-primary)] sm:text-[44px]"
+              style={{textWrap: 'balance'}}
+            >
+              Mở trang vở sạch, ghi chép yên tĩnh trên máy tính.
+            </h1>
+
+            <p className="mt-4 max-w-lg text-base leading-relaxed text-[var(--text-secondary)]">
+              Giấy kẻ ngang gọn gàng với phông chữ tiếng Việt viết tay. Tự động lưu nháp trên máy
+              và gói trọn quyển vở thành tệp <strong className="font-medium text-[var(--text-primary)]">.ntb</strong> để mang đi bất cứ đâu, dùng mượt ngay cả khi mất mạng.
+            </p>
+
+            <div className="mt-8 flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={onOpenNewModal}
+                className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg bg-[var(--accent)] px-6 py-3 text-sm font-medium text-white shadow-sm transition-colors hover:bg-[var(--accent-hover)]"
+              >
+                <Plus className="h-4 w-4" strokeWidth={2} />
+                <span>Tạo vở mới</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenFile}
+                className="inline-flex items-center gap-2 whitespace-nowrap rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] px-6 py-3 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+              >
+                <FolderOpen className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+                <span>Mở vở</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Tactile notebook stack visual */}
+          <div className="relative flex min-h-[340px] items-center justify-center">
+            <div className="relative h-[320px] w-[300px]">
+              <div className="absolute right-0 top-5 rotate-[7deg] opacity-90">
+                <NotebookCover
+                  name="Sổ tay học tập"
+                  coverColor="#2F5D4A"
+                  size="lg"
+                />
+              </div>
+              <div className="relative z-10 -rotate-[3deg]">
+                <NotebookCover
+                  name="Ghi chép hằng ngày"
+                  coverColor="#2A5182"
+                  size="lg"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Auto-saved draft / backup recovery section (shown only when present in IndexedDB) */}
+        {(activeDraft || backupDraft) && (
+          <section className="mt-14 border-t border-[var(--chrome-border)] pt-7">
+            <h2 className="text-sm font-medium text-[var(--text-secondary)]">
+              Bản lưu tự động trên trình duyệt
+            </h2>
+
+            <div className="mt-4 divide-y divide-[var(--chrome-border)] border-y border-[var(--chrome-border)]">
+              {activeDraft && (
+                <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                  <div className="flex min-w-0 items-center gap-4">
+                    <span
+                      className="h-10 w-8 shrink-0 rounded-r-[4px] rounded-l-[2px] border border-black/15 shadow-sm"
+                      style={{backgroundColor: activeDraft.document.meta.coverColor}}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                        {activeDraft.document.meta.name}
+                      </p>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-secondary)] tabular-nums">
+                        <span>Đang soạn dở</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{activeDraft.document.pages.length} trang</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Lưu lúc {formatSavedTime(activeDraft.savedAt)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {activeDraft.isDirtyFromFile ? 'Chưa lưu vào tệp' : 'Đã lưu'}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onResumeDraft(activeDraft)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--chrome-border)] bg-[var(--chrome-bg)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    <span>Tiếp tục viết</span>
+                  </button>
+                </div>
+              )}
+
+              {backupDraft && (
+                <div className="flex flex-wrap items-center justify-between gap-4 py-4">
+                  <div className="flex min-w-0 items-center gap-4">
+                    <span
+                      className="h-10 w-8 shrink-0 rounded-r-[4px] rounded-l-[2px] border border-black/15 opacity-80"
+                      style={{backgroundColor: backupDraft.document.meta.coverColor}}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                        {backupDraft.document.meta.name}
+                      </p>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-secondary)] tabular-nums">
+                        <span>Bản dự phòng</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{backupDraft.document.pages.length} trang</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Lưu lúc {formatSavedTime(backupDraft.savedAt)}</span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onResumeDraft(backupDraft)}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <History className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    <span>Khôi phục bản dự phòng</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+};

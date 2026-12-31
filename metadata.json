@@ -1,0 +1,6 @@
+{
+  "name": "Vở Ghi Chép",
+  "description": "Ứng dụng vở ghi chép giấy kẻ ngang offline cho máy tính, hỗ trợ cài đặt PWA và lưu tệp .ntb.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

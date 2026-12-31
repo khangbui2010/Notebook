@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <!-- Background tile -->
+  <rect width="512" height="512" rx="108" fill="#1E3A5F"/>
+  <!-- Soft subtle depth shadow under notebook -->
+  <rect x="116" y="76" width="292" height="372" rx="26" fill="#12263F"/>
+  <!-- Cream page edge peeking out on right -->
+  <rect x="116" y="68" width="286" height="364" rx="22" fill="#FBF7EE"/>
+  <!-- Ruled edge lines hinting pages -->
+  <rect x="386" y="88" width="10" height="324" rx="2" fill="#E6DFCE"/>
+  <!-- Main front cover -->
+  <rect x="108" y="64" width="278" height="364" rx="20" fill="#2A5182"/>
+  <!-- Book spine -->
+  <rect x="108" y="64" width="44" height="364" rx="14" fill="#193352"/>
+  <line x1="152" y1="68" x2="152" y2="424" stroke="#12243B" stroke-width="3"/>
+  <!-- Paper stitching dots on spine -->
+  <circle cx="130" cy="116" r="5" fill="#FBF7EE" fill-opacity="0.65"/>
+  <circle cx="130" cy="186" r="5" fill="#FBF7EE" fill-opacity="0.65"/>
+  <circle cx="130" cy="256" r="5" fill="#FBF7EE" fill-opacity="0.65"/>
+  <circle cx="130" cy="326" r="5" fill="#FBF7EE" fill-opacity="0.65"/>
+  <circle cx="130" cy="396" r="5" fill="#FBF7EE" fill-opacity="0.65"/>
+  <!-- Cream label sticker on cover -->
+  <rect x="180" y="132" width="174" height="172" rx="14" fill="#FBF7EE"/>
+  <!-- Red margin line inside label -->
+  <line x1="208" y1="146" x2="208" y2="290" stroke="#DF6F6F" stroke-width="4" stroke-linecap="round"/>
+  <!-- Blue ruled lines inside label -->
+  <line x1="194" y1="184" x2="340" y2="184" stroke="#B7CFE2" stroke-width="4" stroke-linecap="round"/>
+  <line x1="194" y1="218" x2="340" y2="218" stroke="#B7CFE2" stroke-width="4" stroke-linecap="round"/>
+  <line x1="194" y1="252" x2="340" y2="252" stroke="#B7CFE2" stroke-width="4" stroke-linecap="round"/>
+  <!-- Ink stroke lines simulating handwritten note -->
+  <line x1="220" y1="176" x2="322" y2="176" stroke="#1E3A5F" stroke-width="7" stroke-linecap="round"/>
+  <line x1="220" y1="210" x2="298" y2="210" stroke="#1E3A5F" stroke-width="7" stroke-linecap="round"/>
+  <line x1="220" y1="244" x2="270" y2="244" stroke="#1E3A5F" stroke-width="7" stroke-linecap="round"/>
+  <!-- Bookmark ribbon -->
+  <path d="M312 64H344V128L328 114L312 128V64Z" fill="#D9534F"/>
+</svg>
