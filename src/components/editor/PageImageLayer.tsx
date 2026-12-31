@@ -112,7 +112,7 @@ export const SelectedImageOverlay: React.FC<SelectedImageOverlayProps> = ({
   const placeToolbarBelow = rect.y < 0.08;
 
   const handleClass =
-    'absolute h-3 w-3 rounded-[2px] border-[1.5px] border-[#1e3a5f] bg-white shadow-sm';
+    'absolute h-3 w-3 rounded-[2px] border-[1.5px] border-[var(--accent)] bg-white shadow-sm';
 
   return (
     <div className="pointer-events-none absolute inset-0 z-[12]">
@@ -208,7 +208,7 @@ export const SelectedImageOverlay: React.FC<SelectedImageOverlayProps> = ({
               e.stopPropagation();
               onDelete(image.id);
             }}
-            className="inline-flex h-7 items-center gap-1 rounded px-2 text-[11px] font-medium text-[#991b1b] transition-colors hover:bg-red-50"
+            className="inline-flex h-7 items-center gap-1 rounded px-2 text-[11px] font-medium text-[var(--surface-danger-ink)] transition-colors hover:bg-[var(--surface-danger-bg)]"
             title="Xóa ảnh (Delete)"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />

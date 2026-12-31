@@ -82,7 +82,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
                 (e.target as HTMLInputElement).blur();
               }
             }}
-            className="h-7 w-12 rounded border border-[var(--chrome-border)] bg-white text-center text-xs font-medium tabular-nums text-[var(--text-primary)] outline-none focus:border-[#1e3a5f]"
+            className="h-7 w-12 rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] text-center text-xs font-medium tabular-nums text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             aria-label="Nhảy đến số trang"
             title="Nhập số trang rồi nhấn Enter"
           />
@@ -108,7 +108,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
           type="button"
           onClick={onRequestDeletePage}
           disabled={totalPages <= 1}
-          className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-red-50 hover:text-[#991b1b] disabled:cursor-not-allowed disabled:opacity-35"
+          className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-danger-bg)] hover:text-[var(--surface-danger-ink)] disabled:cursor-not-allowed disabled:opacity-35"
           title={
             totalPages <= 1
               ? 'Không thể xóa trang duy nhất của vở'

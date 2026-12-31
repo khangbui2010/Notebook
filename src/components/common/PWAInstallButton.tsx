@@ -31,7 +31,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     <button
       type="button"
       onClick={handleClick}
-      className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#1e3a5f]/25 bg-white/80 font-medium text-[#1e3a5f] transition-colors hover:bg-[#e3ebf3] ${
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[var(--accent)]/35 bg-[var(--surface-input)] font-medium text-[var(--chrome-active-ink)] transition-colors hover:bg-[var(--chrome-active)] ${
         compact ? 'px-2.5 py-1.5 text-xs' : 'px-3.5 py-2 text-sm'
       }`}
       title={

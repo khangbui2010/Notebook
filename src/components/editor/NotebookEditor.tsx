@@ -3,6 +3,12 @@ import {Bookmark} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {getCoverOption} from '../../constants/covers';
 import {createNotebookExtensions} from '../../editor/extensions';
+import type {MathEditEventDetail} from '../../editor/extensions/math';
+import {
+  createSearchHighlightMeta,
+  searchHighlightPluginKey,
+} from '../../editor/extensions/searchHighlight';
+import type {SearchMatch} from '../../editor/search/notebookSearch';
 import {
   doesViewOverflow,
   splitDocIntoA5Pages,
@@ -40,6 +46,8 @@ interface NotebookEditorProps {
   revealedIds: Set<string>;
   selectedImageId: string | null;
   pendingFocus: PendingFocusTarget | null;
+  searchQuery: string;
+  activeSearchMatch: SearchMatch | null;
   getAssetUrl: (assetId: string) => string | null;
   onSelectImage: (pageId: string, imageId: string | null) => void;
   onInsertImageFiles: (
@@ -69,6 +77,7 @@ interface NotebookEditorProps {
   ) => void;
   onToggleBookmark: (pageId: string) => void;
   onToggleRedactionId: (id: string) => void;
+  onEditMath: (pageId: string, editor: Editor, detail: MathEditEventDetail) => void;
   onRenameNotebook: (name: string) => void;
   onSelectionTick: () => void;
 }
@@ -202,6 +211,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   revealedIds,
   selectedImageId,
   pendingFocus,
+  searchQuery,
+  activeSearchMatch,
   getAssetUrl,
   onSelectImage,
   onInsertImageFiles,
@@ -214,6 +225,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onPageOverflow,
   onToggleBookmark,
   onToggleRedactionId,
+  onEditMath,
   onRenameNotebook,
   onSelectionTick,
 }) => {
@@ -256,6 +268,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onSelectionTick,
     onInsertImageFiles,
     onSelectImage,
+    onEditMath,
   });
   latestPropsRef.current = {
     page,
@@ -267,6 +280,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onSelectionTick,
     onInsertImageFiles,
     onSelectImage,
+    onEditMath,
   };
 
   const cover = getCoverOption(coverColor);
@@ -438,7 +452,18 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       }, 0);
     };
     dom.addEventListener('compositionend', handleCompositionEnd);
-    return () => dom.removeEventListener('compositionend', handleCompositionEnd);
+    const handleEditMathEvent = (event: Event) => {
+      const custom = event as CustomEvent<MathEditEventDetail>;
+      if (!custom.detail) return;
+      const currentProps = latestPropsRef.current;
+      currentProps.onActivate(currentProps.pageIndex, editor);
+      currentProps.onEditMath(currentProps.page.id, editor, custom.detail);
+    };
+    dom.addEventListener('ntb-edit-math', handleEditMathEvent);
+    return () => {
+      dom.removeEventListener('compositionend', handleCompositionEnd);
+      dom.removeEventListener('ntb-edit-math', handleEditMathEvent);
+    };
   }, [editor, checkAndHandleOverflow]);
 
   useEffect(() => {
@@ -483,6 +508,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     });
   }, [editor, pendingFocus, page.id, onConsumeFocus]);
 
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const meta = createSearchHighlightMeta(searchQuery, activeSearchMatch, page.id);
+    const tr = editor.state.tr.setMeta(searchHighlightPluginKey, meta);
+    editor.view.dispatch(tr);
+  }, [editor, searchQuery, activeSearchMatch, page.id, syncNonce]);
+
   const redactionRevealCss = useMemo(() => {
     if (revealedIds.size === 0) return '';
     return Array.from(revealedIds)
@@ -490,10 +522,10 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
         return `
 .notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] {
-  background-color: rgba(47, 56, 68, 0.08);
+  background-color: rgba(100, 116, 139, 0.14);
   background-image: none;
   color: inherit !important;
-  box-shadow: inset 0 0 0 1px rgba(47, 56, 68, 0.28);
+  box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.35);
 }
 .notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] * {
   color: inherit !important;
@@ -736,13 +768,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
                   }
                 }}
                 maxLength={80}
-                className="w-full max-w-xs rounded bg-black/[0.03] px-1.5 py-0.5 text-[22px] leading-tight text-[#1f242b] outline-none ring-1 ring-[#1e3a5f]/40"
+                className="w-full max-w-xs rounded bg-[var(--chrome-hover)] px-1.5 py-0.5 text-[22px] leading-tight text-[var(--paper-ink)] outline-none ring-1 ring-[var(--accent)]/50"
                 style={{fontFamily: 'var(--notebook-default-font)'}}
                 aria-label="Tên quyển vở"
               />
             ) : (
               <h1
-                className="cursor-text truncate text-[22px] leading-tight text-[#1f242b]"
+                className="cursor-text truncate text-[22px] leading-tight text-[var(--paper-ink)]"
                 style={{fontFamily: 'var(--notebook-default-font)'}}
                 onClick={() => setIsEditingTitle(true)}
                 title="Bấm để đổi tên vở"
@@ -752,7 +784,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
             )
           ) : (
             <span
-              className="block truncate text-[16px] leading-tight text-[#6b7280]"
+              className="block truncate text-[16px] leading-tight text-[var(--paper-header-muted)]"
               style={{fontFamily: 'var(--notebook-default-font)'}}
             >
               {notebookName}
@@ -760,7 +792,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           )}
         </div>
         <span
-          className="shrink-0 text-[14px] leading-tight text-[#787f87] tabular-nums"
+          className="shrink-0 text-[14px] leading-tight text-[var(--text-muted)] tabular-nums"
           style={{fontFamily: 'var(--notebook-default-font)'}}
         >
           {todayFormatted}
@@ -781,11 +813,11 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       {/* Fixed page footer band */}
       <footer
-        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[#787f87] tabular-nums"
+        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[var(--text-muted)] tabular-nums"
         style={{fontFamily: 'var(--ui-font)'}}
       >
         <span className="truncate opacity-75">A5</span>
-        <span className="font-medium text-[#585f68]">
+        <span className="font-medium text-[var(--text-secondary)]">
           Trang {pageIndex + 1} / {totalPages}
         </span>
       </footer>

@@ -73,14 +73,14 @@ export const UnsavedChangesModal: React.FC<UnsavedChangesModalProps> = ({
           <button
             type="button"
             onClick={onDiscardAndContinue}
-            className="rounded-md border border-[var(--chrome-border)] bg-white px-3.5 py-2 text-sm font-medium text-[#991b1b] transition-colors hover:bg-red-50"
+            className="rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-3.5 py-2 text-sm font-medium text-[var(--surface-danger-ink)] transition-colors hover:bg-[var(--surface-danger-bg)]"
           >
             Bỏ thay đổi
           </button>
           <button
             type="button"
             onClick={onSaveAndContinue}
-            className="rounded-md bg-[#1e3a5f] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#162c48]"
+            className="rounded-md bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
           >
             Lưu tệp
           </button>

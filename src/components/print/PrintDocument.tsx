@@ -1,0 +1,629 @@
+import type {JSONContent} from '@tiptap/react';
+import {Bookmark} from 'lucide-react';
+import React, {useEffect, useMemo, useRef} from 'react';
+import {createPortal} from 'react-dom';
+import {getCoverOption} from '../../constants/covers';
+import {ALLOWED_CODE_LANGUAGES, CODE_LANGUAGES, lowlight} from '../../editor/extensions/codeBlock';
+import {isTallInlineLatex, renderLatexIntoElement} from '../../editor/extensions/math';
+import {LARGE_FONT_SIZE_THRESHOLD} from '../../editor/fonts';
+import {
+  A5_LINE_HEIGHT_PX,
+  A5_LINES_PER_PAGE,
+  type NotebookDocument,
+  type NotebookPage,
+  type NotebookPageImage,
+} from '../../types/notebook';
+
+export interface PrintJobOptions {
+  fromPage: number; // 1-based inclusive
+  toPage: number; // 1-based inclusive
+  revealRedactions: boolean;
+}
+
+interface PrintDocumentProps {
+  notebook: NotebookDocument;
+  job: PrintJobOptions;
+  getAssetUrl: (assetId: string) => string | null;
+  onDone: () => void;
+}
+
+interface BaselineMetrics {
+  baselineY: number;
+  largePadTop: number;
+  largePadBottom: number;
+}
+
+function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
+  if (typeof document === 'undefined') {
+    return {
+      baselineY: Math.round(lineHeight * 0.7),
+      largePadTop: Math.round(lineHeight * 0.32),
+      largePadBottom: Math.round(lineHeight * 0.68),
+    };
+  }
+
+  const probe = document.createElement('div');
+  probe.style.position = 'fixed';
+  probe.style.left = '-9999px';
+  probe.style.top = '0';
+  probe.style.visibility = 'hidden';
+  probe.style.pointerEvents = 'none';
+  probe.style.width = '400px';
+  probe.style.fontFamily = '"Patrick Hand", "Be Vietnam Pro", sans-serif';
+
+  const makeRow = (fontSize: number, lh: number) => {
+    const row = document.createElement('div');
+    row.style.position = 'relative';
+    row.style.fontSize = `${fontSize}px`;
+    row.style.lineHeight = `${lh}px`;
+    row.style.margin = '0';
+    row.style.padding = '0';
+    row.appendChild(document.createTextNode('Hg'));
+
+    const marker = document.createElement('span');
+    marker.style.display = 'inline-block';
+    marker.style.width = '0';
+    marker.style.height = '0';
+    marker.style.verticalAlign = 'baseline';
+    row.appendChild(marker);
+    return {row, marker};
+  };
+
+  const single = makeRow(20, lineHeight);
+  const large = makeRow(36, lineHeight * 2);
+  probe.appendChild(single.row);
+  probe.appendChild(large.row);
+  document.body.appendChild(probe);
+
+  const singleTop = single.row.getBoundingClientRect().top;
+  const b1 = single.marker.getBoundingClientRect().bottom - singleTop;
+  const largeTop = large.row.getBoundingClientRect().top;
+  const b2 = large.marker.getBoundingClientRect().bottom - largeTop;
+  document.body.removeChild(probe);
+
+  let padTop = b1 + lineHeight - b2;
+  while (padTop < 0) padTop += lineHeight;
+  padTop = padTop % lineHeight;
+  const padBottom = lineHeight - padTop;
+
+  return {
+    baselineY: Math.round(b1 * 100) / 100,
+    largePadTop: Math.round(padTop * 100) / 100,
+    largePadBottom: Math.round(padBottom * 100) / 100,
+  };
+}
+
+function extractFontSizePx(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const match = raw.match(/(\d+(?:\.\d+)?)\s*px/i);
+  if (!match) return null;
+  const parsed = Number.parseFloat(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function paragraphNeedsDoubleSpan(node: JSONContent): boolean {
+  if (!Array.isArray(node.content)) return false;
+  for (const child of node.content) {
+    if (child.type === 'mathInline') {
+      const latex = typeof child.attrs?.latex === 'string' ? child.attrs.latex : '';
+      if (isTallInlineLatex(latex)) return true;
+      continue;
+    }
+    if (Array.isArray(child.marks)) {
+      for (const mark of child.marks) {
+        if (mark.type === 'textStyle') {
+          const size = extractFontSizePx(mark.attrs?.fontSize);
+          if (size !== null && size >= LARGE_FONT_SIZE_THRESHOLD) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const PrintMathInline: React.FC<{latex: string}> = ({latex}) => {
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!ref.current) return;
+    renderLatexIntoElement(ref.current, latex, false);
+  }, [latex]);
+
+  return (
+    <span className="ntb-math-inline" data-math-mode="inline">
+      <span ref={ref} />
+    </span>
+  );
+};
+
+const PrintMathBlock: React.FC<{latex: string}> = ({latex}) => {
+  const outerRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const outer = outerRef.current;
+    const inner = innerRef.current;
+    if (!outer || !inner) return;
+    renderLatexIntoElement(inner, latex, true);
+    const naturalH = inner.getBoundingClientRect().height;
+    const lines = Math.max(2, Math.ceil((naturalH + 8) / A5_LINE_HEIGHT_PX));
+    outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
+  }, [latex]);
+
+  return (
+    <div ref={outerRef} className="ntb-math-block" data-math-mode="block">
+      <div ref={innerRef} className="ntb-math-block-inner" />
+    </div>
+  );
+};
+
+interface HastNode {
+  type: string;
+  value?: string;
+  tagName?: string;
+  properties?: {className?: string[] | string};
+  children?: HastNode[];
+}
+
+function renderHastNodes(nodes: HastNode[], keyPrefix: string): React.ReactNode[] {
+  return nodes.map((node, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    if (node.type === 'text') {
+      return node.value ?? '';
+    }
+    if (node.type === 'element' && node.tagName === 'span') {
+      const cls = Array.isArray(node.properties?.className)
+        ? node.properties?.className.join(' ')
+        : typeof node.properties?.className === 'string'
+          ? node.properties.className
+          : undefined;
+      return (
+        <span key={key} className={cls}>
+          {Array.isArray(node.children) ? renderHastNodes(node.children, key) : null}
+        </span>
+      );
+    }
+    if (Array.isArray(node.children)) {
+      return <React.Fragment key={key}>{renderHastNodes(node.children, key)}</React.Fragment>;
+    }
+    return null;
+  });
+}
+
+const CODE_LABEL_MAP = new Map(CODE_LANGUAGES.map((l) => [l.value, l.label]));
+
+const PrintCodeBlock: React.FC<{language: string; code: string}> = ({language, code}) => {
+  const outerRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+
+  const safeLang = ALLOWED_CODE_LANGUAGES.has(language) ? language : 'plaintext';
+  const langLabel = CODE_LABEL_MAP.get(safeLang) ?? safeLang;
+
+  const highlighted = useMemo<React.ReactNode>(() => {
+    if (!code) return '\n';
+    if (safeLang === 'plaintext') return code;
+    try {
+      const result = lowlight.highlight(safeLang, code);
+      return renderHastNodes(result.children as HastNode[], 'tok');
+    } catch {
+      return code;
+    }
+  }, [safeLang, code]);
+
+  useEffect(() => {
+    const outer = outerRef.current;
+    const inner = innerRef.current;
+    if (!outer || !inner) return;
+    const naturalH = inner.getBoundingClientRect().height;
+    const lines = Math.max(2, Math.ceil(naturalH / A5_LINE_HEIGHT_PX));
+    outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
+  }, [code, safeLang]);
+
+  return (
+    <div ref={outerRef} className="ntb-code-block-outer">
+      <div ref={innerRef} className="ntb-code-block">
+        <div className="ntb-code-header">
+          <span className="ntb-print-code-lang">{langLabel}</span>
+        </div>
+        <pre className="ntb-code-pre">
+          <code className={`hljs language-${safeLang}`}>{highlighted}</code>
+        </pre>
+      </div>
+    </div>
+  );
+};
+
+function renderInlineNode(
+  node: JSONContent,
+  key: string,
+  revealRedactions: boolean,
+): React.ReactNode {
+  if (node.type === 'hardBreak') {
+    return <br key={key} />;
+  }
+
+  if (node.type === 'mathInline') {
+    const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
+    return <PrintMathInline key={key} latex={latex} />;
+  }
+
+  if (node.type !== 'text' || typeof node.text !== 'string') {
+    return null;
+  }
+
+  let el: React.ReactNode = node.text;
+  const marks = Array.isArray(node.marks) ? node.marks : [];
+
+  for (let i = 0; i < marks.length; i += 1) {
+    const mark = marks[i];
+    const markKey = `${key}-m${i}`;
+    switch (mark.type) {
+      case 'bold':
+        el = <strong key={markKey}>{el}</strong>;
+        break;
+      case 'italic':
+        el = <em key={markKey}>{el}</em>;
+        break;
+      case 'underline':
+        el = <u key={markKey}>{el}</u>;
+        break;
+      case 'textStyle': {
+        const style: React.CSSProperties = {};
+        if (typeof mark.attrs?.fontFamily === 'string' && mark.attrs.fontFamily) {
+          style.fontFamily = mark.attrs.fontFamily;
+        }
+        if (typeof mark.attrs?.fontSize === 'string' && mark.attrs.fontSize) {
+          style.fontSize = mark.attrs.fontSize;
+        }
+        if (typeof mark.attrs?.color === 'string' && mark.attrs.color) {
+          style.color = mark.attrs.color;
+        }
+        el = (
+          <span key={markKey} style={style}>
+            {el}
+          </span>
+        );
+        break;
+      }
+      case 'highlight': {
+        const color =
+          typeof mark.attrs?.color === 'string' && mark.attrs.color
+            ? mark.attrs.color
+            : '#fef08a';
+        el = (
+          <mark key={markKey} style={{backgroundColor: color}}>
+            {el}
+          </mark>
+        );
+        break;
+      }
+      case 'redaction': {
+        el = (
+          <span
+            key={markKey}
+            className={revealRedactions ? 'ntb-redaction ntb-redaction-revealed' : 'ntb-redaction'}
+          >
+            {el}
+          </span>
+        );
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return <React.Fragment key={key}>{el}</React.Fragment>;
+}
+
+function renderPageBlocks(
+  content: JSONContent | null | undefined,
+  revealRedactions: boolean,
+): React.ReactNode {
+  const blocks = Array.isArray(content?.content) ? content.content : [];
+  if (blocks.length === 0) {
+    return <p />;
+  }
+
+  return blocks.map((block, idx) => {
+    const key = `b-${idx}`;
+
+    if (block.type === 'mathBlock') {
+      const latex = typeof block.attrs?.latex === 'string' ? block.attrs.latex : '';
+      return <PrintMathBlock key={key} latex={latex} />;
+    }
+
+    if (block.type === 'codeBlock') {
+      const lang = typeof block.attrs?.language === 'string' ? block.attrs.language : 'plaintext';
+      const code = Array.isArray(block.content)
+        ? block.content
+            .map((child) => (child.type === 'text' && typeof child.text === 'string' ? child.text : ''))
+            .join('')
+        : '';
+      return <PrintCodeBlock key={key} language={lang} code={code} />;
+    }
+
+    if (block.type === 'paragraph') {
+      const rawIndent = Number(block.attrs?.indent ?? 0);
+      const indent =
+        Number.isFinite(rawIndent) && rawIndent >= 1 && rawIndent <= 8
+          ? Math.floor(rawIndent)
+          : undefined;
+      const doubleSpan = paragraphNeedsDoubleSpan(block);
+      const children = Array.isArray(block.content)
+        ? block.content.map((child, cIdx) =>
+            renderInlineNode(child, `${key}-c${cIdx}`, revealRedactions),
+          )
+        : null;
+
+      return (
+        <p
+          key={key}
+          data-indent={indent ? String(indent) : undefined}
+          data-line-span={doubleSpan ? '2' : undefined}
+        >
+          {children && children.length > 0 ? children : null}
+        </p>
+      );
+    }
+
+    return null;
+  });
+}
+
+const PrintImageLayer: React.FC<{
+  images: NotebookPageImage[];
+  layer: 'above' | 'below';
+  getAssetUrl: (assetId: string) => string | null;
+}> = ({images, layer, getAssetUrl}) => {
+  const filtered = images.filter((img) => img.layer === layer);
+  if (filtered.length === 0) return null;
+
+  return (
+    <div
+      className="pointer-events-none absolute inset-0 overflow-hidden"
+      style={{zIndex: layer === 'below' ? 1 : 4}}
+    >
+      {filtered.map((img) => {
+        const url = getAssetUrl(img.assetId);
+        if (!url) return null;
+        return (
+          <img
+            key={img.id}
+            src={url}
+            alt=""
+            draggable={false}
+            style={{
+              position: 'absolute',
+              left: `${img.x * 100}%`,
+              top: `${img.y * 100}%`,
+              width: `${img.width * 100}%`,
+              height: `${img.height * 100}%`,
+              objectFit: 'contain',
+              filter: 'none',
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+interface PrintSheetProps {
+  page: NotebookPage;
+  pageIndex: number;
+  totalPages: number;
+  notebookName: string;
+  coverColor: string;
+  showRedMargin: boolean;
+  revealRedactions: boolean;
+  todayFormatted: string;
+  metrics: BaselineMetrics;
+  getAssetUrl: (assetId: string) => string | null;
+}
+
+const PrintSheet: React.FC<PrintSheetProps> = ({
+  page,
+  pageIndex,
+  totalPages,
+  notebookName,
+  coverColor,
+  showRedMargin,
+  revealRedactions,
+  todayFormatted,
+  metrics,
+  getAssetUrl,
+}) => {
+  const cover = getCoverOption(coverColor);
+  const pageImages = page.images ?? [];
+  const sheetStyle = {
+    '--line-h': `${A5_LINE_HEIGHT_PX}px`,
+    '--lines-per-page': String(A5_LINES_PER_PAGE),
+    '--baseline-y': `${metrics.baselineY}px`,
+    '--large-pad-top': `${metrics.largePadTop}px`,
+    '--large-pad-bottom': `${metrics.largePadBottom}px`,
+  } as React.CSSProperties;
+
+  return (
+    <article
+      className={`notebook-sheet ntb-print-page ${showRedMargin ? '' : 'no-margin'}`}
+      style={sheetStyle}
+    >
+      <PrintImageLayer images={pageImages} layer="below" getAssetUrl={getAssetUrl} />
+
+      <div
+        className="relative z-[3] h-1.5 w-full shrink-0"
+        style={{backgroundColor: cover.cover}}
+      />
+
+      {showRedMargin && <div className="notebook-margin-line" />}
+
+      {page.bookmarked && (
+        <div className="absolute -top-0.5 right-5 z-[10] flex h-8 w-6 items-start justify-center pt-1 text-[#b91c1c]">
+          <Bookmark className="h-5 w-5" fill="#c83e3b" strokeWidth={1.7} />
+        </div>
+      )}
+
+      <header
+        className="relative z-[2] flex h-[64px] shrink-0 items-end justify-between gap-3 pb-2.5 pt-4"
+        style={{
+          paddingLeft: showRedMargin ? '78px' : '36px',
+          paddingRight: '52px',
+          borderBottom: '1px solid var(--paper-rule-header)',
+        }}
+      >
+        <div className="min-w-0 flex-1">
+          {pageIndex === 0 ? (
+            <h1
+              className="truncate text-[22px] leading-tight text-[var(--paper-ink)]"
+              style={{fontFamily: 'var(--notebook-default-font)'}}
+            >
+              {notebookName}
+            </h1>
+          ) : (
+            <span
+              className="block truncate text-[16px] leading-tight text-[var(--paper-header-muted)]"
+              style={{fontFamily: 'var(--notebook-default-font)'}}
+            >
+              {notebookName}
+            </span>
+          )}
+        </div>
+        <span
+          className="shrink-0 text-[14px] leading-tight text-[var(--text-muted)] tabular-nums"
+          style={{fontFamily: 'var(--notebook-default-font)'}}
+        >
+          {todayFormatted}
+        </span>
+      </header>
+
+      <div className="relative z-[2] h-[18px] shrink-0" />
+
+      <div className="notebook-lined-area shrink-0">
+        <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
+      </div>
+
+      <footer
+        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[var(--text-muted)] tabular-nums"
+        style={{fontFamily: 'var(--ui-font)'}}
+      >
+        <span className="truncate opacity-75">A5</span>
+        <span className="font-medium text-[var(--text-secondary)]">
+          Trang {pageIndex + 1} / {totalPages}
+        </span>
+      </footer>
+
+      <PrintImageLayer images={pageImages} layer="above" getAssetUrl={getAssetUrl} />
+    </article>
+  );
+};
+
+export const PrintDocument: React.FC<PrintDocumentProps> = ({
+  notebook,
+  job,
+  getAssetUrl,
+  onDone,
+}) => {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const printedRef = useRef(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
+
+  const metrics = useMemo(() => measurePrintBaselineMetrics(A5_LINE_HEIGHT_PX), []);
+
+  const todayFormatted = useMemo(() => {
+    const now = new Date();
+    const day = String(now.getDate()).padStart(2, '0');
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const year = now.getFullYear();
+    return `${day}/${month}/${year}`;
+  }, []);
+
+  const selectedPages = useMemo(() => {
+    const startIdx = Math.max(0, job.fromPage - 1);
+    const endIdx = Math.min(notebook.pages.length - 1, job.toPage - 1);
+    const items: Array<{page: NotebookPage; index: number}> = [];
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      items.push({page: notebook.pages[i], index: i});
+    }
+    return items;
+  }, [notebook.pages, job.fromPage, job.toPage]);
+
+  useEffect(() => {
+    if (printedRef.current) return;
+    printedRef.current = true;
+
+    let cancelled = false;
+    const previousTitle = document.title;
+    const safeTitle = notebook.meta.name.trim() || 'Vo ghi chep';
+    document.title = safeTitle;
+
+    const handleAfterPrint = () => {
+      document.title = previousTitle;
+      if (!cancelled) onDoneRef.current();
+    };
+    window.addEventListener('afterprint', handleAfterPrint, {once: true});
+
+    const waitForReadyAndPrint = async () => {
+      if (document.fonts && typeof document.fonts.ready?.then === 'function') {
+        try {
+          await document.fonts.ready;
+        } catch {
+          // Proceed even if fonts.ready rejects
+        }
+      }
+
+      const rootEl = rootRef.current;
+      if (rootEl) {
+        const imgs = Array.from(rootEl.querySelectorAll('img'));
+        await Promise.all(
+          imgs.map((img) => {
+            if (img.complete) return Promise.resolve();
+            return new Promise<void>((resolve) => {
+              const done = () => resolve();
+              img.addEventListener('load', done, {once: true});
+              img.addEventListener('error', done, {once: true});
+            });
+          }),
+        );
+      }
+
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => resolve());
+        });
+      });
+
+      if (cancelled) return;
+      window.print();
+    };
+
+    void waitForReadyAndPrint();
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('afterprint', handleAfterPrint);
+      document.title = previousTitle;
+    };
+  }, [notebook.meta.name]);
+
+  return createPortal(
+    <div ref={rootRef} className="ntb-print-root" aria-hidden="true">
+      {selectedPages.map(({page, index}) => (
+        <PrintSheet
+          key={page.id}
+          page={page}
+          pageIndex={index}
+          totalPages={notebook.pages.length}
+          notebookName={notebook.meta.name}
+          coverColor={notebook.meta.coverColor}
+          showRedMargin={notebook.meta.pageSettings.showRedMargin}
+          revealRedactions={job.revealRedactions}
+          todayFormatted={todayFormatted}
+          metrics={metrics}
+          getAssetUrl={getAssetUrl}
+        />
+      ))}
+    </div>,
+    document.body,
+  );
+};

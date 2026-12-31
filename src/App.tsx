@@ -1,3 +1,4 @@
+import {getSchema} from '@tiptap/core';
 import type {Editor, JSONContent} from '@tiptap/react';
 import {FilePlus2} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -6,19 +7,33 @@ import {
   type PendingFocusTarget,
 } from './components/editor/NotebookEditor';
 import {PaginationBar} from './components/editor/PaginationBar';
+import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
 import {PageViewport} from './components/layout/PageViewport';
 import {DeletePageModal} from './components/modals/DeletePageModal';
+import {
+  ExportPdfModal,
+  type ExportPdfOptions,
+} from './components/modals/ExportPdfModal';
 import {InstallGuideModal} from './components/modals/InstallGuideModal';
+import {MathEditorModal} from './components/modals/MathEditorModal';
 import {NewNotebookModal} from './components/modals/NewNotebookModal';
 import {UnsavedChangesModal} from './components/modals/UnsavedChangesModal';
+import {
+  PrintDocument,
+  type PrintJobOptions,
+} from './components/print/PrintDocument';
 import {StartScreen} from './components/screens/StartScreen';
+import {createNotebookExtensions} from './editor/extensions';
+import type {MathEditEventDetail} from './editor/extensions/math';
+import {findAllMatchesInNotebook} from './editor/search/notebookSearch';
 import {
   useNotebookHistory,
   type NotebookHistorySnapshot,
 } from './hooks/useNotebookHistory';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {usePWAUpdate} from './hooks/usePWAUpdate';
+import {useTheme} from './hooks/useTheme';
 import {
   openNtbFile,
   registerFileLaunchConsumer,
@@ -76,6 +91,7 @@ function collectRedactionIds(contents: Array<JSONContent | null | undefined>): s
 export default function App() {
   const {isInstallable, isInstalled, install} = usePWAInstall();
   const {hasUpdate, applyUpdate} = usePWAUpdate();
+  const {preference: themePreference, setPreference: setThemePreference} = useTheme();
   const history = useNotebookHistory();
 
   const [notebook, setNotebook] = useState<NotebookDocument | null>(null);
@@ -99,8 +115,27 @@ export default function App() {
   const [showNewModal, setShowNewModal] = useState(false);
   const [showDeletePageModal, setShowDeletePageModal] = useState(false);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
+  const [showExportPdfModal, setShowExportPdfModal] = useState(false);
+  const [printJob, setPrintJob] = useState<PrintJobOptions | null>(null);
+  const [mathModal, setMathModal] = useState<{
+    open: boolean;
+    editor: Editor | null;
+    editPos: number | null;
+    initialLatex: string;
+    initialMode: 'inline' | 'block';
+  }>({
+    open: false,
+    editor: null,
+    editPos: null,
+    initialLatex: '',
+    initialMode: 'inline',
+  });
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchActiveIndex, setSearchActiveIndex] = useState(0);
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0);
 
   const [selectionTick, setSelectionTick] = useState(0);
   const [revealedIds, setRevealedIds] = useState<Set<string>>(() => new Set());
@@ -303,6 +338,11 @@ export default function App() {
       setIsDirty(markDirty);
       isDirtyRef.current = markDirty;
       setRevealedIds(new Set());
+      setSearchOpen(false);
+      setSearchQuery('');
+      setSearchActiveIndex(0);
+      setShowExportPdfModal(false);
+      setPrintJob(null);
       setSyncNonce((n) => n + 1);
       if (doc.pages[0]) {
         setPendingFocus({pageId: doc.pages[0].id, position: 'start'});
@@ -901,6 +941,11 @@ export default function App() {
         setIsDirty(false);
         isDirtyRef.current = false;
         setAutosaveFailed(false);
+        setSearchOpen(false);
+        setSearchQuery('');
+        setSearchActiveIndex(0);
+        setShowExportPdfModal(false);
+        setPrintJob(null);
         history.resetHistory();
         void refreshDrafts();
       } else if (action === 'new') {
@@ -1041,11 +1086,46 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
-      if (showNewModal || showDeletePageModal || pendingAction !== null) return;
+      if (
+        showNewModal ||
+        showDeletePageModal ||
+        showExportPdfModal ||
+        mathModal.open ||
+        pendingAction !== null
+      )
+        return;
 
       const target = event.target as HTMLElement | null;
       const isInputFocused =
         target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+
+      // Alt+= opens Math formula editor
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === '=') {
+        if (!notebookRef.current || !activeEditor) return;
+        event.preventDefault();
+        const sel = activeEditor.state.selection as {node?: any; from: number};
+        if (
+          sel.node &&
+          (sel.node.type.name === 'mathInline' || sel.node.type.name === 'mathBlock')
+        ) {
+          setMathModal({
+            open: true,
+            editor: activeEditor,
+            editPos: sel.from,
+            initialLatex: String(sel.node.attrs.latex ?? ''),
+            initialMode: sel.node.type.name === 'mathBlock' ? 'block' : 'inline',
+          });
+        } else {
+          setMathModal({
+            open: true,
+            editor: activeEditor,
+            editPos: null,
+            initialLatex: '',
+            initialMode: 'inline',
+          });
+        }
+        return;
+      }
 
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
@@ -1060,6 +1140,13 @@ export default function App() {
       if (mod && key === 'o') {
         event.preventDefault();
         requestAction('open');
+        return;
+      }
+
+      if (notebookRef.current && mod && key === 'f') {
+        event.preventDefault();
+        setSearchOpen(true);
+        setSearchFocusNonce((n) => n + 1);
         return;
       }
 
@@ -1112,6 +1199,7 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    activeEditor,
     handleSave,
     handleUndo,
     handleRedo,
@@ -1121,6 +1209,8 @@ export default function App() {
     requestAction,
     showNewModal,
     showDeletePageModal,
+    showExportPdfModal,
+    mathModal.open,
     pendingAction,
   ]);
 
@@ -1128,7 +1218,15 @@ export default function App() {
   useEffect(() => {
     const handleGlobalPaste = (event: ClipboardEvent) => {
       const current = notebookRef.current;
-      if (!current || showNewModal || showDeletePageModal || pendingAction !== null) return;
+      if (
+        !current ||
+        showNewModal ||
+        showDeletePageModal ||
+        showExportPdfModal ||
+        mathModal.open ||
+        pendingAction !== null
+      )
+        return;
       const target = event.target as HTMLElement | null;
       if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable) {
         return;
@@ -1143,7 +1241,14 @@ export default function App() {
     };
     window.addEventListener('paste', handleGlobalPaste);
     return () => window.removeEventListener('paste', handleGlobalPaste);
-  }, [handleInsertImageFiles, showNewModal, showDeletePageModal, pendingAction]);
+  }, [
+    handleInsertImageFiles,
+    showNewModal,
+    showDeletePageModal,
+    showExportPdfModal,
+    mathModal.open,
+    pendingAction,
+  ]);
 
   const handleCreateNotebook = useCallback(
     (name: string, coverColor: string) => {
@@ -1234,6 +1339,59 @@ export default function App() {
     [updateMeta],
   );
 
+  const searchSchema = useMemo(() => getSchema(createNotebookExtensions()), []);
+
+  const searchMatches = useMemo(() => {
+    if (!notebook || !searchOpen || !searchQuery) return [];
+    return findAllMatchesInNotebook(notebook.pages, searchQuery, searchSchema);
+  }, [notebook, searchOpen, searchQuery, searchSchema]);
+
+  const safeSearchIndex =
+    searchMatches.length === 0 ? 0 : searchActiveIndex % searchMatches.length;
+  const activeSearchMatch =
+    searchOpen && searchMatches.length > 0 ? searchMatches[safeSearchIndex] : null;
+
+  // Keep active index in range when matches change
+  useEffect(() => {
+    if (searchActiveIndex >= searchMatches.length && searchMatches.length > 0) {
+      setSearchActiveIndex(0);
+    }
+  }, [searchActiveIndex, searchMatches.length]);
+
+  const handleSearchQueryChange = useCallback(
+    (next: string) => {
+      setSearchQuery(next);
+      setSearchActiveIndex(0);
+      if (notebook && next) {
+        const matches = findAllMatchesInNotebook(notebook.pages, next, searchSchema);
+        if (matches.length > 0) {
+          jumpToPage(matches[0].pageIndex, false);
+        }
+      }
+    },
+    [notebook, searchSchema, jumpToPage],
+  );
+
+  const handleSearchPrev = useCallback(() => {
+    if (searchMatches.length === 0) return;
+    const nextIdx = (safeSearchIndex - 1 + searchMatches.length) % searchMatches.length;
+    setSearchActiveIndex(nextIdx);
+    jumpToPage(searchMatches[nextIdx].pageIndex, false);
+  }, [searchMatches, safeSearchIndex, jumpToPage]);
+
+  const handleSearchNext = useCallback(() => {
+    if (searchMatches.length === 0) return;
+    const nextIdx = (safeSearchIndex + 1) % searchMatches.length;
+    setSearchActiveIndex(nextIdx);
+    jumpToPage(searchMatches[nextIdx].pageIndex, false);
+  }, [searchMatches, safeSearchIndex, jumpToPage]);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchActiveIndex(0);
+  }, []);
+
   const visibleEntries = useMemo(() => {
     if (!notebook) return [];
     const safeIdx = Math.max(0, Math.min(notebook.pages.length - 1, currentPageIndex));
@@ -1287,6 +1445,94 @@ export default function App() {
       });
     }
   }, [allRedactionsRevealed, visibleRedactionIds]);
+
+  const handleOpenInsertMath = useCallback(
+    (mode: 'inline' | 'block') => {
+      if (!activeEditor) {
+        showToast('Hãy bấm vào một trang vở trước khi chèn công thức.');
+        return;
+      }
+      setMathModal({
+        open: true,
+        editor: activeEditor,
+        editPos: null,
+        initialLatex: '',
+        initialMode: mode,
+      });
+    },
+    [activeEditor, showToast],
+  );
+
+  const handleEditMath = useCallback(
+    (_pageId: string, ed: Editor, detail: MathEditEventDetail) => {
+      setMathModal({
+        open: true,
+        editor: ed,
+        editPos: detail.pos,
+        initialLatex: detail.latex,
+        initialMode: detail.mode,
+      });
+    },
+    [],
+  );
+
+  const handleSaveMath = useCallback(
+    (latex: string, mode: 'inline' | 'block') => {
+      const targetEditor = mathModal.editor ?? activeEditor;
+      const editPos = mathModal.editPos;
+      setMathModal((prev) => ({...prev, open: false}));
+      if (!targetEditor || targetEditor.isDestroyed) return;
+
+      const nodeJson: JSONContent =
+        mode === 'block'
+          ? {type: 'mathBlock', attrs: {latex}}
+          : {type: 'mathInline', attrs: {latex}};
+
+      if (typeof editPos === 'number') {
+        const existingNode = targetEditor.state.doc.nodeAt(editPos);
+        if (existingNode) {
+          targetEditor
+            .chain()
+            .focus()
+            .insertContentAt({from: editPos, to: editPos + existingNode.nodeSize}, nodeJson)
+            .run();
+          return;
+        }
+      }
+
+      targetEditor.chain().focus().insertContent(nodeJson).run();
+    },
+    [activeEditor, mathModal.editor, mathModal.editPos],
+  );
+
+  const handleDeleteMath = useCallback(() => {
+    const targetEditor = mathModal.editor ?? activeEditor;
+    const editPos = mathModal.editPos;
+    setMathModal((prev) => ({...prev, open: false}));
+    if (!targetEditor || targetEditor.isDestroyed || typeof editPos !== 'number') return;
+    const existingNode = targetEditor.state.doc.nodeAt(editPos);
+    if (!existingNode) return;
+    targetEditor
+      .chain()
+      .focus()
+      .deleteRange({from: editPos, to: editPos + existingNode.nodeSize})
+      .run();
+  }, [activeEditor, mathModal.editor, mathModal.editPos]);
+
+  const handleInsertCodeBlock = useCallback(() => {
+    if (!activeEditor) {
+      showToast('Hãy bấm vào một trang vở trước khi chèn khối code.');
+      return;
+    }
+    activeEditor
+      .chain()
+      .focus()
+      .insertContent({
+        type: 'codeBlock',
+        attrs: {language: 'javascript'},
+      })
+      .run();
+  }, [activeEditor, showToast]);
 
   const handleToggleRedactionMark = useCallback(() => {
     if (!activeEditor) return;
@@ -1355,6 +1601,7 @@ export default function App() {
             currentPageBookmarked={Boolean(currentPageObj?.bookmarked)}
             layoutMode={layoutMode}
             showRedMargin={notebook.meta.pageSettings.showRedMargin}
+            themePreference={themePreference}
             fitToScreen={fitToScreen}
             zoom={effectiveZoom}
             canUndo={history.canUndo}
@@ -1372,6 +1619,7 @@ export default function App() {
             onOpenFile={() => requestAction('open')}
             onSave={() => void handleSave(false)}
             onSaveAs={() => void handleSave(true)}
+            onExportPdf={() => setShowExportPdfModal(true)}
             onAddPage={handleAddPage}
             onToggleBookmark={() => {
               if (currentPageObj) handleToggleBookmark(currentPageObj.id);
@@ -1379,12 +1627,15 @@ export default function App() {
             onJumpToPage={(idx) => jumpToPage(idx, true)}
             onChangeLayoutMode={handleChangeLayoutMode}
             onToggleRedMargin={handleToggleRedMargin}
+            onChangeTheme={setThemePreference}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
             onSetZoomPreset={handleSetZoomPreset}
             onEnableFitToScreen={handleEnableFitToScreen}
             onToggleAllRedactions={handleToggleAllRedactions}
             onToggleRedactionMark={handleToggleRedactionMark}
+            onInsertMath={handleOpenInsertMath}
+            onInsertCodeBlock={handleInsertCodeBlock}
             onPickImageFiles={(files) => {
               const targetPage = notebook.pages[currentPageIndexRef.current];
               if (targetPage) {
@@ -1424,6 +1675,8 @@ export default function App() {
                     : null
                 }
                 pendingFocus={pendingFocus}
+                searchQuery={searchOpen ? searchQuery : ''}
+                activeSearchMatch={activeSearchMatch}
                 getAssetUrl={getAssetUrl}
                 onSelectImage={handleSelectImage}
                 onInsertImageFiles={(pageId, files, dropRatio) => {
@@ -1438,18 +1691,19 @@ export default function App() {
                 onPageOverflow={handlePageOverflow}
                 onToggleBookmark={handleToggleBookmark}
                 onToggleRedactionId={handleToggleRedactionId}
+                onEditMath={handleEditMath}
                 onRenameNotebook={handleRenameNotebook}
                 onSelectionTick={handleSelectionTick}
               />
             ))}
 
             {layoutMode === 'spread' && visibleEntries.length === 1 && (
-              <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[#f8f4ea] text-center">
+              <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[var(--paper-blank-bg)] text-center">
                 <p className="text-sm text-[var(--text-secondary)]">Trang cuối của vở</p>
                 <button
                   type="button"
                   onClick={handleAddPage}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--chrome-border)] bg-white px-4 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
                 >
                   <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.8} />
                   <span>Thêm trang tiếp theo</span>
@@ -1470,6 +1724,18 @@ export default function App() {
                 setShowDeletePageModal(true);
               }
             }}
+          />
+
+          <SearchBar
+            open={searchOpen}
+            query={searchQuery}
+            matchCount={searchMatches.length}
+            activeIndex={safeSearchIndex}
+            focusNonce={searchFocusNonce}
+            onQueryChange={handleSearchQueryChange}
+            onPrev={handleSearchPrev}
+            onNext={handleSearchNext}
+            onClose={handleCloseSearch}
           />
         </div>
       )}
@@ -1509,6 +1775,41 @@ export default function App() {
         open={showInstallGuide}
         onClose={() => setShowInstallGuide(false)}
       />
+
+      <MathEditorModal
+        open={mathModal.open}
+        isEditing={mathModal.editPos !== null}
+        initialLatex={mathModal.initialLatex}
+        initialMode={mathModal.initialMode}
+        onSave={handleSaveMath}
+        onDelete={mathModal.editPos !== null ? handleDeleteMath : undefined}
+        onClose={() => setMathModal((prev) => ({...prev, open: false}))}
+      />
+
+      <ExportPdfModal
+        open={showExportPdfModal && Boolean(notebook)}
+        notebookName={notebook?.meta.name ?? ''}
+        totalPages={notebook?.pages.length ?? 1}
+        currentPageNumber={currentPageIndex + 1}
+        onExport={(options: ExportPdfOptions) => {
+          setShowExportPdfModal(false);
+          setPrintJob({
+            fromPage: options.fromPage,
+            toPage: options.toPage,
+            revealRedactions: options.revealRedactions,
+          });
+        }}
+        onClose={() => setShowExportPdfModal(false)}
+      />
+
+      {notebook && printJob && (
+        <PrintDocument
+          notebook={notebook}
+          job={printJob}
+          getAssetUrl={getAssetUrl}
+          onDone={() => setPrintJob(null)}
+        />
+      )}
 
       {toastMessage && (
         <div

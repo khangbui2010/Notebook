@@ -3,17 +3,16 @@ import Highlight from '@tiptap/extension-highlight';
 import Placeholder from '@tiptap/extension-placeholder';
 import {Color, FontFamily, FontSize, TextStyle} from '@tiptap/extension-text-style';
 import StarterKit from '@tiptap/starter-kit';
+import {NotebookCodeBlock} from './codeBlock';
+import {DarkInk} from './darkInk';
 import {Indent} from './indent';
 import {LineScale} from './lineScale';
+import {MathBlock, MathInline} from './math';
 import {Redaction} from './redaction';
+import {SearchHighlight} from './searchHighlight';
 
 /**
  * Central TipTap extension registry.
- *
- * Future extensions (not implemented yet) can be plugged in right here:
- * - Image node (referencing `assets/` inside `.ntb` zip)
- * - Math / KaTeX inline & block nodes
- * - Code block node with syntax highlighting
  */
 export function createNotebookExtensions(): Extensions {
   return [
@@ -46,5 +45,10 @@ export function createNotebookExtensions(): Extensions {
     Indent,
     Redaction,
     LineScale,
+    DarkInk,
+    MathInline,
+    MathBlock,
+    NotebookCodeBlock,
+    SearchHighlight,
   ];
 }

@@ -164,7 +164,9 @@ export function isPageEmpty(
     return true;
   }
   for (const node of content.content) {
-    if (node.type === 'hardBreak') return false;
+    if (node.type === 'hardBreak' || node.type === 'mathBlock' || node.type === 'codeBlock') {
+      return false;
+    }
     if (Array.isArray(node.content) && node.content.length > 0) {
       for (const child of node.content) {
         if (child.type === 'text' && typeof child.text === 'string' && child.text.length > 0) {

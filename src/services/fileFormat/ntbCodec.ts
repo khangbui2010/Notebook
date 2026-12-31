@@ -1,5 +1,6 @@
 import type {JSONContent} from '@tiptap/react';
 import JSZip from 'jszip';
+import {ALLOWED_CODE_LANGUAGES} from '../../editor/extensions/codeBlock';
 import {NOTEBOOK_FONTS} from '../../editor/fonts';
 import {detectImageMimeFromBytes, type AllowedImageMime} from '../images/imageProcessor';
 import {
@@ -38,6 +39,7 @@ const MAX_IMAGES_PER_PAGE = 50;
 const MAX_JSON_DEPTH = 20;
 const MAX_NODES_PER_PAGE = 6000;
 const MAX_TEXT_LENGTH_PER_NODE = 50_000;
+const MAX_LATEX_LENGTH = 4000;
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_PAGE_PATH_RE = /^pages\/[a-zA-Z0-9._-]{1,80}\.json$/;
@@ -205,6 +207,44 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
       }
       case 'hardBreak':
         return {type: 'hardBreak'};
+      case 'mathInline': {
+        const rawLatex = isRecord(node.attrs) && typeof node.attrs.latex === 'string'
+          ? node.attrs.latex
+          : '';
+        const latex = rawLatex.replace(/\0/g, '').slice(0, MAX_LATEX_LENGTH).trim();
+        if (!latex) return null;
+        return {type: 'mathInline', attrs: {latex}};
+      }
+      case 'mathBlock': {
+        const rawLatex = isRecord(node.attrs) && typeof node.attrs.latex === 'string'
+          ? node.attrs.latex
+          : '';
+        const latex = rawLatex.replace(/\0/g, '').slice(0, MAX_LATEX_LENGTH).trim();
+        if (!latex) return null;
+        return {type: 'mathBlock', attrs: {latex}};
+      }
+      case 'codeBlock': {
+        const rawLang = isRecord(node.attrs) && typeof node.attrs.language === 'string'
+          ? node.attrs.language.toLowerCase()
+          : 'plaintext';
+        const language = ALLOWED_CODE_LANGUAGES.has(rawLang) ? rawLang : 'plaintext';
+        const children: JSONContent[] = [];
+        if (Array.isArray(node.content)) {
+          for (const child of node.content) {
+            if (!isRecord(child) || child.type !== 'text' || typeof child.text !== 'string') {
+              continue;
+            }
+            const safeText =
+              child.text.length > MAX_TEXT_LENGTH_PER_NODE
+                ? child.text.slice(0, MAX_TEXT_LENGTH_PER_NODE)
+                : child.text;
+            children.push({type: 'text', text: safeText});
+          }
+        }
+        const block: JSONContent = {type: 'codeBlock', attrs: {language}};
+        if (children.length > 0) block.content = children;
+        return block;
+      }
       case 'paragraph': {
         const rawIndent = isRecord(node.attrs) ? node.attrs.indent : 0;
         const indent =
@@ -215,7 +255,12 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
         if (Array.isArray(node.content)) {
           for (const child of node.content) {
             const safeChild = walkNode(child, depth + 1);
-            if (safeChild && (safeChild.type === 'text' || safeChild.type === 'hardBreak')) {
+            if (
+              safeChild &&
+              (safeChild.type === 'text' ||
+                safeChild.type === 'hardBreak' ||
+                safeChild.type === 'mathInline')
+            ) {
               children.push(safeChild);
             }
           }
@@ -230,7 +275,11 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
         if (Array.isArray(node.content)) {
           for (const child of node.content) {
             const safeChild = walkNode(child, depth + 1);
-            if (safeChild?.type === 'paragraph') {
+            if (
+              safeChild?.type === 'paragraph' ||
+              safeChild?.type === 'mathBlock' ||
+              safeChild?.type === 'codeBlock'
+            ) {
               children.push(safeChild);
             }
           }

@@ -93,13 +93,13 @@ export const Indent = Extension.create<IndentOptions>({
   addKeyboardShortcuts() {
     return {
       Tab: () => {
-        // Never intercept Tab during Vietnamese IME composition (Unikey)
-        if (this.editor.view.composing) return false;
+        // Never intercept Tab during Vietnamese IME composition (Unikey) or inside code blocks
+        if (this.editor.view.composing || this.editor.isActive('codeBlock')) return false;
         this.editor.commands.indent();
         return true;
       },
       'Shift-Tab': () => {
-        if (this.editor.view.composing) return false;
+        if (this.editor.view.composing || this.editor.isActive('codeBlock')) return false;
         this.editor.commands.outdent();
         return true;
       },

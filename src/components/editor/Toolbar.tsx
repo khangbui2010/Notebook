@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronLeft,
+  Code2,
   Eye,
   EyeOff,
   File,
@@ -17,9 +18,14 @@ import {
   IndentIncrease,
   Italic,
   Maximize2,
+  Monitor,
+  Moon,
+  Printer,
   Redo2,
   Save,
   SaveAll,
+  Sigma,
+  Sun,
   Bold,
   Underline as UnderlineIcon,
   Undo2,
@@ -42,6 +48,7 @@ import {
   type NotebookLayoutMode,
   type NotebookPage,
 } from '../../types/notebook';
+import type {ThemePreference} from '../../hooks/useTheme';
 import {ColorPalettePopover} from '../common/ColorPalettePopover';
 import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
@@ -62,6 +69,7 @@ interface ToolbarProps {
   currentPageBookmarked: boolean;
   layoutMode: NotebookLayoutMode;
   showRedMargin: boolean;
+  themePreference: ThemePreference;
   fitToScreen: boolean;
   zoom: number;
   canUndo: boolean;
@@ -79,17 +87,21 @@ interface ToolbarProps {
   onOpenFile: () => void;
   onSave: () => void;
   onSaveAs: () => void;
+  onExportPdf: () => void;
   onAddPage: () => void;
   onToggleBookmark: () => void;
   onJumpToPage: (pageIndex: number) => void;
   onChangeLayoutMode: (mode: NotebookLayoutMode) => void;
   onToggleRedMargin: () => void;
+  onChangeTheme: (theme: ThemePreference) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onSetZoomPreset: (scale: number) => void;
   onEnableFitToScreen: () => void;
   onToggleAllRedactions: () => void;
   onToggleRedactionMark: () => void;
+  onInsertMath: (mode: 'inline' | 'block') => void;
+  onInsertCodeBlock: () => void;
   onPickImageFiles: (files: File[]) => void;
   onInstall: () => void;
   onShowInstallGuide: () => void;
@@ -116,6 +128,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   currentPageBookmarked,
   layoutMode,
   showRedMargin,
+  themePreference,
   fitToScreen,
   zoom,
   canUndo,
@@ -133,17 +146,21 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenFile,
   onSave,
   onSaveAs,
+  onExportPdf,
   onAddPage,
   onToggleBookmark,
   onJumpToPage,
   onChangeLayoutMode,
   onToggleRedMargin,
+  onChangeTheme,
   onZoomIn,
   onZoomOut,
   onSetZoomPreset,
   onEnableFitToScreen,
   onToggleAllRedactions,
   onToggleRedactionMark,
+  onInsertMath,
+  onInsertCodeBlock,
   onPickImageFiles,
   onInstall,
   onShowInstallGuide,
@@ -286,7 +303,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       />
 
       {/* Row 1: Top bar — "Kệ vở", notebook name, save status, Save button */}
-      <div className="flex h-11 items-center justify-between gap-3 bg-[#f2ede1] px-3 sm:px-5">
+      <div className="flex h-11 items-center justify-between gap-3 bg-[var(--chrome-bar-bg)] px-3 sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <button
             type="button"
@@ -343,7 +360,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
           {autosaveFailed && (
             <span
-              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800"
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-[var(--surface-danger-border)] bg-[var(--surface-danger-bg)] px-2 py-0.5 text-xs font-medium text-[var(--surface-danger-ink)]"
               role="alert"
               title="Không thể tự động lưu vào trình duyệt (có thể do hết dung lượng hoặc chế độ ẩn danh). Hãy bấm Lưu để ghi vào tệp .ntb."
             >
@@ -370,7 +387,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       {/* Row 2: Microsoft Word-style Ribbon tabs */}
       <nav
-        className="flex h-8 items-end gap-0.5 overflow-x-auto bg-[#f2ede1] px-3 sm:px-5"
+        className="flex h-8 items-end gap-0.5 overflow-x-auto bg-[var(--chrome-bar-bg)] px-3 sm:px-5"
         role="tablist"
         aria-label="Thanh công cụ"
       >
@@ -456,6 +473,19 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <span>Lưu thành</span>
             </button>
 
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onExportPdf}
+              className={labeledBtnClass(false)}
+              title="Xuất cả vở hoặc khoảng trang ra PDF khổ A5 (luôn nền sáng)"
+            >
+              <Printer className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Xuất PDF</span>
+            </button>
+
             {!isInstalled && (
               <>
                 <Divider />
@@ -511,7 +541,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <select
               value={activeFontLabel}
               onChange={(e) => handleFontChange(e.target.value)}
-              className="h-8 max-w-[168px] shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              className="h-8 max-w-[168px] shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
               aria-label="Phông chữ"
               title="Chọn phông chữ tiếng Việt"
             >
@@ -529,7 +559,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <select
               value={FONT_SIZES.includes(activeFontSize) ? activeFontSize : DEFAULT_FONT_SIZE}
               onChange={(e) => handleSizeChange(Number.parseInt(e.target.value, 10))}
-              className="ml-1 h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              className="ml-1 h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
               aria-label="Cỡ chữ"
               title="Chọn cỡ chữ"
             >
@@ -657,7 +687,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors ${
                 isRedaction
                   ? 'bg-[#2f3844] text-white'
-                  : 'border border-[var(--chrome-border)] bg-white/80 text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
+                  : 'border border-[var(--chrome-border)] bg-[var(--surface-input)] text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
               }`}
               title="Bôi đen chữ rồi bấm Che để dán băng che; bấm vào băng để hiện hoặc ẩn"
             >
@@ -713,6 +743,43 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             >
               <ImagePlus className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
               <span>Ảnh</span>
+            </button>
+
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => onInsertMath('inline')}
+              className={labeledBtnClass(false)}
+              title="Chèn công thức toán trong dòng (Alt+=)"
+            >
+              <Sigma className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Công thức</span>
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => onInsertMath('block')}
+              className={labeledBtnClass(false)}
+              title="Chèn công thức toán riêng một dòng"
+            >
+              <Sigma className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+              <span>Công thức dòng riêng</span>
+            </button>
+
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onInsertCodeBlock}
+              className={labeledBtnClass(false)}
+              title="Chèn khối mã nguồn có tô màu cú pháp (chỉ xem và gõ, không chạy code)"
+            >
+              <Code2 className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Khối code</span>
             </button>
 
             <Divider />
@@ -819,14 +886,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         {activeTab === 'view' && (
           <>
             {/* 1 trang / 2 trang */}
-            <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--chrome-border)] bg-black/[0.03] p-0.5">
+            <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] p-0.5">
               <button
                 type="button"
                 onMouseDown={preventFocusLoss}
                 onClick={() => onChangeLayoutMode('single')}
                 className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[4px] px-2.5 text-xs font-medium transition-colors ${
                   layoutMode === 'single'
-                    ? 'bg-white text-[var(--accent)] shadow-sm'
+                    ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Xem 1 trang A5"
@@ -841,7 +908,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 onClick={() => onChangeLayoutMode('spread')}
                 className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[4px] px-2.5 text-xs font-medium transition-colors ${
                   layoutMode === 'spread'
-                    ? 'bg-white text-[var(--accent)] shadow-sm'
+                    ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
                     : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
                 title="Xem 2 trang A5 cạnh nhau"
@@ -854,6 +921,49 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             <Divider />
 
+            {/* Sáng / Tối / Theo hệ thống */}
+            <div
+              className="flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] p-0.5"
+              role="group"
+              aria-label="Giao diện sáng tối"
+            >
+              {(
+                [
+                  {id: 'light', label: 'Sáng', title: 'Chế độ sáng', icon: Sun},
+                  {id: 'dark', label: 'Tối', title: 'Chế độ tối', icon: Moon},
+                  {
+                    id: 'system',
+                    label: 'Hệ thống',
+                    title: 'Tự động theo giao diện Windows / hệ thống',
+                    icon: Monitor,
+                  },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = themePreference === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onMouseDown={preventFocusLoss}
+                    onClick={() => onChangeTheme(item.id)}
+                    className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[4px] px-2 text-xs font-medium transition-colors ${
+                      active
+                        ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                    title={item.title}
+                    aria-pressed={active}
+                  >
+                    <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <Divider />
+
             {/* Lề đỏ */}
             <button
               type="button"
@@ -861,8 +971,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={onToggleRedMargin}
               className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 text-xs font-medium transition-colors ${
                 showRedMargin
-                  ? 'border-[#df8282]/70 bg-red-50/70 text-[#991b1b]'
-                  : 'border-[var(--chrome-border)] bg-white/70 text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]'
+                  ? 'border-[var(--surface-danger-border)] bg-[var(--surface-danger-bg)] text-[var(--surface-danger-ink)]'
+                  : 'border-[var(--chrome-border)] bg-[var(--surface-input)] text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]'
               }`}
               title="Bật hoặc tắt đường lề đỏ bên trái trang vở"
               aria-pressed={showRedMargin}
@@ -901,7 +1011,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                 }
                 editor?.commands.focus();
               }}
-              className="h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              className="h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
               aria-label="Mức thu phóng"
               title="Chọn mức thu phóng trang"
             >

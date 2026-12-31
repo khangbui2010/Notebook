@@ -9,6 +9,33 @@ import {
   createEmptyContent,
 } from '../../types/notebook';
 import {LineScale} from '../extensions/lineScale';
+import {renderLatexIntoElement} from '../extensions/math';
+
+function hydrateMeasureMath(root: HTMLElement, lineSpacing: number): void {
+  const inlineEls = root.querySelectorAll<HTMLElement>('.ntb-math-inline');
+  inlineEls.forEach((el) => {
+    const latex = el.getAttribute('data-latex') ?? '';
+    renderLatexIntoElement(el, latex, false);
+  });
+
+  const blockEls = root.querySelectorAll<HTMLElement>('.ntb-math-block');
+  blockEls.forEach((el) => {
+    const latex = el.getAttribute('data-latex') ?? '';
+    el.style.height = 'auto';
+    renderLatexIntoElement(el, latex, true);
+    const naturalH = el.getBoundingClientRect().height;
+    const lines = Math.max(2, Math.ceil((naturalH + 10) / lineSpacing));
+    el.style.height = `${lines * lineSpacing}px`;
+  });
+
+  const codeEls = root.querySelectorAll<HTMLElement>(':scope > pre, .ProseMirror > pre');
+  codeEls.forEach((el) => {
+    el.style.minHeight = '0px';
+    const naturalH = el.getBoundingClientRect().height;
+    const lines = Math.max(2, Math.ceil(naturalH / lineSpacing));
+    el.style.minHeight = `${lines * lineSpacing}px`;
+  });
+}
 
 /**
  * Checks whether the ProseMirror document inside a live view exceeds the fixed
@@ -178,6 +205,7 @@ export function splitDocIntoA5Pages(
     }),
     editable: () => false,
   });
+  hydrateMeasureMath(host.editorMount, lineSpacing);
 
   try {
     let safetyCounter = 0;
@@ -210,6 +238,7 @@ export function splitDocIntoA5Pages(
             plugins: lineScalePlugins,
           }),
         );
+        hydrateMeasureMath(host.editorMount, lineSpacing);
 
         if (!doesViewOverflow(view, maxHeight)) {
           break;
@@ -252,6 +281,7 @@ export function splitDocIntoA5Pages(
           plugins: lineScalePlugins,
         }),
       );
+      hydrateMeasureMath(host.editorMount, lineSpacing);
     }
   } finally {
     view.destroy();

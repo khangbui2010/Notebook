@@ -89,7 +89,7 @@ export const NewNotebookModal: React.FC<NewNotebookModalProps> = ({
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Ví dụ: Toán 12, Nhật ký học tập..."
                 maxLength={80}
-                className="w-full rounded-md border border-[var(--chrome-border)] bg-white px-3 py-2 text-sm text-[var(--text-primary)] outline-none transition-colors focus:border-[#1e3a5f] focus:ring-2 focus:ring-[#1e3a5f]/20"
+                className="w-full rounded-md border border-[var(--chrome-border)] bg-[var(--surface-input)] px-3 py-2 text-sm text-[var(--text-primary)] outline-none transition-colors focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent)]/20"
               />
             </div>
 

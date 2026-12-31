@@ -32,6 +32,11 @@
 @import "@fontsource/be-vietnam-pro/latin-700-italic.css";
 @import "@fontsource/be-vietnam-pro/vietnamese-700-italic.css";
 
+/* Bundled KaTeX & MathLive stylesheets + fonts (100% offline, zero CDN) */
+@import "katex/dist/katex.min.css";
+@import "mathlive/fonts.css";
+@import "mathlive/static.css";
+
 @import "tailwindcss";
 
 /*
@@ -42,10 +47,16 @@
   --desk-bg: #ebe6da;
   --desk-bg-subtle: #e2dccd;
   --chrome-bg: #faf7f0;
+  --chrome-bar-bg: #f2ede1;
   --chrome-border: #d8d0c0;
   --chrome-hover: #efe9dc;
   --chrome-active: #e3ebf3;
   --chrome-active-ink: #1e3a5f;
+  --surface-input: rgba(255, 255, 255, 0.92);
+  --surface-card: #ffffff;
+  --surface-danger-bg: #fef2f2;
+  --surface-danger-border: #fecaca;
+  --surface-danger-ink: #991b1b;
 
   --text-primary: #1f242b;
   --text-secondary: #585f68;
@@ -56,20 +67,68 @@
   --accent-ink: #ffffff;
 
   --paper-bg: #fffdf7;
+  --paper-blank-bg: #f8f4ea;
   --paper-rule: #c4d8e8;
   --paper-rule-header: #a8c4dc;
   --paper-margin: #df8282;
   --paper-margin-soft: #efc2c2;
   --paper-ink: #1f242b;
+  --paper-header-muted: #6b7280;
+  --paper-spine-border: #d5cebe;
   --paper-shadow: 0 12px 34px -18px rgba(31, 36, 43, 0.28), 0 2px 8px -2px rgba(31, 36, 43, 0.1);
   --paper-border: #dfd8c8;
 
   --tape-bg: #2f3844;
+  --tape-hover: #3c4755;
   --tape-stripe: rgba(255, 255, 255, 0.06);
   --tape-border: #1e252d;
 
   --ui-font: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
   --notebook-default-font: "Patrick Hand", "Be Vietnam Pro", sans-serif;
+  color-scheme: light;
+}
+
+html.dark {
+  --desk-bg: #13161b;
+  --desk-bg-subtle: #191d24;
+  --chrome-bg: #1c2129;
+  --chrome-bar-bg: #161a21;
+  --chrome-border: #313846;
+  --chrome-hover: #282f3b;
+  --chrome-active: #273b56;
+  --chrome-active-ink: #b9d4f8;
+  --surface-input: #232934;
+  --surface-card: #252b36;
+  --surface-danger-bg: rgba(185, 28, 28, 0.18);
+  --surface-danger-border: rgba(248, 113, 113, 0.45);
+  --surface-danger-ink: #fca5a5;
+
+  --text-primary: #eceef2;
+  --text-secondary: #adb5c2;
+  --text-muted: #828b9a;
+
+  --accent: #4c86c6;
+  --accent-hover: #6099d6;
+  --accent-ink: #0f1722;
+
+  --paper-bg: #1f242c;
+  --paper-blank-bg: #1a1e25;
+  --paper-rule: #344155;
+  --paper-rule-header: #415169;
+  --paper-margin: #c25b5b;
+  --paper-margin-soft: rgba(194, 91, 91, 0.35);
+  --paper-ink: #eceef2;
+  --paper-header-muted: #98a2b3;
+  --paper-spine-border: #2c3340;
+  --paper-shadow: 0 18px 40px -18px rgba(0, 0, 0, 0.65), 0 2px 10px -2px rgba(0, 0, 0, 0.45);
+  --paper-border: #323947;
+
+  --tape-bg: #3b4656;
+  --tape-hover: #4b586b;
+  --tape-stripe: rgba(255, 255, 255, 0.08);
+  --tape-border: #5a687d;
+
+  color-scheme: dark;
 }
 
 @layer base {
@@ -130,7 +189,7 @@
 .notebook-spread .notebook-sheet-left {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
-  border-right: 1px solid #d5cebe;
+  border-right: 1px solid var(--paper-spine-border);
 }
 
 .notebook-spread .notebook-sheet-right {
@@ -253,6 +312,16 @@
   vertical-align: baseline;
 }
 
+/* Visual-only readability boost for dark inline text colors in dark mode (never alters saved data) */
+html.dark .notebook-lined-area .ProseMirror span[data-dark-ink] {
+  color: var(--dark-ink) !important;
+}
+
+/* Never alter colors of inserted photos/images in dark mode */
+.notebook-sheet img {
+  filter: none !important;
+}
+
 /* Tab / Shift+Tab paragraph indentation */
 .notebook-lined-area .ProseMirror p[data-indent="1"] { padding-left: calc(var(--indent-step) * 1); }
 .notebook-lined-area .ProseMirror p[data-indent="2"] { padding-left: calc(var(--indent-step) * 2); }
@@ -274,6 +343,16 @@
   vertical-align: baseline;
 }
 
+html.dark .notebook-lined-area .ProseMirror mark {
+  mix-blend-mode: normal;
+  color: #1f242b !important;
+  filter: brightness(0.9);
+}
+
+html.dark .notebook-lined-area .ProseMirror mark span {
+  color: #1f242b !important;
+}
+
 /* Placeholder on empty first line */
 .notebook-lined-area .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
@@ -282,6 +361,10 @@
   pointer-events: none;
   height: 0;
   font-style: italic;
+}
+
+html.dark .notebook-lined-area .ProseMirror p.is-editor-empty:first-child::before {
+  color: #677285;
 }
 
 /* "Băng che" masking tape */
@@ -316,7 +399,253 @@
 }
 
 .notebook-lined-area .ProseMirror .ntb-redaction:hover {
-  background-color: #3c4755;
+  background-color: var(--tape-hover);
+}
+
+/* KaTeX Math formulas (inline & ruled-line-snapped block) */
+.notebook-lined-area .ProseMirror .ntb-math-inline {
+  display: inline-block;
+  vertical-align: baseline;
+  line-height: 1;
+  padding: 0 3px;
+  margin: 0 1px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--paper-ink);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-inline .katex {
+  font-size: 1.02em;
+  line-height: 1;
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-inline:hover {
+  background-color: rgba(30, 58, 95, 0.08);
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-math-inline:hover {
+  background-color: rgba(185, 212, 248, 0.14);
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-inline.is-selected {
+  background-color: var(--chrome-active);
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-block {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(var(--line-h) * 2);
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  overflow-x: auto;
+  overflow-y: hidden;
+  color: var(--paper-ink);
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-block-inner .katex-display {
+  margin: 0 !important;
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-block:hover {
+  background-color: rgba(30, 58, 95, 0.06);
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-math-block:hover {
+  background-color: rgba(185, 212, 248, 0.1);
+}
+
+.notebook-lined-area .ProseMirror .ntb-math-block.is-selected {
+  background-color: var(--chrome-active);
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+
+.ntb-mathlive-field {
+  display: block;
+  width: 100%;
+  min-height: 46px;
+  font-size: 20px;
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  outline: none;
+  --caret-color: var(--accent);
+  --selection-background-color: var(--chrome-active);
+  --selection-color: var(--text-primary);
+  --contains-highlight-background-color: rgba(76, 134, 198, 0.12);
+}
+
+/* Syntax-highlighted Code Block (snapped to multiples of --line-h = 38px) */
+.notebook-lined-area .ProseMirror .ntb-code-block-outer {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: calc(var(--line-h) * 2);
+  margin: 0;
+  padding: 0;
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-block {
+  --code-bg: #f4f1ea;
+  --code-header-bg: #ebe6da;
+  --code-border: #d5cdbc;
+  --code-ink: #1f242b;
+  --code-muted: #5f6773;
+  --tok-comment: #6a737d;
+  --tok-keyword: #a626a4;
+  --tok-string: #2b7a38;
+  --tok-number: #b45309;
+  --tok-title: #1d4ed8;
+  --tok-attr: #9a3412;
+
+  border: 1px solid var(--code-border);
+  border-radius: 6px;
+  background-color: var(--code-bg);
+  color: var(--code-ink);
+  overflow: hidden;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-code-block {
+  --code-bg: #161a21;
+  --code-header-bg: #1c222d;
+  --code-border: #323c4e;
+  --code-ink: #e5e9f0;
+  --code-muted: #98a2b3;
+  --tok-comment: #7f8ca3;
+  --tok-keyword: #c792ea;
+  --tok-string: #a3be8c;
+  --tok-number: #f0b27a;
+  --tok-title: #82aaff;
+  --tok-attr: #f78c6c;
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  background-color: var(--code-header-bg);
+  border-bottom: 1px solid var(--code-border);
+  font-family: var(--ui-font);
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-lang-select {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--code-border);
+  background-color: var(--surface-input);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--code-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-copy-btn:hover {
+  background-color: var(--chrome-hover);
+  color: var(--text-primary);
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-pre,
+.notebook-lined-area .ProseMirror > pre {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  background-color: var(--code-bg, #f4f1ea);
+  color: var(--code-ink, #1f242b);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre;
+  word-break: normal;
+  tab-size: 2;
+}
+
+/* Fallback styling for un-decorated offscreen pagination measurement <pre> */
+.notebook-lined-area-measure .ProseMirror > pre {
+  border: 1px solid #d5cdbc;
+  border-radius: 6px;
+  padding-top: 36px; /* accounts for 28px header + 8px top padding */
+  padding-bottom: 10px;
+}
+
+.notebook-lined-area .ProseMirror .ntb-code-pre code {
+  display: block;
+  background: transparent !important;
+  padding: 0 !important;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.ntb-code-block .hljs-comment,
+.ntb-code-block .hljs-quote { color: var(--tok-comment); font-style: italic; }
+.ntb-code-block .hljs-keyword,
+.ntb-code-block .hljs-selector-tag,
+.ntb-code-block .hljs-subst,
+.ntb-code-block .hljs-built_in { color: var(--tok-keyword); }
+.ntb-code-block .hljs-string,
+.ntb-code-block .hljs-doctag,
+.ntb-code-block .hljs-regexp { color: var(--tok-string); }
+.ntb-code-block .hljs-number,
+.ntb-code-block .hljs-literal,
+.ntb-code-block .hljs-symbol { color: var(--tok-number); }
+.ntb-code-block .hljs-title,
+.ntb-code-block .hljs-section,
+.ntb-code-block .hljs-function { color: var(--tok-title); }
+.ntb-code-block .hljs-attr,
+.ntb-code-block .hljs-attribute,
+.ntb-code-block .hljs-variable,
+.ntb-code-block .hljs-params,
+.ntb-code-block .hljs-type { color: var(--tok-attr); }
+
+/* Ctrl+F Search match highlights (zero line-height drift) */
+.notebook-lined-area .ProseMirror .ntb-search-match {
+  background-color: rgba(250, 204, 21, 0.42);
+  border-radius: 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.notebook-lined-area .ProseMirror .ntb-search-match-active {
+  background-color: rgba(249, 115, 22, 0.65);
+  color: #111827 !important;
+  box-shadow: 0 0 0 1.5px #ea580c;
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-search-match {
+  background-color: rgba(250, 204, 21, 0.34);
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-search-match-active {
+  background-color: rgba(251, 146, 60, 0.72);
+  color: #111827 !important;
+  box-shadow: 0 0 0 1.5px #fb923c;
 }
 
 /* Scrollbar subtlety for desktop desk canvas */
@@ -340,6 +669,14 @@
   background-color: rgba(31, 36, 43, 0.32);
 }
 
+html.dark ::-webkit-scrollbar-thumb {
+  background-color: rgba(236, 238, 242, 0.2);
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(236, 238, 242, 0.34);
+}
+
 /* Quiet keyboard focus rings */
 button:focus-visible,
 select:focus-visible,
@@ -348,3 +685,159 @@ a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* Revealed redaction styling used in PDF export */
+.ntb-print-root .ntb-redaction-revealed {
+  background-color: rgba(100, 116, 139, 0.14) !important;
+  background-image: none !important;
+  color: #1f242b !important;
+  box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.35) !important;
+}
+
+.ntb-print-root .ntb-redaction-revealed * {
+  color: inherit !important;
+}
+
+.ntb-print-code-lang {
+  font-size: 11px;
+  font-weight: 600;
+  color: #585f68;
+}
+
+/*
+ * Offscreen print portal while mounted before window.print() so KaTeX blocks,
+ * code blocks, and images lay out at exact 560px A5 width and snap to 38px lines.
+ */
+.ntb-print-root {
+  --desk-bg: #ebe6da;
+  --chrome-bg: #faf7f0;
+  --chrome-border: #d8d0c0;
+  --chrome-hover: #efe9dc;
+  --chrome-active: #e3ebf3;
+  --chrome-active-ink: #1e3a5f;
+  --surface-input: #ffffff;
+  --surface-card: #ffffff;
+  --text-primary: #1f242b;
+  --text-secondary: #585f68;
+  --text-muted: #787f87;
+  --accent: #1e3a5f;
+  --paper-bg: #fffdf7;
+  --paper-blank-bg: #f8f4ea;
+  --paper-rule: #c4d8e8;
+  --paper-rule-header: #a8c4dc;
+  --paper-margin: #df8282;
+  --paper-margin-soft: #efc2c2;
+  --paper-ink: #1f242b;
+  --paper-header-muted: #6b7280;
+  --paper-spine-border: #d5cebe;
+  --paper-border: #dfd8c8;
+  --tape-bg: #2f3844;
+  --tape-hover: #3c4755;
+  --tape-stripe: rgba(255, 255, 255, 0.06);
+  --tape-border: #1e252d;
+  color-scheme: light;
+
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 560px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* Always force light ink & light code block palette inside PDF export */
+.ntb-print-root .notebook-lined-area .ProseMirror span[data-dark-ink] {
+  color: inherit !important;
+}
+
+.ntb-print-root .notebook-lined-area .ProseMirror mark {
+  mix-blend-mode: multiply !important;
+  filter: none !important;
+}
+
+.ntb-print-root .notebook-lined-area .ProseMirror mark,
+.ntb-print-root .notebook-lined-area .ProseMirror mark span {
+  color: inherit !important;
+}
+
+.ntb-print-root .notebook-lined-area .ProseMirror .ntb-code-block {
+  --code-bg: #f4f1ea !important;
+  --code-header-bg: #ebe6da !important;
+  --code-border: #d5cdbc !important;
+  --code-ink: #1f242b !important;
+  --code-muted: #5f6773 !important;
+  --tok-comment: #6a737d !important;
+  --tok-keyword: #a626a4 !important;
+  --tok-string: #2b7a38 !important;
+  --tok-number: #b45309 !important;
+  --tok-title: #1d4ed8 !important;
+  --tok-attr: #9a3412 !important;
+}
+
+@page {
+  size: A5 portrait;
+  margin: 0;
+}
+
+@media print {
+  html,
+  body,
+  html.dark,
+  html.dark body {
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fffdf7 !important;
+    color: #1f242b !important;
+    color-scheme: light !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    overflow: visible !important;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  .ntb-print-root {
+    position: static !important;
+    left: auto !important;
+    top: auto !important;
+    width: auto !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+    z-index: auto !important;
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .ntb-print-root * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .ntb-print-root .ntb-print-page {
+    width: 148mm !important;
+    height: 210mm !important;
+    margin: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: hidden !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    break-after: page !important;
+    page-break-after: always !important;
+  }
+
+  .ntb-print-root .ntb-print-page:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+}
+
