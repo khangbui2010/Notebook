@@ -19,6 +19,8 @@ import {
   DEFAULT_PAGE_SETTINGS,
   migratePageTitlesToToc,
   NTB_FORMAT_VERSION,
+  sanitizePageFloat,
+  sanitizePageGraph,
   sanitizeTocItems,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
@@ -28,6 +30,8 @@ import {
   type NotebookImageLayer,
   type NotebookMeta,
   type NotebookPage,
+  type NotebookPageFloat,
+  type NotebookPageGraph,
   type NotebookPageImage,
   type NotebookPageIndexEntry,
   type NotebookPageTable,
@@ -50,6 +54,8 @@ const MAX_ZIP_ENTRIES = 2500;
 const MAX_PAGES = 1000;
 const MAX_IMAGES_PER_PAGE = 50;
 const MAX_TABLES_PER_PAGE = 20;
+const MAX_GRAPHS_PER_PAGE = 20;
+const MAX_FLOATS_PER_PAGE = 30;
 const MAX_TABLE_ROWS = 30;
 const MAX_TABLE_COLS = 12;
 const MAX_JSON_DEPTH = 20;
@@ -577,12 +583,16 @@ export async function packNotebookToNtb(
     const file = `${PAGES_FOLDER}/page-${safeId}.json`;
     const activeImages = (page.images ?? []).filter((img) => referencedIds.has(img.assetId));
     const activeTables = page.tables ?? [];
+    const activeGraphs = page.graphs ?? [];
+    const activeFloats = page.floats ?? [];
 
     // Keep TipTap `type: 'doc'` + `content` intact at root level for backwards compatibility,
-    // attaching `images` and `tables` cleanly only when present (no base64 anywhere).
+    // attaching `images`, `tables`, `graphs`, and `floats` cleanly only when present.
     const payload: Record<string, unknown> = {...page.content};
     if (activeImages.length > 0) payload.images = activeImages;
     if (activeTables.length > 0) payload.tables = activeTables;
+    if (activeGraphs.length > 0) payload.graphs = activeGraphs;
+    if (activeFloats.length > 0) payload.floats = activeFloats;
     zip.file(file, JSON.stringify(payload));
 
     const bookmarked = Boolean(page.bookmarked);
@@ -859,6 +869,20 @@ export async function unpackNotebookFromNtb(
         ? sanitizePageImages(parsedPage.images, validAssetIds)
         : [];
       const pageTables = isRecord(parsedPage) ? sanitizePageTables(parsedPage.tables) : [];
+      const pageGraphs: NotebookPageGraph[] =
+        isRecord(parsedPage) && Array.isArray(parsedPage.graphs)
+          ? parsedPage.graphs
+              .slice(0, MAX_GRAPHS_PER_PAGE)
+              .map(sanitizePageGraph)
+              .filter((item): item is NotebookPageGraph => item !== null)
+          : [];
+      const pageFloats: NotebookPageFloat[] =
+        isRecord(parsedPage) && Array.isArray(parsedPage.floats)
+          ? parsedPage.floats
+              .slice(0, MAX_FLOATS_PER_PAGE)
+              .map(sanitizePageFloat)
+              .filter((item): item is NotebookPageFloat => item !== null)
+          : [];
 
       const bookmarked = Boolean(rawEntry.bookmarked);
       const title = sanitizeMetaText(rawEntry.title, 120);
@@ -878,6 +902,8 @@ export async function unpackNotebookFromNtb(
         content: sanitizeNotebookContent(parsedPage),
         images: pageImages,
         tables: pageTables,
+        graphs: pageGraphs,
+        floats: pageFloats,
       });
     }
 

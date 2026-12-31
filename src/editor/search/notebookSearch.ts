@@ -2,7 +2,14 @@ import type {Schema} from '@tiptap/pm/model';
 import type {NotebookPage, TocItem} from '../../types/notebook';
 import {buildBlockLocationMap, buildPageIndexMap, resolveTocLocation} from '../../utils/tocTree';
 
-export type SearchMetaKind = 'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem';
+export type SearchMetaKind =
+  | 'title'
+  | 'bookmarkName'
+  | 'bookmarkDescription'
+  | 'tocItem'
+  | 'floatCode'
+  | 'floatMath'
+  | 'graphTitle';
 
 export interface SearchMatch {
   pageIndex: number;
@@ -15,6 +22,8 @@ export interface SearchMatch {
   colIndex?: number;
   metaKind?: SearchMetaKind;
   tocItemId?: string;
+  floatId?: string;
+  graphId?: string;
   snippet?: string;
 }
 
@@ -228,6 +237,54 @@ export function findAllMatchesInNotebook(
             // Skip malformed cell content safely
           }
         }
+      }
+    }
+
+    const floats = Array.isArray(page.floats) ? page.floats : [];
+    for (const fl of floats) {
+      if (fl.kind === 'code') {
+        const ranges = findNormalizedRanges(fl.code, needle);
+        for (const r of ranges) {
+          matches.push({
+            pageIndex,
+            pageId: page.id,
+            from: r.start,
+            to: r.end,
+            isMathAtom: false,
+            metaKind: 'floatCode',
+            floatId: fl.id,
+            snippet: fl.code.slice(Math.max(0, r.start - 16), r.end + 24),
+          });
+        }
+      } else if (fl.kind === 'math') {
+        if (fl.latex && findNormalizedRanges(fl.latex, needle).length > 0) {
+          matches.push({
+            pageIndex,
+            pageId: page.id,
+            from: 0,
+            to: fl.latex.length,
+            isMathAtom: true,
+            metaKind: 'floatMath',
+            floatId: fl.id,
+            snippet: fl.latex,
+          });
+        }
+      }
+    }
+
+    const graphs = Array.isArray(page.graphs) ? page.graphs : [];
+    for (const gr of graphs) {
+      if (gr.title && findNormalizedRanges(gr.title, needle).length > 0) {
+        matches.push({
+          pageIndex,
+          pageId: page.id,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'graphTitle',
+          graphId: gr.id,
+          snippet: gr.title,
+        });
       }
     }
   }

@@ -21,6 +21,8 @@ export const TABLE_AREA_TOP_PX = 41;
 export const TABLE_MIN_COL_WIDTH_PX = 44;
 export const TABLE_SIDE_PAD_PX = 4;
 export const TABLE_MAX_WIDTH_PX = A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX * 2; // 612px
+export const FLOAT_MIN_WIDTH_PX = 140;
+export const FLOAT_MAX_WIDTH_PX = TABLE_MAX_WIDTH_PX;
 
 export type NotebookTheme = 'light'; // Future: | 'dark'
 export type NotebookLayoutMode = 'single' | 'spread';
@@ -97,6 +99,93 @@ export interface NotebookPageTable {
   rows: NotebookPageTableCell[][];
 }
 
+export type GraphMode = 'network' | 'function';
+
+export interface GraphWeightDef {
+  id: string;
+  name: string;
+  visible: boolean;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  x: number; // 0..1 normalized inside graph canvas
+  y: number; // 0..1 normalized inside graph canvas
+  color?: string;
+  weights?: Record<string, string>;
+  labelOffsetX?: number; // px offset relative to 540x340 base canvas
+  labelOffsetY?: number;
+}
+
+export interface GraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  weight?: string; // legacy single-weight field kept for older readers
+  color?: string;
+  weights?: Record<string, string>;
+  labelOffsetX?: number; // px offset relative to 540x340 base canvas
+  labelOffsetY?: number;
+}
+
+export interface GraphNetworkData {
+  directed: boolean;
+  weightDefs?: GraphWeightDef[];
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface GraphFunctionSeries {
+  id: string;
+  expr: string;
+  latex?: string;
+  color: string;
+  visible: boolean;
+}
+
+export interface GraphFunctionData {
+  functions: GraphFunctionSeries[];
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+}
+
+export interface NotebookPageGraph {
+  id: string;
+  x: number; // ratio 0..1 relative to 620 × 877 page box
+  y: number;
+  width: number;
+  height: number;
+  layer: NotebookImageLayer;
+  mode: GraphMode;
+  title?: string;
+  network: GraphNetworkData;
+  plot: GraphFunctionData;
+}
+
+export interface NotebookPageCodeFloat {
+  id: string;
+  kind: 'code';
+  x: number; // px from page left edge
+  y: number; // px from top of 30-line writing area (snapped to 27px)
+  width: number; // px
+  language: string;
+  code: string;
+}
+
+export interface NotebookPageMathFloat {
+  id: string;
+  kind: 'math';
+  x: number;
+  y: number;
+  width: number;
+  latex: string;
+}
+
+export type NotebookPageFloat = NotebookPageCodeFloat | NotebookPageMathFloat;
+
 export interface NotebookPage {
   id: string;
   bookmarked: boolean;
@@ -106,6 +195,8 @@ export interface NotebookPage {
   content: JSONContent;
   images?: NotebookPageImage[];
   tables?: NotebookPageTable[];
+  graphs?: NotebookPageGraph[];
+  floats?: NotebookPageFloat[];
 }
 
 export interface NotebookMeta {
@@ -274,6 +365,117 @@ export function createNewTable(rowCount: number, colCount: number): NotebookPage
   };
 }
 
+export function createGraphId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `grp-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createFloatId(kind: 'code' | 'math'): string {
+  const prefix = kind === 'code' ? 'fcd' : 'fmt';
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createDefaultGraphData(): Pick<NotebookPageGraph, 'mode' | 'title' | 'network' | 'plot'> {
+  return {
+    mode: 'function',
+    title: '',
+    network: {
+      directed: false,
+      weightDefs: [{id: 'w-1', name: 'w', visible: true}],
+      nodes: [
+        {id: 'n-1', label: 'A', x: 0.25, y: 0.35},
+        {id: 'n-2', label: 'B', x: 0.72, y: 0.3},
+        {id: 'n-3', label: 'C', x: 0.5, y: 0.75},
+      ],
+      edges: [
+        {id: 'e-1', from: 'n-1', to: 'n-2', weight: '4', weights: {'w-1': '4'}},
+        {id: 'e-2', from: 'n-2', to: 'n-3', weight: '2', weights: {'w-1': '2'}},
+        {id: 'e-3', from: 'n-1', to: 'n-3', weight: '5', weights: {'w-1': '5'}},
+      ],
+    },
+    plot: {
+      functions: [
+        {id: 'f-1', expr: 'sin(x)', latex: '\\sin\\left(x\\right)', color: '#1d4ed8', visible: true},
+      ],
+      xMin: -8,
+      xMax: 8,
+      yMin: -5,
+      yMax: 5,
+    },
+  };
+}
+
+export function createNewGraph(
+  data: Pick<NotebookPageGraph, 'mode' | 'title' | 'network' | 'plot'>,
+): NotebookPageGraph {
+  const width = 0.62;
+  const height = 0.34;
+  return {
+    id: createGraphId(),
+    x: Number(((1 - width) / 2).toFixed(4)),
+    y: 0.16,
+    width,
+    height,
+    layer: 'above',
+    ...data,
+  };
+}
+
+export function createNewCodeFloat(
+  language = 'javascript',
+  code = '',
+  opts?: {x?: number; y?: number; width?: number},
+): NotebookPageCodeFloat {
+  const width = Math.max(
+    FLOAT_MIN_WIDTH_PX,
+    Math.min(FLOAT_MAX_WIDTH_PX, Math.round(opts?.width ?? 460)),
+  );
+  const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - width);
+  const defaultX = Math.round((A5_PAGE_WIDTH_PX - width) / 2);
+  const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(opts?.x ?? defaultX)));
+  const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX * 2);
+  const rawY = opts?.y ?? A5_LINE_HEIGHT_PX * 2;
+  const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+  return {
+    id: createFloatId('code'),
+    kind: 'code',
+    x,
+    y,
+    width,
+    language,
+    code,
+  };
+}
+
+export function createNewMathFloat(
+  latex: string,
+  opts?: {x?: number; y?: number; width?: number},
+): NotebookPageMathFloat {
+  const width = Math.max(
+    FLOAT_MIN_WIDTH_PX,
+    Math.min(FLOAT_MAX_WIDTH_PX, Math.round(opts?.width ?? 360)),
+  );
+  const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - width);
+  const defaultX = Math.round((A5_PAGE_WIDTH_PX - width) / 2);
+  const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(opts?.x ?? defaultX)));
+  const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX * 2);
+  const rawY = opts?.y ?? A5_LINE_HEIGHT_PX * 2;
+  const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+  return {
+    id: createFloatId('math'),
+    kind: 'math',
+    x,
+    y,
+    width,
+    latex,
+  };
+}
+
 export function createBlankPage(id?: string): NotebookPage {
   return {
     id: id ?? createPageId(),
@@ -281,6 +483,8 @@ export function createBlankPage(id?: string): NotebookPage {
     content: createEmptyContent(),
     images: [],
     tables: [],
+    graphs: [],
+    floats: [],
   };
 }
 
@@ -288,9 +492,13 @@ export function isPageEmpty(
   content: JSONContent | null | undefined,
   images?: NotebookPageImage[],
   tables?: NotebookPageTable[],
+  graphs?: NotebookPageGraph[],
+  floats?: NotebookPageFloat[],
 ): boolean {
   if (Array.isArray(images) && images.length > 0) return false;
   if (Array.isArray(tables) && tables.length > 0) return false;
+  if (Array.isArray(graphs) && graphs.length > 0) return false;
+  if (Array.isArray(floats) && floats.length > 0) return false;
   if (!content || !Array.isArray(content.content) || content.content.length === 0) {
     return true;
   }
@@ -429,6 +637,248 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
   const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
 
   return {id, x, y, colWidths, rows};
+}
+
+export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const id = typeof obj.id === 'string' && safeIdRe.test(obj.id) ? obj.id : createGraphId();
+  const num = (v: unknown, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fb;
+
+  const width = Math.max(0.14, Math.min(1, num(obj.width, 0.62)));
+  const height = Math.max(0.1, Math.min(1, num(obj.height, 0.34)));
+  const x = Math.max(0, Math.min(1 - width, num(obj.x, (1 - width) / 2)));
+  const y = Math.max(0, Math.min(1 - height, num(obj.y, 0.16)));
+  const layer: NotebookImageLayer = obj.layer === 'below' ? 'below' : 'above';
+  const mode: GraphMode = obj.mode === 'network' ? 'network' : 'function';
+  const title =
+    typeof obj.title === 'string'
+      ? obj.title.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120)
+      : '';
+
+  const fallback = createDefaultGraphData();
+  const rawNet =
+    typeof obj.network === 'object' && obj.network !== null
+      ? (obj.network as Record<string, unknown>)
+      : null;
+
+  const hexRe = /^#[0-9a-fA-F]{6}$/;
+  const sanitizeWeightsMap = (rawMap: unknown, allowedIds: Set<string>): Record<string, string> | undefined => {
+    if (typeof rawMap !== 'object' || rawMap === null) return undefined;
+    const out: Record<string, string> = {};
+    let hasAny = false;
+    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+      if (!safeIdRe.test(k) || !allowedIds.has(k)) continue;
+      const str =
+        typeof v === 'string'
+          ? v.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32)
+          : typeof v === 'number' && Number.isFinite(v)
+            ? String(v)
+            : '';
+      if (str) {
+        out[k] = str;
+        hasAny = true;
+      }
+    }
+    return hasAny ? out : undefined;
+  };
+
+  const weightDefs: GraphWeightDef[] = [];
+  const weightDefIds = new Set<string>();
+  if (rawNet && Array.isArray(rawNet.weightDefs)) {
+    for (const rawDef of rawNet.weightDefs.slice(0, 12)) {
+      if (typeof rawDef !== 'object' || rawDef === null) continue;
+      const d = rawDef as Record<string, unknown>;
+      const wid = typeof d.id === 'string' && safeIdRe.test(d.id) ? d.id : `w-${weightDefs.length + 1}`;
+      if (weightDefIds.has(wid)) continue;
+      const wname =
+        typeof d.name === 'string'
+          ? d.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 20) || `w${weightDefs.length + 1}`
+          : `w${weightDefs.length + 1}`;
+      weightDefIds.add(wid);
+      weightDefs.push({id: wid, name: wname, visible: d.visible !== false});
+    }
+  }
+
+  const ensureLegacyWeightDef = (): string => {
+    if (weightDefs.length > 0) return weightDefs[0].id;
+    const wid = 'w-1';
+    weightDefIds.add(wid);
+    weightDefs.push({id: wid, name: 'w', visible: true});
+    return wid;
+  };
+
+  const clampOffset = (v: unknown): number | undefined => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    const rounded = Number(Math.max(-400, Math.min(400, v)).toFixed(2));
+    return rounded === 0 ? undefined : rounded;
+  };
+
+  const nodes: GraphNode[] = [];
+  const nodeIdSet = new Set<string>();
+  if (rawNet && Array.isArray(rawNet.nodes)) {
+    for (const rawNode of rawNet.nodes.slice(0, 80)) {
+      if (typeof rawNode !== 'object' || rawNode === null) continue;
+      const n = rawNode as Record<string, unknown>;
+      const nid = typeof n.id === 'string' && safeIdRe.test(n.id) ? n.id : `n-${nodes.length + 1}`;
+      if (nodeIdSet.has(nid)) continue;
+      nodeIdSet.add(nid);
+      const label =
+        typeof n.label === 'string'
+          ? n.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 24) || nid
+          : nid;
+      const color = typeof n.color === 'string' && hexRe.test(n.color) ? n.color : undefined;
+      const weights = sanitizeWeightsMap(n.weights, weightDefIds);
+      const labelOffsetX = clampOffset(n.labelOffsetX);
+      const labelOffsetY = clampOffset(n.labelOffsetY);
+      nodes.push({
+        id: nid,
+        label,
+        x: Math.max(0.05, Math.min(0.95, num(n.x, 0.5))),
+        y: Math.max(0.07, Math.min(0.93, num(n.y, 0.5))),
+        ...(color ? {color} : {}),
+        ...(weights ? {weights} : {}),
+        ...(labelOffsetX !== undefined ? {labelOffsetX} : {}),
+        ...(labelOffsetY !== undefined ? {labelOffsetY} : {}),
+      });
+    }
+  }
+
+  const edges: GraphEdge[] = [];
+  const edgeIdSet = new Set<string>();
+  if (rawNet && Array.isArray(rawNet.edges)) {
+    for (const rawEdge of rawNet.edges.slice(0, 200)) {
+      if (typeof rawEdge !== 'object' || rawEdge === null) continue;
+      const e = rawEdge as Record<string, unknown>;
+      const from = typeof e.from === 'string' ? e.from : '';
+      const to = typeof e.to === 'string' ? e.to : '';
+      if (!nodeIdSet.has(from) || !nodeIdSet.has(to)) continue;
+      let eid = typeof e.id === 'string' && safeIdRe.test(e.id) ? e.id : `e-${edges.length + 1}`;
+      while (edgeIdSet.has(eid)) eid = `e-${edges.length + 1}-${Math.random().toString(36).slice(2, 5)}`;
+      edgeIdSet.add(eid);
+      const legacyWeight =
+        typeof e.weight === 'string'
+          ? e.weight.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32)
+          : typeof e.weight === 'number' && Number.isFinite(e.weight)
+            ? String(e.weight)
+            : '';
+      const color = typeof e.color === 'string' && hexRe.test(e.color) ? e.color : undefined;
+      let weights = sanitizeWeightsMap(e.weights, weightDefIds);
+      if (!weights && legacyWeight) {
+        const defId = ensureLegacyWeightDef();
+        weights = {[defId]: legacyWeight};
+      }
+      const labelOffsetX = clampOffset(e.labelOffsetX);
+      const labelOffsetY = clampOffset(e.labelOffsetY);
+      edges.push({
+        id: eid,
+        from,
+        to,
+        ...(legacyWeight ? {weight: legacyWeight} : {}),
+        ...(color ? {color} : {}),
+        ...(weights ? {weights} : {}),
+        ...(labelOffsetX !== undefined ? {labelOffsetX} : {}),
+        ...(labelOffsetY !== undefined ? {labelOffsetY} : {}),
+      });
+    }
+  }
+
+  const network: GraphNetworkData = rawNet
+    ? {
+        directed: Boolean(rawNet.directed),
+        ...(weightDefs.length > 0 ? {weightDefs} : {}),
+        nodes,
+        edges,
+      }
+    : fallback.network;
+
+  const rawPlot =
+    typeof obj.plot === 'object' && obj.plot !== null
+      ? (obj.plot as Record<string, unknown>)
+      : null;
+
+  const functions: GraphFunctionSeries[] = [];
+  if (rawPlot && Array.isArray(rawPlot.functions)) {
+    for (const rawFn of rawPlot.functions.slice(0, 12)) {
+      if (typeof rawFn !== 'object' || rawFn === null) continue;
+      const f = rawFn as Record<string, unknown>;
+      const fid = typeof f.id === 'string' && safeIdRe.test(f.id) ? f.id : `f-${functions.length + 1}`;
+      const expr = typeof f.expr === 'string' ? f.expr.replace(/\0/g, '').slice(0, 1200) : '';
+      const latex =
+        typeof f.latex === 'string' ? f.latex.replace(/\0/g, '').slice(0, 600) : undefined;
+      const color = typeof f.color === 'string' && hexRe.test(f.color) ? f.color : '#1d4ed8';
+      const visible = f.visible !== false;
+      functions.push({id: fid, expr, ...(latex !== undefined ? {latex} : {}), color, visible});
+    }
+  }
+
+  let xMin = num(rawPlot?.xMin, fallback.plot.xMin);
+  let xMax = num(rawPlot?.xMax, fallback.plot.xMax);
+  let yMin = num(rawPlot?.yMin, fallback.plot.yMin);
+  let yMax = num(rawPlot?.yMax, fallback.plot.yMax);
+  if (!(xMax > xMin)) {
+    xMin = -8;
+    xMax = 8;
+  }
+  if (!(yMax > yMin)) {
+    yMin = -5;
+    yMax = 5;
+  }
+
+  const plot: GraphFunctionData = rawPlot
+    ? {
+        functions: functions.length > 0 ? functions : fallback.plot.functions,
+        xMin: Math.max(-1e5, Math.min(1e5, xMin)),
+        xMax: Math.max(-1e5, Math.min(1e5, xMax)),
+        yMin: Math.max(-1e5, Math.min(1e5, yMin)),
+        yMax: Math.max(-1e5, Math.min(1e5, yMax)),
+      }
+    : fallback.plot;
+
+  return {
+    id,
+    x,
+    y,
+    width,
+    height,
+    layer,
+    mode,
+    ...(title ? {title} : {}),
+    network,
+    plot,
+  };
+}
+
+export function sanitizePageFloat(raw: unknown): NotebookPageFloat | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  if (obj.kind !== 'code' && obj.kind !== 'math') return null;
+
+  const id =
+    typeof obj.id === 'string' && safeIdRe.test(obj.id) ? obj.id : createFloatId(obj.kind);
+  const rawW = typeof obj.width === 'number' && Number.isFinite(obj.width) ? obj.width : 420;
+  const width = Math.max(FLOAT_MIN_WIDTH_PX, Math.min(FLOAT_MAX_WIDTH_PX, Math.round(rawW)));
+  const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - width);
+  const rawX = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : TABLE_SIDE_PAD_PX;
+  const rawY = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 0;
+  const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX * 2);
+  const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
+  const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+
+  if (obj.kind === 'code') {
+    const language =
+      typeof obj.language === 'string' && /^[a-z0-9_-]{1,32}$/i.test(obj.language)
+        ? obj.language.toLowerCase()
+        : 'plaintext';
+    const code = typeof obj.code === 'string' ? obj.code.replace(/\0/g, '').slice(0, 50_000) : '';
+    return {id, kind: 'code', x, y, width, language, code};
+  }
+
+  const latex = typeof obj.latex === 'string' ? obj.latex.replace(/\0/g, '').slice(0, 4000) : '';
+  return {id, kind: 'math', x, y, width, latex};
 }
 
 function cleanTocText(raw: unknown, maxLen: number): string {
@@ -587,6 +1037,16 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
               .map(sanitizeDraftTable)
               .filter((item): item is NotebookPageTable => item !== null)
           : [];
+        const graphs = Array.isArray(p.graphs)
+          ? p.graphs
+              .map(sanitizePageGraph)
+              .filter((item): item is NotebookPageGraph => item !== null)
+          : [];
+        const floats = Array.isArray(p.floats)
+          ? p.floats
+              .map(sanitizePageFloat)
+              .filter((item): item is NotebookPageFloat => item !== null)
+          : [];
         const cleanOptText = (raw: unknown, maxLen: number): string | undefined => {
           if (typeof raw !== 'string') return undefined;
           const cleaned = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, maxLen);
@@ -610,6 +1070,8 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
               : createEmptyContent(),
           images,
           tables,
+          graphs,
+          floats,
         };
       });
     if (pages.length > 0) {

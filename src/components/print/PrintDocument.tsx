@@ -10,12 +10,18 @@ import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
+  A5_PAGE_HEIGHT_PX,
+  A5_PAGE_WIDTH_PX,
   TABLE_AREA_TOP_PX,
   type NotebookDocument,
   type NotebookPage,
+  type NotebookPageFloat,
+  type NotebookPageGraph,
   type NotebookPageImage,
   type NotebookPageTable,
 } from '../../types/notebook';
+import {GraphSvg} from './../editor/GraphSvg';
+import {HighlightedCodeStatic} from './../editor/PageFloatLayer';
 import {renderStaticTableCellNodes} from '../editor/PageTableLayer';
 
 export interface PrintJobOptions {
@@ -514,6 +520,101 @@ const PrintTableLayer: React.FC<{
   );
 };
 
+const PrintGraphLayer: React.FC<{
+  graphs: NotebookPageGraph[];
+  layer: 'above' | 'below';
+}> = ({graphs, layer}) => {
+  const filtered = graphs.filter((g) => g.layer === layer);
+  if (filtered.length === 0) return null;
+  return (
+    <div
+      className="pointer-events-none absolute inset-0 overflow-hidden"
+      style={{zIndex: layer === 'below' ? 1 : 5}}
+    >
+      {filtered.map((graph) => (
+        <div
+          key={graph.id}
+          style={{
+            position: 'absolute',
+            left: `${graph.x * 100}%`,
+            top: `${graph.y * 100}%`,
+            width: `${graph.width * 100}%`,
+            height: `${graph.height * 100}%`,
+          }}
+        >
+          <GraphSvg
+            graph={graph}
+            width={graph.width * A5_PAGE_WIDTH_PX}
+            height={graph.height * A5_PAGE_HEIGHT_PX}
+            printMode
+            clipIdSuffix={`print-${graph.id}`}
+          />
+        </div>
+      ))}
+    </div>
+  );
+};
+
+const PrintMathFloatItem: React.FC<{latex: string}> = ({latex}) => {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!ref.current) return;
+    renderLatexIntoElement(ref.current, latex, true);
+  }, [latex]);
+  return (
+    <div className="ntb-float-math-block flex w-full items-center justify-center overflow-hidden rounded-md px-2 py-1">
+      <div ref={ref} className="ntb-math-block-inner" />
+    </div>
+  );
+};
+
+const PrintFloatLayer: React.FC<{floats: NotebookPageFloat[]}> = ({floats}) => {
+  if (floats.length === 0) return null;
+  return (
+    <div
+      className="pointer-events-none absolute left-0 right-0 overflow-hidden"
+      style={{
+        top: `${TABLE_AREA_TOP_PX}px`,
+        height: `${A5_CONTENT_HEIGHT_PX}px`,
+        zIndex: 7,
+      }}
+    >
+      {floats.map((fl) => {
+        const safeLang = ALLOWED_CODE_LANGUAGES.has(fl.kind === 'code' ? fl.language : 'plaintext')
+          ? fl.kind === 'code'
+            ? fl.language
+            : 'plaintext'
+          : 'plaintext';
+        const langLabel = CODE_LABEL_MAP.get(safeLang) ?? safeLang;
+        return (
+          <div
+            key={fl.id}
+            style={{
+              position: 'absolute',
+              left: `${fl.x}px`,
+              top: `${fl.y}px`,
+              width: `${fl.width}px`,
+            }}
+          >
+            {fl.kind === 'code' ? (
+              <div className="ntb-code-block ntb-float-code-block w-full">
+                <div className="ntb-code-header" style={{paddingLeft: '8px'}}>
+                  <span className="ntb-print-code-lang">{langLabel}</span>
+                </div>
+                <pre className="ntb-code-pre whitespace-pre-wrap break-words">
+                  <HighlightedCodeStatic language={safeLang} code={fl.code} />
+                </pre>
+              </div>
+            ) : (
+              <PrintMathFloatItem latex={fl.latex} />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
 interface PrintSheetProps {
   page: NotebookPage;
   pageIndex: number;
@@ -554,6 +655,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       style={sheetStyle}
     >
       <PrintImageLayer images={pageImages} layer="below" getAssetUrl={getAssetUrl} />
+      <PrintGraphLayer graphs={page.graphs ?? []} layer="below" />
 
       <div
         className="relative z-[3] h-1 w-full shrink-0"
@@ -618,7 +720,9 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       </footer>
 
       <PrintImageLayer images={pageImages} layer="above" getAssetUrl={getAssetUrl} />
+      <PrintGraphLayer graphs={page.graphs ?? []} layer="above" />
       <PrintTableLayer tables={page.tables ?? []} revealRedactions={revealRedactions} />
+      <PrintFloatLayer floats={page.floats ?? []} />
     </article>
   );
 };

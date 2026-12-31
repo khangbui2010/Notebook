@@ -1,14 +1,16 @@
 import {getSchema} from '@tiptap/core';
 import type {Editor, JSONContent} from '@tiptap/react';
-import {FilePlus2, FolderTree} from 'lucide-react';
+import {FilePlus2, FolderTree, MoveUpRight} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddToTocPopup} from './components/editor/AddToTocPopup';
 import {
   NotebookEditor,
+  type InflowBlockContextTarget,
   type PendingFlashTarget,
   type PendingFocusTarget,
 } from './components/editor/NotebookEditor';
 import {PaginationBar} from './components/editor/PaginationBar';
+import type {SelectedFloatTarget} from './components/editor/PageFloatLayer';
 import type {
   ActiveTableCellTarget,
   SelectedTableTarget,
@@ -24,6 +26,10 @@ import {
   ExportPdfModal,
   type ExportPdfOptions,
 } from './components/modals/ExportPdfModal';
+import {
+  GraphEditorModal,
+  type GraphEditorDraft,
+} from './components/modals/GraphEditorModal';
 import {InstallGuideModal} from './components/modals/InstallGuideModal';
 import {MathEditorModal} from './components/modals/MathEditorModal';
 import {NewNotebookModal} from './components/modals/NewNotebookModal';
@@ -85,6 +91,9 @@ import {
   createBlankPage,
   createBlockId,
   createEmptyCell,
+  createNewCodeFloat,
+  createNewGraph,
+  createNewMathFloat,
   createNewNotebook,
   createNewTable,
   createTocItemId,
@@ -96,7 +105,10 @@ import {
   type NotebookDocument,
   type NotebookLayoutMode,
   type NotebookPage,
+  type NotebookPageCodeFloat,
+  type NotebookPageGraph,
   type NotebookPageImage,
+  type NotebookPageMathFloat,
   type StoredAssetBlob,
   type StoredDraftRecord,
   type StoredNotebookDraftGroup,
@@ -171,6 +183,11 @@ export default function App() {
     pageId: string;
     imageId: string;
   } | null>(null);
+  const [selectedGraph, setSelectedGraph] = useState<{
+    pageId: string;
+    graphId: string;
+  } | null>(null);
+  const [selectedFloat, setSelectedFloat] = useState<SelectedFloatTarget | null>(null);
   const [activeTableCell, setActiveTableCell] = useState<ActiveTableCellTarget | null>(null);
   const [selectedTable, setSelectedTable] = useState<SelectedTableTarget | null>(null);
   const [, setAssetUrlVersion] = useState(0);
@@ -232,6 +249,7 @@ export default function App() {
     y: number;
     from: number;
     to: number;
+    inflowBlock?: InflowBlockContextTarget;
   } | null>(null);
   const [addToTocPopup, setAddToTocPopup] = useState<{
     open: boolean;
@@ -262,6 +280,21 @@ export default function App() {
     initialLatex: '',
     initialMode: 'inline',
   });
+  const [editingFloatMath, setEditingFloatMath] = useState<{
+    pageId: string;
+    floatId: string;
+  } | null>(null);
+  const [graphModal, setGraphModal] = useState<{
+    open: boolean;
+    pageId: string | null;
+    editGraphId: string | null;
+    initialData: GraphEditorDraft | null;
+  }>({
+    open: false,
+    pageId: null,
+    editGraphId: null,
+    initialData: null,
+  });
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -288,6 +321,8 @@ export default function App() {
   const needsOverwriteConfirmFromBackupRef = useRef(false);
   const isDirtyRef = useRef(false);
   const selectedImageRef = useRef<{pageId: string; imageId: string} | null>(null);
+  const selectedGraphRef = useRef<{pageId: string; graphId: string} | null>(null);
+  const selectedFloatRef = useRef<SelectedFloatTarget | null>(null);
   const activeTableCellRef = useRef<ActiveTableCellTarget | null>(null);
   const selectedTableRef = useRef<SelectedTableTarget | null>(null);
   const presetMarksRef = useRef<PresetMarkJson[] | null>(null);
@@ -327,6 +362,14 @@ export default function App() {
   useEffect(() => {
     selectedImageRef.current = selectedImage;
   }, [selectedImage]);
+
+  useEffect(() => {
+    selectedGraphRef.current = selectedGraph;
+  }, [selectedGraph]);
+
+  useEffect(() => {
+    selectedFloatRef.current = selectedFloat;
+  }, [selectedFloat]);
 
   useEffect(() => {
     activeTableCellRef.current = activeTableCell;
@@ -748,13 +791,55 @@ export default function App() {
     }
     setActiveTableCell(null);
     setSelectedTable(null);
+    setSelectedGraph(null);
+    setSelectedFloat(null);
     setSelectedImage({pageId, imageId});
+  }, []);
+
+  const handleSelectGraph = useCallback((pageId: string, graphId: string | null) => {
+    if (!graphId) {
+      setSelectedGraph((prev) => (prev && prev.pageId === pageId ? null : prev));
+      return;
+    }
+    setSelectedImage(null);
+    setActiveTableCell(null);
+    setSelectedTable(null);
+    setSelectedFloat(null);
+    setSelectedGraph({pageId, graphId});
+    const doc = notebookRef.current;
+    if (doc) {
+      const idx = doc.pages.findIndex((p) => p.id === pageId);
+      if (idx !== -1) {
+        setCurrentPageIndex(idx);
+        currentPageIndexRef.current = idx;
+      }
+    }
+  }, []);
+
+  const handleSelectFloat = useCallback((target: SelectedFloatTarget | null) => {
+    setSelectedFloat(target);
+    if (target) {
+      setSelectedImage(null);
+      setSelectedGraph(null);
+      setActiveTableCell(null);
+      setSelectedTable(null);
+      const doc = notebookRef.current;
+      if (doc) {
+        const idx = doc.pages.findIndex((p) => p.id === target.pageId);
+        if (idx !== -1) {
+          setCurrentPageIndex(idx);
+          currentPageIndexRef.current = idx;
+        }
+      }
+    }
   }, []);
 
   const handleFocusTableCell = useCallback((target: ActiveTableCellTarget | null) => {
     setActiveTableCell(target);
     if (target) {
       setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
       setSelectedTable(null);
       const doc = notebookRef.current;
       if (doc) {
@@ -771,6 +856,8 @@ export default function App() {
     setSelectedTable(target);
     if (target) {
       setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
       setActiveTableCell(null);
       const doc = notebookRef.current;
       if (doc) {
@@ -1418,6 +1505,78 @@ export default function App() {
     [captureSnapshot, history, scheduleAutosave],
   );
 
+  const handleDeleteGraph = useCallback(
+    (pageId: string, graphId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const graphs = current.pages[idx].graphs ?? [];
+      if (!graphs.some((g) => g.id === graphId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        graphs: graphs.filter((g) => g.id !== graphId),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedGraph((prev) =>
+        prev && prev.pageId === pageId && prev.graphId === graphId ? null : prev,
+      );
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast('Đã xóa đồ thị. Nhấn Ctrl+Z để hoàn tác.');
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleDeleteFloat = useCallback(
+    (pageId: string, floatId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const floats = current.pages[idx].floats ?? [];
+      if (!floats.some((f) => f.id === floatId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        floats: floats.filter((f) => f.id !== floatId),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedFloat((prev) =>
+        prev && prev.pageId === pageId && prev.floatId === floatId ? null : prev,
+      );
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast('Đã xóa khối. Nhấn Ctrl+Z để hoàn tác.');
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
   const handlePageContentChange = useCallback(
     (pageId: string, content: JSONContent, coalesceKey?: string) => {
       const current = notebookRef.current;
@@ -1556,6 +1715,8 @@ export default function App() {
       setCurrentPageIndex(safeIdx);
       currentPageIndexRef.current = safeIdx;
       setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
       setActiveTableCell(null);
       setSelectedTable(null);
       setIsDirty(true);
@@ -1902,6 +2063,8 @@ export default function App() {
     setCurrentPageIndex(insertAt);
     currentPageIndexRef.current = insertAt;
     setSelectedImage(null);
+    setSelectedGraph(null);
+    setSelectedFloat(null);
     setActiveTableCell(null);
     setSelectedTable(null);
     setIsDirty(true);
@@ -1933,6 +2096,8 @@ export default function App() {
     setCurrentPageIndex(nextIdx);
     currentPageIndexRef.current = nextIdx;
     setSelectedImage(null);
+    setSelectedGraph(null);
+    setSelectedFloat(null);
     setActiveTableCell(null);
     setSelectedTable(null);
     setIsDirty(true);
@@ -2355,9 +2520,23 @@ export default function App() {
   );
 
   const handleOpenEditorContextMenu = useCallback(
-    (pageId: string, ed: Editor, clientX: number, clientY: number) => {
+    (
+      pageId: string,
+      ed: Editor,
+      clientX: number,
+      clientY: number,
+      inflowBlock?: InflowBlockContextTarget,
+    ) => {
       const {from, to} = ed.state.selection;
-      setEditorContextMenu({pageId, editor: ed, x: clientX, y: clientY, from, to});
+      setEditorContextMenu({
+        pageId,
+        editor: ed,
+        x: clientX,
+        y: clientY,
+        from,
+        to,
+        inflowBlock,
+      });
     },
     [],
   );
@@ -2534,6 +2713,7 @@ export default function App() {
         permanentDeleteModal !== null ||
         addToTocPopup?.open ||
         mathModal.open ||
+        graphModal.open ||
         pendingAction !== null ||
         overwriteModal !== null
       )
@@ -2773,8 +2953,48 @@ export default function App() {
         return;
       }
 
+      if (
+        notebookRef.current &&
+        selectedGraphRef.current &&
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !isInputFocused &&
+        !target?.isContentEditable
+      ) {
+        event.preventDefault();
+        handleDeleteGraph(
+          selectedGraphRef.current.pageId,
+          selectedGraphRef.current.graphId,
+        );
+        return;
+      }
+
+      if (
+        notebookRef.current &&
+        selectedFloatRef.current &&
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !isInputFocused &&
+        !target?.isContentEditable
+      ) {
+        event.preventDefault();
+        handleDeleteFloat(
+          selectedFloatRef.current.pageId,
+          selectedFloatRef.current.floatId,
+        );
+        return;
+      }
+
       if (notebookRef.current && event.key === 'Escape' && selectedImageRef.current) {
         setSelectedImage(null);
+        return;
+      }
+
+      if (notebookRef.current && event.key === 'Escape' && selectedGraphRef.current) {
+        setSelectedGraph(null);
+        return;
+      }
+
+      if (notebookRef.current && event.key === 'Escape' && selectedFloatRef.current) {
+        setSelectedFloat(null);
         return;
       }
 
@@ -2802,6 +3022,8 @@ export default function App() {
     handleUndo,
     handleRedo,
     handleDeleteImage,
+    handleDeleteGraph,
+    handleDeleteFloat,
     handleDeleteTable,
     handlePrevPage,
     handleNextPage,
@@ -2825,6 +3047,7 @@ export default function App() {
     openAddToTocForEditor,
     showToast,
     mathModal.open,
+    graphModal.open,
     pendingAction,
     overwriteModal,
   ]);
@@ -2842,6 +3065,7 @@ export default function App() {
         trashModal !== null ||
         permanentDeleteModal !== null ||
         mathModal.open ||
+        graphModal.open ||
         pendingAction !== null ||
         overwriteModal !== null
       )
@@ -2869,6 +3093,7 @@ export default function App() {
     trashModal,
     permanentDeleteModal,
     mathModal.open,
+    graphModal.open,
     pendingAction,
     overwriteModal,
   ]);
@@ -3245,19 +3470,434 @@ export default function App() {
     [],
   );
 
+  const handleOpenInsertGraph = useCallback(() => {
+    const current = notebookRef.current;
+    if (!current) return;
+    const targetPage = current.pages[currentPageIndexRef.current];
+    if (!targetPage) return;
+    setGraphModal({
+      open: true,
+      pageId: targetPage.id,
+      editGraphId: null,
+      initialData: null,
+    });
+  }, []);
+
+  const handleEditGraph = useCallback((pageId: string, graph: NotebookPageGraph) => {
+    setGraphModal({
+      open: true,
+      pageId,
+      editGraphId: graph.id,
+      initialData: {
+        mode: graph.mode,
+        title: graph.title,
+        network: graph.network,
+        plot: graph.plot,
+      },
+    });
+  }, []);
+
+  const handleSaveGraph = useCallback(
+    (data: GraphEditorDraft) => {
+      const modal = graphModal;
+      setGraphModal({open: false, pageId: null, editGraphId: null, initialData: null});
+      const current = notebookRef.current;
+      if (!current || !modal.pageId) return;
+      const idx = current.pages.findIndex((p) => p.id === modal.pageId);
+      if (idx === -1) return;
+      const targetPage = current.pages[idx];
+      const existing = targetPage.graphs ?? [];
+
+      if (modal.editGraphId) {
+        if (!existing.some((g) => g.id === modal.editGraphId)) return;
+        const snap = captureSnapshot();
+        if (snap) history.recordBeforeChange(snap);
+        const nextGraphs = existing.map((g) =>
+          g.id === modal.editGraphId ? {...g, ...data} : g,
+        );
+        const nextPages = current.pages.slice();
+        nextPages[idx] = {...targetPage, graphs: nextGraphs};
+        const nextDoc: NotebookDocument = {
+          ...current,
+          meta: {...current.meta, updatedAt: new Date().toISOString()},
+          pages: nextPages,
+        };
+        docRevisionRef.current += 1;
+        notebookRef.current = nextDoc;
+        setNotebook(nextDoc);
+        setSelectedGraph({pageId: modal.pageId, graphId: modal.editGraphId});
+        setIsDirty(true);
+        isDirtyRef.current = true;
+        scheduleAutosave(nextDoc, true);
+        return;
+      }
+
+      if (existing.length >= 20) {
+        showToast('Mỗi trang chỉ hỗ trợ tối đa 20 đồ thị.');
+        return;
+      }
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+      const newGraph = createNewGraph(data);
+      if (existing.length > 0) {
+        const offset = (existing.length % 5) * 0.03;
+        newGraph.x = Math.min(1 - newGraph.width - 0.02, newGraph.x + offset);
+        newGraph.y = Math.min(1 - newGraph.height - 0.02, newGraph.y + offset);
+      }
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...targetPage, graphs: [...existing, newGraph]};
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedImage(null);
+      setSelectedTable(null);
+      setActiveTableCell(null);
+      setSelectedFloat(null);
+      setSelectedGraph({pageId: modal.pageId, graphId: newGraph.id});
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, graphModal, history, scheduleAutosave, showToast],
+  );
+
+  const handleUpdateGraphGeometry = useCallback(
+    (
+      pageId: string,
+      graphId: string,
+      next: Pick<NotebookPageGraph, 'x' | 'y' | 'width' | 'height'>,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const graphs = current.pages[idx].graphs ?? [];
+      if (!graphs.some((g) => g.id === graphId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        graphs: graphs.map((g) => (g.id === graphId ? {...g, ...next} : g)),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleToggleGraphLayer = useCallback(
+    (pageId: string, graphId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const graphs = current.pages[idx].graphs ?? [];
+      if (!graphs.some((g) => g.id === graphId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        graphs: graphs.map((g) =>
+          g.id === graphId ? {...g, layer: g.layer === 'above' ? 'below' : 'above'} : g,
+        ),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleUpdateFloatGeometry = useCallback(
+    (pageId: string, floatId: string, next: {x: number; y: number; width: number}) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const floats = current.pages[idx].floats ?? [];
+      if (!floats.some((f) => f.id === floatId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        floats: floats.map((f) => (f.id === floatId ? {...f, ...next} : f)),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleUpdateCodeFloat = useCallback(
+    (
+      pageId: string,
+      floatId: string,
+      patch: Partial<Pick<NotebookPageCodeFloat, 'code' | 'language'>>,
+      coalesceKey?: string,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const floats = current.pages[idx].floats ?? [];
+      if (!floats.some((f) => f.id === floatId && f.kind === 'code')) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap, coalesceKey);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        floats: floats.map((f) =>
+          f.id === floatId && f.kind === 'code' ? {...f, ...patch} : f,
+        ),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleEditMathFloat = useCallback((pageId: string, fl: NotebookPageMathFloat) => {
+    setEditingFloatMath({pageId, floatId: fl.id});
+    setMathModal({
+      open: true,
+      editor: null,
+      editPos: null,
+      initialLatex: fl.latex,
+      initialMode: 'block',
+    });
+  }, []);
+
+  const handleFloatInflowBlock = useCallback(
+    (pageId: string, ed: Editor, target: InflowBlockContextTarget) => {
+      const current = notebookRef.current;
+      if (!current || ed.isDestroyed) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const page = current.pages[idx];
+      const existingFloats = page.floats ?? [];
+      if (existingFloats.length >= 30) {
+        showToast('Mỗi trang chỉ hỗ trợ tối đa 30 khối tự do.');
+        return;
+      }
+
+      const nodeAtPos = ed.state.doc.nodeAt(target.pos);
+      if (
+        !nodeAtPos ||
+        (target.kind === 'code' && nodeAtPos.type.name !== 'codeBlock') ||
+        (target.kind === 'math' && nodeAtPos.type.name !== 'mathBlock')
+      ) {
+        showToast('Không tìm thấy khối để thả tự do.');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const tr = ed.state.tr.delete(target.pos, target.pos + nodeAtPos.nodeSize);
+      const nextContent =
+        tr.doc.childCount === 0
+          ? {type: 'doc', content: [{type: 'paragraph'}]}
+          : (tr.doc.toJSON() as JSONContent);
+
+      const newFloat =
+        target.kind === 'code'
+          ? createNewCodeFloat(
+              String(nodeAtPos.attrs.language ?? target.language ?? 'javascript'),
+              nodeAtPos.textContent,
+              {y: target.yPx},
+            )
+          : createNewMathFloat(String(nodeAtPos.attrs.latex ?? target.latex ?? ''), {
+              y: target.yPx,
+            });
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...page,
+        content: nextContent,
+        floats: [...existingFloats, newFloat],
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSyncNonce((n) => n + 1);
+      setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedTable(null);
+      setActiveTableCell(null);
+      setSelectedFloat({pageId, floatId: newFloat.id});
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast('Đã chuyển thành khối tự do. Kéo tay cầm để di chuyển.');
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleDockFloatToFlow = useCallback(
+    (pageId: string, floatId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const page = current.pages[idx];
+      const floats = page.floats ?? [];
+      const fl = floats.find((f) => f.id === floatId);
+      if (!fl) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const blockJson: JSONContent =
+        fl.kind === 'code'
+          ? {
+              type: 'codeBlock',
+              attrs: {language: fl.language},
+              content: fl.code ? [{type: 'text', text: fl.code}] : [],
+            }
+          : {
+              type: 'mathBlock',
+              attrs: {latex: fl.latex},
+            };
+
+      const existingNodes = Array.isArray(page.content.content)
+        ? page.content.content.slice()
+        : [];
+      const isSingleEmptyParagraph =
+        existingNodes.length === 1 &&
+        existingNodes[0]?.type === 'paragraph' &&
+        (!existingNodes[0].content || existingNodes[0].content.length === 0);
+      const nextNodes = isSingleEmptyParagraph
+        ? [blockJson, {type: 'paragraph'}]
+        : [...existingNodes, blockJson];
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...page,
+        content: {type: 'doc', content: nextNodes},
+        floats: floats.filter((f) => f.id !== floatId),
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSyncNonce((n) => n + 1);
+      setSelectedFloat((prev) =>
+        prev && prev.pageId === pageId && prev.floatId === floatId ? null : prev,
+      );
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast('Đã đưa khối về dòng văn bản.');
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
   const handleSaveMath = useCallback(
     (latex: string, mode: 'inline' | 'block') => {
+      const floatTarget = editingFloatMath;
+      setEditingFloatMath(null);
       const targetEditor = mathModal.editor ?? activeEditor;
       const editPos = mathModal.editPos;
       setMathModal((prev) => ({...prev, open: false}));
-      if (!targetEditor || targetEditor.isDestroyed) return;
 
-      const nodeJson: JSONContent =
-        mode === 'block'
-          ? {type: 'mathBlock', attrs: {latex}}
-          : {type: 'mathInline', attrs: {latex}};
+      if (floatTarget) {
+        const current = notebookRef.current;
+        if (!current) return;
+        const idx = current.pages.findIndex((p) => p.id === floatTarget.pageId);
+        if (idx === -1) return;
+        const floats = current.pages[idx].floats ?? [];
+        if (!floats.some((f) => f.id === floatTarget.floatId && f.kind === 'math')) return;
+
+        const snap = captureSnapshot();
+        if (snap) history.recordBeforeChange(snap);
+
+        const nextPages = current.pages.slice();
+        nextPages[idx] = {
+          ...nextPages[idx],
+          floats: floats.map((f) =>
+            f.id === floatTarget.floatId && f.kind === 'math' ? {...f, latex} : f,
+          ),
+        };
+        const nextDoc: NotebookDocument = {
+          ...current,
+          meta: {...current.meta, updatedAt: new Date().toISOString()},
+          pages: nextPages,
+        };
+        docRevisionRef.current += 1;
+        notebookRef.current = nextDoc;
+        setNotebook(nextDoc);
+        setIsDirty(true);
+        isDirtyRef.current = true;
+        scheduleAutosave(nextDoc, true);
+        return;
+      }
 
       if (typeof editPos === 'number') {
+        if (!targetEditor || targetEditor.isDestroyed) return;
+        const nodeJson: JSONContent =
+          mode === 'block'
+            ? {type: 'mathBlock', attrs: {latex}}
+            : {type: 'mathInline', attrs: {latex}};
         const existingNode = targetEditor.state.doc.nodeAt(editPos);
         if (existingNode) {
           targetEditor
@@ -3269,15 +3909,73 @@ export default function App() {
         }
       }
 
-      targetEditor.chain().focus().insertContent(nodeJson).run();
+      if (mode === 'block') {
+        const current = notebookRef.current;
+        if (!current) return;
+        const idx = currentPageIndexRef.current;
+        const targetPage = current.pages[idx];
+        if (!targetPage) return;
+        const existing = targetPage.floats ?? [];
+        if (existing.length >= 30) {
+          showToast('Mỗi trang chỉ hỗ trợ tối đa 30 khối tự do.');
+          return;
+        }
+        const snap = captureSnapshot();
+        if (snap) history.recordBeforeChange(snap);
+
+        const offsetSteps = existing.length % 5;
+        const newFloat = createNewMathFloat(latex, {
+          y: A5_LINE_HEIGHT_PX * (2 + offsetSteps),
+        });
+        const nextPages = current.pages.slice();
+        nextPages[idx] = {
+          ...targetPage,
+          floats: [...existing, newFloat],
+        };
+        const nextDoc: NotebookDocument = {
+          ...current,
+          meta: {...current.meta, updatedAt: new Date().toISOString()},
+          pages: nextPages,
+        };
+        docRevisionRef.current += 1;
+        notebookRef.current = nextDoc;
+        setNotebook(nextDoc);
+        setSelectedImage(null);
+        setSelectedGraph(null);
+        setSelectedTable(null);
+        setActiveTableCell(null);
+        setSelectedFloat({pageId: targetPage.id, floatId: newFloat.id});
+        setIsDirty(true);
+        isDirtyRef.current = true;
+        scheduleAutosave(nextDoc, true);
+        return;
+      }
+
+      if (!targetEditor || targetEditor.isDestroyed) return;
+      targetEditor.chain().focus().insertContent({type: 'mathInline', attrs: {latex}}).run();
     },
-    [activeEditor, mathModal.editor, mathModal.editPos],
+    [
+      activeEditor,
+      captureSnapshot,
+      editingFloatMath,
+      history,
+      mathModal.editor,
+      mathModal.editPos,
+      scheduleAutosave,
+      showToast,
+    ],
   );
 
   const handleDeleteMath = useCallback(() => {
+    const floatTarget = editingFloatMath;
+    setEditingFloatMath(null);
     const targetEditor = mathModal.editor ?? activeEditor;
     const editPos = mathModal.editPos;
     setMathModal((prev) => ({...prev, open: false}));
+    if (floatTarget) {
+      handleDeleteFloat(floatTarget.pageId, floatTarget.floatId);
+      return;
+    }
     if (!targetEditor || targetEditor.isDestroyed || typeof editPos !== 'number') return;
     const existingNode = targetEditor.state.doc.nodeAt(editPos);
     if (!existingNode) return;
@@ -3286,22 +3984,48 @@ export default function App() {
       .focus()
       .deleteRange({from: editPos, to: editPos + existingNode.nodeSize})
       .run();
-  }, [activeEditor, mathModal.editor, mathModal.editPos]);
+  }, [activeEditor, editingFloatMath, handleDeleteFloat, mathModal.editor, mathModal.editPos]);
 
   const handleInsertCodeBlock = useCallback(() => {
-    if (!activeEditor) {
-      showToast('Hãy bấm vào một trang vở trước khi chèn khối code.');
+    const current = notebookRef.current;
+    if (!current) return;
+    const idx = currentPageIndexRef.current;
+    const targetPage = current.pages[idx];
+    if (!targetPage) return;
+    const existing = targetPage.floats ?? [];
+    if (existing.length >= 30) {
+      showToast('Mỗi trang chỉ hỗ trợ tối đa 30 khối tự do.');
       return;
     }
-    activeEditor
-      .chain()
-      .focus()
-      .insertContent({
-        type: 'codeBlock',
-        attrs: {language: 'javascript'},
-      })
-      .run();
-  }, [activeEditor, showToast]);
+    const snap = captureSnapshot();
+    if (snap) history.recordBeforeChange(snap);
+
+    const offsetSteps = existing.length % 5;
+    const newFloat = createNewCodeFloat('javascript', '', {
+      y: A5_LINE_HEIGHT_PX * (2 + offsetSteps),
+    });
+    const nextPages = current.pages.slice();
+    nextPages[idx] = {
+      ...targetPage,
+      floats: [...existing, newFloat],
+    };
+    const nextDoc: NotebookDocument = {
+      ...current,
+      meta: {...current.meta, updatedAt: new Date().toISOString()},
+      pages: nextPages,
+    };
+    docRevisionRef.current += 1;
+    notebookRef.current = nextDoc;
+    setNotebook(nextDoc);
+    setSelectedImage(null);
+    setSelectedGraph(null);
+    setSelectedTable(null);
+    setActiveTableCell(null);
+    setSelectedFloat({pageId: targetPage.id, floatId: newFloat.id});
+    setIsDirty(true);
+    isDirtyRef.current = true;
+    scheduleAutosave(nextDoc, true);
+  }, [captureSnapshot, history, scheduleAutosave, showToast]);
 
   const handleToggleRedactionMark = useCallback(() => {
     if (!activeEditor) return;
@@ -3392,6 +4116,7 @@ export default function App() {
             onInsertMath={handleOpenInsertMath}
             onInsertCodeBlock={handleInsertCodeBlock}
             onInsertTable={handleInsertTable}
+            onInsertGraph={handleOpenInsertGraph}
             onPickImageFiles={(files) => {
               const targetPage = notebook.pages[currentPageIndexRef.current];
               if (targetPage) {
@@ -3504,6 +4229,27 @@ export default function App() {
                     onDeleteTableCol={handleDeleteTableCol}
                     onDeleteTable={handleDeleteTable}
                     onTabAppendTableRow={handleTabAppendTableRow}
+                    selectedGraphId={
+                      selectedGraph && selectedGraph.pageId === item.page.id
+                        ? selectedGraph.graphId
+                        : null
+                    }
+                    onSelectGraph={handleSelectGraph}
+                    onEditGraph={handleEditGraph}
+                    onUpdateGraphGeometry={handleUpdateGraphGeometry}
+                    onToggleGraphLayer={handleToggleGraphLayer}
+                    onDeleteGraph={handleDeleteGraph}
+                    selectedFloat={
+                      selectedFloat && selectedFloat.pageId === item.page.id
+                        ? selectedFloat
+                        : null
+                    }
+                    onSelectFloat={handleSelectFloat}
+                    onUpdateFloatGeometry={handleUpdateFloatGeometry}
+                    onUpdateCodeFloat={handleUpdateCodeFloat}
+                    onEditMathFloat={handleEditMathFloat}
+                    onDockFloatToFlow={handleDockFloatToFlow}
+                    onDeleteFloat={handleDeleteFloat}
                     onToast={showToast}
                   />
                 ))}
@@ -3568,6 +4314,8 @@ export default function App() {
             currentPageObj?.content,
             currentPageObj?.images,
             currentPageObj?.tables,
+            currentPageObj?.graphs,
+            currentPageObj?.floats,
           )
         }
         onConfirm={handleConfirmDeletePage}
@@ -3696,6 +4444,28 @@ export default function App() {
             </span>
             <kbd className="text-[10px] text-[var(--text-muted)]">Ctrl+Shift+M</kbd>
           </button>
+          {editorContextMenu.inflowBlock && (
+            <>
+              <div className="my-1 h-px bg-[var(--chrome-border)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const menu = editorContextMenu;
+                  setEditorContextMenu(null);
+                  if (menu.inflowBlock) {
+                    handleFloatInflowBlock(menu.pageId, menu.editor, menu.inflowBlock);
+                  }
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+              >
+                <MoveUpRight className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.9} />
+                <span>
+                  Thả tự do ({editorContextMenu.inflowBlock.kind === 'code' ? 'khối code' : 'công thức'})
+                </span>
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -3714,12 +4484,39 @@ export default function App() {
 
       <MathEditorModal
         open={mathModal.open}
-        isEditing={mathModal.editPos !== null}
+        isEditing={mathModal.editPos !== null || editingFloatMath !== null}
         initialLatex={mathModal.initialLatex}
         initialMode={mathModal.initialMode}
         onSave={handleSaveMath}
-        onDelete={mathModal.editPos !== null ? handleDeleteMath : undefined}
-        onClose={() => setMathModal((prev) => ({...prev, open: false}))}
+        onDelete={
+          mathModal.editPos !== null || editingFloatMath !== null
+            ? handleDeleteMath
+            : undefined
+        }
+        onClose={() => {
+          setEditingFloatMath(null);
+          setMathModal((prev) => ({...prev, open: false}));
+        }}
+      />
+
+      <GraphEditorModal
+        open={graphModal.open}
+        isEditing={graphModal.editGraphId !== null}
+        initialData={graphModal.initialData}
+        onSave={handleSaveGraph}
+        onDelete={
+          graphModal.editGraphId && graphModal.pageId
+            ? () => {
+                const pid = graphModal.pageId!;
+                const gid = graphModal.editGraphId!;
+                setGraphModal({open: false, pageId: null, editGraphId: null, initialData: null});
+                handleDeleteGraph(pid, gid);
+              }
+            : undefined
+        }
+        onClose={() =>
+          setGraphModal({open: false, pageId: null, editGraphId: null, initialData: null})
+        }
       />
 
       <ExportPdfModal

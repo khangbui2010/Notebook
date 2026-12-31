@@ -29,8 +29,20 @@ import {
   A5_LINES_PER_PAGE,
   createEmptyContent,
   type NotebookPage,
+  type NotebookPageCodeFloat,
+  type NotebookPageGraph,
   type NotebookPageImage,
+  type NotebookPageMathFloat,
 } from '../../types/notebook';
+import {
+  PageFloatLayer,
+  type SelectedFloatTarget,
+} from './PageFloatLayer';
+import {
+  PageGraphVisuals,
+  SelectedGraphOverlay,
+  useGraphTransformController,
+} from './PageGraphLayer';
 import {
   PageImageVisuals,
   SelectedImageOverlay,
@@ -41,6 +53,15 @@ import {
   type ActiveTableCellTarget,
   type SelectedTableTarget,
 } from './PageTableLayer';
+
+export interface InflowBlockContextTarget {
+  kind: 'code' | 'math';
+  pos: number;
+  yPx: number;
+  language?: string;
+  code?: string;
+  latex?: string;
+}
 
 export interface PendingFocusTarget {
   pageId: string;
@@ -92,6 +113,7 @@ interface NotebookEditorProps {
     editor: Editor,
     clientX: number,
     clientY: number,
+    inflowBlock?: InflowBlockContextTarget,
   ) => void;
   onActivate: (pageIndex: number, editor: Editor) => void;
   onPageContentChange: (
@@ -142,6 +164,32 @@ interface NotebookEditorProps {
     tableId: string,
     currentTableHeight: number,
   ) => void;
+  selectedGraphId: string | null;
+  onSelectGraph: (pageId: string, graphId: string | null) => void;
+  onEditGraph: (pageId: string, graph: NotebookPageGraph) => void;
+  onUpdateGraphGeometry: (
+    pageId: string,
+    graphId: string,
+    next: Pick<NotebookPageGraph, 'x' | 'y' | 'width' | 'height'>,
+  ) => void;
+  onToggleGraphLayer: (pageId: string, graphId: string) => void;
+  onDeleteGraph: (pageId: string, graphId: string) => void;
+  selectedFloat: SelectedFloatTarget | null;
+  onSelectFloat: (target: SelectedFloatTarget | null) => void;
+  onUpdateFloatGeometry: (
+    pageId: string,
+    floatId: string,
+    next: {x: number; y: number; width: number},
+  ) => void;
+  onUpdateCodeFloat: (
+    pageId: string,
+    floatId: string,
+    patch: Partial<Pick<NotebookPageCodeFloat, 'code' | 'language'>>,
+    coalesceKey?: string,
+  ) => void;
+  onEditMathFloat: (pageId: string, fl: NotebookPageMathFloat) => void;
+  onDockFloatToFlow: (pageId: string, floatId: string) => void;
+  onDeleteFloat: (pageId: string, floatId: string) => void;
   onToast: (message: string) => void;
 }
 
@@ -354,6 +402,19 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onDeleteTableCol,
   onDeleteTable,
   onTabAppendTableRow,
+  selectedGraphId,
+  onSelectGraph,
+  onEditGraph,
+  onUpdateGraphGeometry,
+  onToggleGraphLayer,
+  onDeleteGraph,
+  selectedFloat,
+  onSelectFloat,
+  onUpdateFloatGeometry,
+  onUpdateCodeFloat,
+  onEditMathFloat,
+  onDockFloatToFlow,
+  onDeleteFloat,
   onToast,
 }) => {
   const [metrics, setMetrics] = useState<BaselineMetrics>(() => {
@@ -386,9 +447,22 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     [pageImages, selectedImageId],
   );
 
+  const pageGraphs = page.graphs ?? [];
+  const selectedGraph = useMemo(
+    () => pageGraphs.find((g) => g.id === selectedGraphId) ?? null,
+    [pageGraphs, selectedGraphId],
+  );
+
   const {previewRect, startDrag} = useImageTransformController(pageRef, (imageId, next) => {
     onUpdateImageGeometry(page.id, imageId, next);
   });
+
+  const {previewRect: graphPreviewRect, startDrag: startGraphDrag} = useGraphTransformController(
+    pageRef,
+    (graphId, next) => {
+      onUpdateGraphGeometry(page.id, graphId, next);
+    },
+  );
 
   const latestPropsRef = useRef({
     page,
@@ -913,30 +987,53 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       selectedBelowImageOnDownRef.current = false;
       pointerDownBlankCandidateRef.current = null;
 
-      // Allow selecting a below-text image by clicking an empty spot inside its bounds
+      // Allow selecting a below-text image or graph by clicking an empty spot inside its bounds
       const pageEl = pageRef.current;
-      if (pageEl && pageImages.some((i) => i.layer === 'below')) {
+      if (
+        pageEl &&
+        (pageImages.some((i) => i.layer === 'below') ||
+          pageGraphs.some((g) => g.layer === 'below'))
+      ) {
         const sel = window.getSelection();
         if (!sel || sel.isCollapsed) {
           const rect = pageEl.getBoundingClientRect();
           const rx = (event.clientX - rect.left) / rect.width;
           const ry = (event.clientY - rect.top) / rect.height;
-          const belowHit = [...pageImages]
-            .reverse()
-            .find(
-              (img) =>
-                img.layer === 'below' &&
-                rx >= img.x &&
-                rx <= img.x + img.width &&
-                ry >= img.y &&
-                ry <= img.y + img.height,
-            );
-          if (belowHit && !hasTextAtPoint(event.clientX, event.clientY)) {
-            selectedBelowImageOnDownRef.current = true;
-            isPointerDownInEditorRef.current = false;
-            onSelectImage(page.id, belowHit.id);
-            event.preventDefault();
-            return;
+          if (!hasTextAtPoint(event.clientX, event.clientY)) {
+            const belowGraphHit = [...pageGraphs]
+              .reverse()
+              .find(
+                (g) =>
+                  g.layer === 'below' &&
+                  rx >= g.x &&
+                  rx <= g.x + g.width &&
+                  ry >= g.y &&
+                  ry <= g.y + g.height,
+              );
+            if (belowGraphHit) {
+              selectedBelowImageOnDownRef.current = true;
+              isPointerDownInEditorRef.current = false;
+              onSelectGraph(page.id, belowGraphHit.id);
+              event.preventDefault();
+              return;
+            }
+            const belowHit = [...pageImages]
+              .reverse()
+              .find(
+                (img) =>
+                  img.layer === 'below' &&
+                  rx >= img.x &&
+                  rx <= img.x + img.width &&
+                  ry >= img.y &&
+                  ry <= img.y + img.height,
+              );
+            if (belowHit) {
+              selectedBelowImageOnDownRef.current = true;
+              isPointerDownInEditorRef.current = false;
+              onSelectImage(page.id, belowHit.id);
+              event.preventDefault();
+              return;
+            }
           }
         }
       }
@@ -990,6 +1087,12 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       if (selectedImageId) {
         onSelectImage(page.id, null);
       }
+      if (selectedGraphId) {
+        onSelectGraph(page.id, null);
+      }
+      if (selectedFloat) {
+        onSelectFloat(null);
+      }
       if (activeTableCell) {
         onFocusTableCell(null);
       }
@@ -1001,8 +1104,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       editor,
       page.id,
       pageImages,
+      pageGraphs,
       selectedImageId,
+      selectedGraphId,
+      selectedFloat,
       onSelectImage,
+      onSelectGraph,
+      onSelectFloat,
       activeTableCell,
       onFocusTableCell,
       selectedTable,
@@ -1243,6 +1351,16 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onStartMove={(e, img) => startDrag('move', e, img)}
       />
 
+      {/* Below-text floating graphs layer (z-index: 1) */}
+      <PageGraphVisuals
+        graphs={pageGraphs}
+        layer="below"
+        previewRect={graphPreviewRect}
+        onSelectGraph={(graphId) => onSelectGraph(page.id, graphId)}
+        onEditGraph={(graph) => onEditGraph(page.id, graph)}
+        onStartMove={(e, graph) => startGraphDrag('move', e, graph)}
+      />
+
       {/* Thin top binding strip tinted with notebook cover color */}
       <div
         className={`relative z-[3] h-1 w-full shrink-0 ${
@@ -1352,10 +1470,66 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onContextMenu={(e) => {
           if (!editor || editor.isDestroyed) return;
           const target = e.target as HTMLElement | null;
-          if (target?.closest('.ntb-table-wrap, button, input, select, textarea')) return;
+          if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
           e.preventDefault();
           onActivate(pageIndex, editor);
-          onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY);
+
+          let inflowBlock: InflowBlockContextTarget | undefined;
+          const blockEl = target?.closest('.ntb-code-block-outer, .ntb-math-block') as HTMLElement | null;
+          if (blockEl && linedAreaRef.current) {
+            try {
+              const rawPos = editor.view.posAtDOM(blockEl, 0);
+              const $pos = editor.state.doc.resolve(Math.max(0, Math.min(editor.state.doc.content.size, rawPos)));
+              let nodePos: number | null = null;
+              let nodeObj: ProseMirrorNode | null = null;
+              for (let d = $pos.depth; d >= 0; d -= 1) {
+                const candidate = d === 0 ? null : $pos.node(d);
+                if (candidate && (candidate.type.name === 'codeBlock' || candidate.type.name === 'mathBlock')) {
+                  nodePos = $pos.before(d);
+                  nodeObj = candidate;
+                  break;
+                }
+              }
+              if (!nodeObj) {
+                const after = $pos.nodeAfter;
+                const before = $pos.nodeBefore;
+                if (after && (after.type.name === 'codeBlock' || after.type.name === 'mathBlock')) {
+                  nodePos = $pos.pos;
+                  nodeObj = after;
+                } else if (before && (before.type.name === 'codeBlock' || before.type.name === 'mathBlock')) {
+                  nodePos = $pos.pos - before.nodeSize;
+                  nodeObj = before;
+                }
+              }
+              if (nodeObj && nodePos !== null) {
+                const linedRect = linedAreaRef.current.getBoundingClientRect();
+                const scaleY = linedRect.height > 0 ? linedRect.height / A5_CONTENT_HEIGHT_PX : 1;
+                const blockRect = blockEl.getBoundingClientRect();
+                const rawY = (blockRect.top - linedRect.top) / scaleY;
+                const yPx = Math.max(0, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX);
+                if (nodeObj.type.name === 'codeBlock') {
+                  inflowBlock = {
+                    kind: 'code',
+                    pos: nodePos,
+                    yPx,
+                    language: String(nodeObj.attrs.language ?? 'plaintext'),
+                    code: nodeObj.textContent,
+                  };
+                } else if (nodeObj.type.name === 'mathBlock') {
+                  inflowBlock = {
+                    kind: 'math',
+                    pos: nodePos,
+                    yPx,
+                    latex: String(nodeObj.attrs.latex ?? ''),
+                  };
+                }
+              }
+            } catch {
+              // Ignore DOM-to-pos errors safely
+            }
+          }
+
+          onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY, inflowBlock);
         }}
       >
         <EditorContent editor={editor} />
@@ -1381,6 +1555,16 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         getAssetUrl={getAssetUrl}
         onSelectImage={(imgId) => onSelectImage(page.id, imgId)}
         onStartMove={(e, img) => startDrag('move', e, img)}
+      />
+
+      {/* Above-text floating graphs layer (z-index: 5) */}
+      <PageGraphVisuals
+        graphs={pageGraphs}
+        layer="above"
+        previewRect={graphPreviewRect}
+        onSelectGraph={(graphId) => onSelectGraph(page.id, graphId)}
+        onEditGraph={(graph) => onEditGraph(page.id, graph)}
+        onStartMove={(e, graph) => startGraphDrag('move', e, graph)}
       />
 
       {/* Free-floating editable tables layer (z-index: 6) */}
@@ -1411,6 +1595,19 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onToast={onToast}
       />
 
+      {/* Free-floating code & display math blocks layer (z-index: 7) */}
+      <PageFloatLayer
+        pageId={page.id}
+        floats={page.floats ?? []}
+        selectedFloat={selectedFloat}
+        onSelectFloat={onSelectFloat}
+        onUpdateFloatGeometry={onUpdateFloatGeometry}
+        onUpdateCodeFloat={onUpdateCodeFloat}
+        onEditMathFloat={onEditMathFloat}
+        onDockFloatToFlow={onDockFloatToFlow}
+        onDeleteFloat={onDeleteFloat}
+      />
+
       {/* Interactive selection box, corner handles, and layer/delete controls (always on top) */}
       {selectedImage && (
         <SelectedImageOverlay
@@ -1420,6 +1617,18 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           onStartDrag={startDrag}
           onToggleLayer={(imgId) => onToggleImageLayer(page.id, imgId)}
           onDelete={(imgId) => onDeleteImage(page.id, imgId)}
+        />
+      )}
+
+      {/* Interactive selection box for floating graphs (z-index: 13) */}
+      {selectedGraph && (
+        <SelectedGraphOverlay
+          graph={selectedGraph}
+          previewRect={graphPreviewRect}
+          onStartDrag={startGraphDrag}
+          onEdit={(graph) => onEditGraph(page.id, graph)}
+          onToggleLayer={(graphId) => onToggleGraphLayer(page.id, graphId)}
+          onDelete={(graphId) => onDeleteGraph(page.id, graphId)}
         />
       )}
 

@@ -19,6 +19,7 @@ import {
   IndentIncrease,
   Italic,
   Keyboard,
+  LineChart,
   Maximize2,
   Monitor,
   Moon,
@@ -110,6 +111,7 @@ interface ToolbarProps {
   onInsertMath: (mode: 'inline' | 'block') => void;
   onInsertCodeBlock: () => void;
   onInsertTable: (rows: number, cols: number) => void;
+  onInsertGraph: () => void;
   onPickImageFiles: (files: File[]) => void;
   onOpenShortcuts: () => void;
   onInstall: () => void;
@@ -175,6 +177,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onInsertMath,
   onInsertCodeBlock,
   onInsertTable,
+  onInsertGraph,
   onPickImageFiles,
   onOpenShortcuts,
   onInstall,
@@ -818,6 +821,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </button>
 
             <TableGridPicker onSelect={onInsertTable} />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onInsertGraph}
+              className={labeledBtnClass(false)}
+              title="Chèn đồ thị đỉnh - cạnh hoặc đồ thị hàm số"
+            >
+              <LineChart className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Đồ thị</span>
+            </button>
 
             <Divider />
 

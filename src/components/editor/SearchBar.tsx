@@ -1,5 +1,6 @@
 import {ChevronDown, ChevronUp, Search, X} from 'lucide-react';
 import React, {useEffect, useRef} from 'react';
+import type {SearchMetaKind} from '../../editor/search/notebookSearch';
 
 interface SearchBarProps {
   open: boolean;
@@ -7,21 +8,21 @@ interface SearchBarProps {
   matchCount: number;
   activeIndex: number;
   focusNonce: number;
-  activeMetaKind?: 'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem';
+  activeMetaKind?: SearchMetaKind;
   onQueryChange: (next: string) => void;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
 }
 
-const META_KIND_LABEL: Record<
-  'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem',
-  string
-> = {
+const META_KIND_LABEL: Record<SearchMetaKind, string> = {
   title: 'Tiêu đề',
   bookmarkName: 'Dấu trang',
   bookmarkDescription: 'Mô tả',
   tocItem: 'Mục lục',
+  floatCode: 'Khối code',
+  floatMath: 'Công thức',
+  graphTitle: 'Đồ thị',
 };
 
 export const SearchBar: React.FC<SearchBarProps> = ({
