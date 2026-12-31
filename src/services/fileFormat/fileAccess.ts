@@ -11,13 +11,29 @@ export interface OpenedNotebookResult {
   assets: Map<string, StoredAssetBlob>;
   fileName: string;
   fileHandle: FileSystemFileHandle | null;
+  lastModified: number | null;
+}
+
+export type SaveConflictReason = 'modified' | 'backup';
+
+export interface SaveNotebookOptions {
+  forceSaveAs?: boolean;
+  lastKnownModified?: number | null;
+  requireBackupConfirm?: boolean;
+  skipOverwriteCheck?: boolean;
 }
 
 export interface SaveNotebookResult {
   saved: boolean;
   fileName: string;
   fileHandle: FileSystemFileHandle | null;
+  lastModified: number | null;
   usedFallbackDownload: boolean;
+  fallbackReason?: string;
+  conflict?: SaveConflictReason;
+  diskLastModified?: number | null;
+  cancelled?: boolean;
+  errorMessage?: string;
 }
 
 export function supportsFileSystemAccess(): boolean {
@@ -28,12 +44,58 @@ export function supportsFileSystemAccess(): boolean {
   );
 }
 
+function getErrorName(error: unknown): string {
+  if (error instanceof DOMException) return error.name;
+  if (typeof error === 'object' && error !== null) {
+    const name = (error as {name?: unknown}).name;
+    if (typeof name === 'string') return name;
+  }
+  return '';
+}
+
 function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof DOMException
-      ? error.name === 'AbortError'
-      : typeof error === 'object' && error !== null && (error as {name?: string}).name === 'AbortError'
-  );
+  return getErrorName(error) === 'AbortError';
+}
+
+function describeHandleError(error: unknown, fileName: string): string {
+  const name = getErrorName(error);
+  switch (name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return `Chưa có quyền ghi vào tệp "${fileName}". Hãy bấm Lưu lại và chọn Cho phép, hoặc dùng Lưu thành (Ctrl+Shift+S).`;
+    case 'NotFoundError':
+      return `Không tìm thấy tệp "${fileName}" (tệp có thể đã bị di chuyển hoặc xóa). Hãy dùng Lưu thành (Ctrl+Shift+S) để lưu ra tệp khác.`;
+    case 'NoModificationAllowedError':
+      return `Tệp "${fileName}" đang bị khóa bởi ứng dụng khác nên chưa thể ghi đè.`;
+    case 'NotReadableError':
+      return `Không thể đọc tệp "${fileName}" trên đĩa. Hãy kiểm tra quyền truy cập tệp hoặc dùng Lưu thành (Ctrl+Shift+S).`;
+    case 'QuotaExceededError':
+      return `Ổ đĩa không đủ dung lượng trống để lưu tệp "${fileName}".`;
+    default:
+      if (error instanceof Error && error.message) {
+        return `Không thể ghi vào tệp "${fileName}": ${error.message}`;
+      }
+      return `Không thể ghi vào tệp "${fileName}". Vui lòng thử lại hoặc dùng Lưu thành (Ctrl+Shift+S).`;
+  }
+}
+
+async function ensureHandleWritePermission(
+  handle: FileSystemFileHandle,
+): Promise<boolean> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({mode: 'readwrite'});
+      if (current === 'granted') return true;
+    }
+    if (typeof handle.requestPermission === 'function') {
+      const requested = await handle.requestPermission({mode: 'readwrite'});
+      return requested === 'granted';
+    }
+    // If browser exposes createWritable without permission methods, let createWritable decide
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function triggerDownload(blob: Blob, fileName: string): void {
@@ -75,6 +137,7 @@ function openFileViaInput(): Promise<OpenedNotebookResult | null> {
           assets: unpacked.assets,
           fileName: file.name,
           fileHandle: null,
+          lastModified: Number.isFinite(file.lastModified) ? file.lastModified : null,
         });
       } catch (err) {
         reject(err);
@@ -103,6 +166,7 @@ export async function openNtbFromHandle(
     assets: unpacked.assets,
     fileName: file.name,
     fileHandle: handle,
+    lastModified: Number.isFinite(file.lastModified) ? file.lastModified : null,
   };
 }
 
@@ -132,10 +196,19 @@ export async function openNtbFile(): Promise<OpenedNotebookResult | null> {
   return await openFileViaInput();
 }
 
-async function writeBlobToHandle(handle: FileSystemFileHandle, blob: Blob): Promise<void> {
+async function writeBlobToHandle(
+  handle: FileSystemFileHandle,
+  blob: Blob,
+): Promise<number | null> {
   const writable = await handle.createWritable();
   await writable.write(blob);
   await writable.close();
+  try {
+    const updated = await handle.getFile();
+    return Number.isFinite(updated.lastModified) ? updated.lastModified : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveNtbFile(
@@ -143,35 +216,128 @@ export async function saveNtbFile(
   assetStore: Map<string, StoredAssetBlob>,
   existingHandle: FileSystemFileHandle | null,
   existingFileName: string | null,
-  forceSaveAs = false,
+  options: SaveNotebookOptions = {},
 ): Promise<SaveNotebookResult> {
-  const blob = await packNotebookToNtb(document, assetStore);
+  const {
+    forceSaveAs = false,
+    lastKnownModified = null,
+    requireBackupConfirm = false,
+    skipOverwriteCheck = false,
+  } = options;
+
   const suggestedName = existingFileName || sanitizeNtbFileName(document.meta.name);
 
+  // Direct overwrite into the attached FileSystemFileHandle (never silently downloads or switches picker)
   if (existingHandle && !forceSaveAs) {
+    const targetName = existingHandle.name || suggestedName;
+
+    // Ask for readwrite permission right when user clicks Save / presses Ctrl+S
+    const hasPermission = await ensureHandleWritePermission(existingHandle);
+    if (!hasPermission) {
+      return {
+        saved: false,
+        fileName: targetName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: `Bạn chưa cấp quyền ghi cho tệp "${targetName}". Tệp chưa được lưu; hãy bấm Lưu lại và chọn Cho phép, hoặc dùng Lưu thành (Ctrl+Shift+S).`,
+      };
+    }
+
+    // Check if disk file exists and whether it changed externally or we're overwriting from a backup
+    let diskLastModified: number | null = null;
     try {
-      await writeBlobToHandle(existingHandle, blob);
+      const diskFile = await existingHandle.getFile();
+      diskLastModified = Number.isFinite(diskFile.lastModified)
+        ? diskFile.lastModified
+        : null;
+    } catch (error) {
+      if (isAbortError(error)) {
+        return {
+          saved: false,
+          fileName: targetName,
+          fileHandle: existingHandle,
+          lastModified: lastKnownModified,
+          usedFallbackDownload: false,
+          cancelled: true,
+        };
+      }
+      return {
+        saved: false,
+        fileName: targetName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describeHandleError(error, targetName),
+      };
+    }
+
+    if (!skipOverwriteCheck) {
+      if (requireBackupConfirm) {
+        return {
+          saved: false,
+          fileName: targetName,
+          fileHandle: existingHandle,
+          lastModified: lastKnownModified,
+          usedFallbackDownload: false,
+          conflict: 'backup',
+          diskLastModified,
+        };
+      }
+      if (
+        lastKnownModified !== null &&
+        diskLastModified !== null &&
+        diskLastModified !== lastKnownModified
+      ) {
+        return {
+          saved: false,
+          fileName: targetName,
+          fileHandle: existingHandle,
+          lastModified: lastKnownModified,
+          usedFallbackDownload: false,
+          conflict: 'modified',
+          diskLastModified,
+        };
+      }
+    }
+
+    const blob = await packNotebookToNtb(document, assetStore);
+    try {
+      const writtenModified = await writeBlobToHandle(existingHandle, blob);
       return {
         saved: true,
-        fileName: existingHandle.name || suggestedName,
+        fileName: targetName,
         fileHandle: existingHandle,
+        lastModified: writtenModified ?? diskLastModified,
         usedFallbackDownload: false,
       };
     } catch (error) {
       if (isAbortError(error)) {
         return {
           saved: false,
-          fileName: suggestedName,
+          fileName: targetName,
           fileHandle: existingHandle,
+          lastModified: lastKnownModified,
           usedFallbackDownload: false,
+          cancelled: true,
         };
       }
+      return {
+        saved: false,
+        fileName: targetName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describeHandleError(error, targetName),
+      };
     }
   }
 
-  if (typeof window.showSaveFilePicker === 'function') {
+  // Pick a new file using File System Access API when supported
+  if (supportsFileSystemAccess()) {
+    let pickedHandle: FileSystemFileHandle;
     try {
-      const handle = await window.showSaveFilePicker({
+      pickedHandle = await window.showSaveFilePicker!({
         suggestedName,
         excludeAcceptAllOption: false,
         types: [
@@ -183,38 +349,71 @@ export async function saveNtbFile(
           },
         ],
       });
-      await writeBlobToHandle(handle, blob);
-      return {
-        saved: true,
-        fileName: handle.name || suggestedName,
-        fileHandle: handle,
-        usedFallbackDownload: false,
-      };
     } catch (error) {
       if (isAbortError(error)) {
         return {
           saved: false,
           fileName: suggestedName,
           fileHandle: existingHandle,
+          lastModified: lastKnownModified,
           usedFallbackDownload: false,
+          cancelled: true,
         };
       }
-      triggerDownload(blob, suggestedName);
+      return {
+        saved: false,
+        fileName: suggestedName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describeHandleError(error, suggestedName),
+      };
+    }
+
+    const blob = await packNotebookToNtb(document, assetStore);
+    const pickedName = pickedHandle.name || suggestedName;
+    try {
+      const writtenModified = await writeBlobToHandle(pickedHandle, blob);
       return {
         saved: true,
-        fileName: suggestedName,
-        fileHandle: null,
-        usedFallbackDownload: true,
+        fileName: pickedName,
+        fileHandle: pickedHandle,
+        lastModified: writtenModified,
+        usedFallbackDownload: false,
+      };
+    } catch (error) {
+      if (isAbortError(error)) {
+        return {
+          saved: false,
+          fileName: pickedName,
+          fileHandle: existingHandle,
+          lastModified: lastKnownModified,
+          usedFallbackDownload: false,
+          cancelled: true,
+        };
+      }
+      return {
+        saved: false,
+        fileName: pickedName,
+        fileHandle: existingHandle,
+        lastModified: lastKnownModified,
+        usedFallbackDownload: false,
+        errorMessage: describeHandleError(error, pickedName),
       };
     }
   }
 
+  // Download fallback ONLY when the browser lacks File System Access API
+  const blob = await packNotebookToNtb(document, assetStore);
   triggerDownload(blob, suggestedName);
   return {
     saved: true,
     fileName: suggestedName,
     fileHandle: null,
+    lastModified: null,
     usedFallbackDownload: true,
+    fallbackReason:
+      'Trình duyệt không hỗ trợ File System Access API để ghi thẳng vào tệp gốc',
   };
 }
 

@@ -36,6 +36,7 @@ import {
 import {
   PageTableLayer,
   type ActiveTableCellTarget,
+  type SelectedTableTarget,
 } from './PageTableLayer';
 
 export interface PendingFocusTarget {
@@ -92,7 +93,9 @@ interface NotebookEditorProps {
   onRenameNotebook: (name: string) => void;
   onSelectionTick: () => void;
   activeTableCell: ActiveTableCellTarget | null;
+  selectedTable: SelectedTableTarget | null;
   onFocusTableCell: (target: ActiveTableCellTarget | null) => void;
+  onSelectTable: (target: SelectedTableTarget | null) => void;
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
@@ -267,7 +270,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onRenameNotebook,
   onSelectionTick,
   activeTableCell,
+  selectedTable,
   onFocusTableCell,
+  onSelectTable,
   onUpdateTableGeometry,
   onUpdateTableCellContent,
   onInsertTableRow,
@@ -320,6 +325,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onSelectImage,
     onEditMath,
     onFocusTableCell,
+    onSelectTable,
   });
   latestPropsRef.current = {
     page,
@@ -334,6 +340,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onSelectImage,
     onEditMath,
     onFocusTableCell,
+    onSelectTable,
   };
 
   const cover = getCoverOption(coverColor);
@@ -442,6 +449,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       currentProps.onActivate(currentProps.pageIndex, ed);
       currentProps.onSelectImage(currentProps.page.id, null);
       currentProps.onFocusTableCell(null);
+      currentProps.onSelectTable(null);
 
       // Restore preset marks when returning from the ribbon onto an empty paragraph
       if (
@@ -516,18 +524,31 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     },
   });
 
-  // Blur TipTap when user selects a floating image so Delete/Backspace removes the image (not text)
+  // Blur TipTap when user selects a floating image or table frame so Delete/Backspace removes it (not text)
   useEffect(() => {
-    if (selectedImageId && editor && editor.isFocused) {
+    if ((selectedImageId || selectedTable) && editor && editor.isFocused) {
       editor.commands.blur();
     }
-  }, [selectedImageId, editor]);
+  }, [selectedImageId, selectedTable, editor]);
 
   useEffect(() => {
-    if (editor && isActive && activeTableCell?.pageId !== page.id) {
+    if (
+      editor &&
+      isActive &&
+      activeTableCell?.pageId !== page.id &&
+      selectedTable?.pageId !== page.id
+    ) {
       onActivate(pageIndex, editor);
     }
-  }, [editor, isActive, pageIndex, page.id, activeTableCell?.pageId, onActivate]);
+  }, [
+    editor,
+    isActive,
+    pageIndex,
+    page.id,
+    activeTableCell?.pageId,
+    selectedTable?.pageId,
+    onActivate,
+  ]);
 
   useEffect(() => {
     if (!editor) return;
@@ -692,8 +713,20 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       if (activeTableCell) {
         onFocusTableCell(null);
       }
+      if (selectedTable) {
+        onSelectTable(null);
+      }
     },
-    [page.id, pageImages, selectedImageId, onSelectImage, activeTableCell, onFocusTableCell],
+    [
+      page.id,
+      pageImages,
+      selectedImageId,
+      onSelectImage,
+      activeTableCell,
+      onFocusTableCell,
+      selectedTable,
+      onSelectTable,
+    ],
   );
 
   const handleEditorClick = useCallback(
@@ -964,12 +997,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         pageIndex={pageIndex}
         syncNonce={syncNonce}
         activeCell={activeTableCell}
+        selectedTable={selectedTable}
         revealedIds={revealedIds}
         searchQuery={searchQuery}
         activeSearchMatch={activeSearchMatch}
         presetMarksRef={presetMarksRef}
         onActivateCellEditor={onActivate}
         onFocusCell={(target) => onFocusTableCell(target)}
+        onSelectTable={onSelectTable}
         onUpdateTableGeometry={onUpdateTableGeometry}
         onUpdateCellContent={onUpdateTableCellContent}
         onInsertRow={onInsertTableRow}

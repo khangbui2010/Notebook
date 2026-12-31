@@ -7,7 +7,10 @@ import {
   type PendingFocusTarget,
 } from './components/editor/NotebookEditor';
 import {PaginationBar} from './components/editor/PaginationBar';
-import type {ActiveTableCellTarget} from './components/editor/PageTableLayer';
+import type {
+  ActiveTableCellTarget,
+  SelectedTableTarget,
+} from './components/editor/PageTableLayer';
 import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
 import {PageViewport} from './components/layout/PageViewport';
@@ -19,6 +22,7 @@ import {
 import {InstallGuideModal} from './components/modals/InstallGuideModal';
 import {MathEditorModal} from './components/modals/MathEditorModal';
 import {NewNotebookModal} from './components/modals/NewNotebookModal';
+import {OverwriteConfirmModal} from './components/modals/OverwriteConfirmModal';
 import {ShortcutsModal} from './components/modals/ShortcutsModal';
 import {UnsavedChangesModal} from './components/modals/UnsavedChangesModal';
 import {
@@ -45,6 +49,7 @@ import {
   registerFileLaunchConsumer,
   saveNtbFile,
   type OpenedNotebookResult,
+  type SaveConflictReason,
 } from './services/fileFormat/fileAccess';
 import {
   createInitialImagePlacement,
@@ -54,7 +59,9 @@ import {
 import {
   getStoredDrafts,
   loadAssetsFromDb,
+  loadFileHandleForNotebook,
   saveActiveDraft,
+  saveFileHandleForNotebook,
 } from './services/storage/indexedDb';
 import {
   A5_CONTENT_HEIGHT_PX,
@@ -131,6 +138,7 @@ export default function App() {
     imageId: string;
   } | null>(null);
   const [activeTableCell, setActiveTableCell] = useState<ActiveTableCellTarget | null>(null);
+  const [selectedTable, setSelectedTable] = useState<SelectedTableTarget | null>(null);
   const [, setAssetUrlVersion] = useState(0);
 
   const [fileHandle, setFileHandle] = useState<FileSystemFileHandle | null>(null);
@@ -145,6 +153,12 @@ export default function App() {
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [showExportPdfModal, setShowExportPdfModal] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [overwriteModal, setOverwriteModal] = useState<{
+    reason: SaveConflictReason;
+    fileName: string;
+    diskLastModified: number | null;
+    continueAction: PendingAction;
+  } | null>(null);
   const [printJob, setPrintJob] = useState<PrintJobOptions | null>(null);
   const [mathModal, setMathModal] = useState<{
     open: boolean;
@@ -178,8 +192,12 @@ export default function App() {
   const currentPageIndexRef = useRef(0);
   const fileHandleRef = useRef<FileSystemFileHandle | null>(null);
   const fileNameRef = useRef<string | null>(null);
+  const lastKnownFileModifiedRef = useRef<number | null>(null);
+  const needsOverwriteConfirmFromBackupRef = useRef(false);
   const isDirtyRef = useRef(false);
   const selectedImageRef = useRef<{pageId: string; imageId: string} | null>(null);
+  const activeTableCellRef = useRef<ActiveTableCellTarget | null>(null);
+  const selectedTableRef = useRef<SelectedTableTarget | null>(null);
   const presetMarksRef = useRef<PresetMarkJson[] | null>(null);
   const lastHighlightColorRef = useRef<string>(HIGHLIGHT_COLORS[0].value);
   const assetStoreRef = useRef<Map<string, StoredAssetBlob>>(new Map());
@@ -212,6 +230,14 @@ export default function App() {
   useEffect(() => {
     selectedImageRef.current = selectedImage;
   }, [selectedImage]);
+
+  useEffect(() => {
+    activeTableCellRef.current = activeTableCell;
+  }, [activeTableCell]);
+
+  useEffect(() => {
+    selectedTableRef.current = selectedTable;
+  }, [selectedTable]);
 
   const revokeAllAssetUrls = useCallback(() => {
     for (const url of assetUrlsRef.current.values()) {
@@ -341,6 +367,7 @@ export default function App() {
       nextHandle: FileSystemFileHandle | null,
       nextFileName: string | null,
       markDirty: boolean,
+      options?: {lastModified?: number | null; fromBackup?: boolean},
     ) => {
       cancelPendingAutosave();
 
@@ -391,6 +418,9 @@ export default function App() {
         // Fallback safely to original document if offscreen measurement is unavailable
       }
 
+      const nextLastModified = options?.lastModified ?? null;
+      const fromBackup = Boolean(options?.fromBackup);
+
       docRevisionRef.current += 1;
       replaceAssetStore(nextAssets);
       history.resetHistory();
@@ -401,10 +431,14 @@ export default function App() {
       setActiveEditor(null);
       setSelectedImage(null);
       setActiveTableCell(null);
+      setSelectedTable(null);
       setFileHandle(nextHandle);
       fileHandleRef.current = nextHandle;
       setFileName(nextFileName);
       fileNameRef.current = nextFileName;
+      lastKnownFileModifiedRef.current = nextLastModified;
+      needsOverwriteConfirmFromBackupRef.current = fromBackup;
+      setOverwriteModal(null);
       setIsDirty(markDirty);
       isDirtyRef.current = markDirty;
       setRevealedIds(new Set());
@@ -418,6 +452,15 @@ export default function App() {
       setSyncNonce((n) => n + 1);
       if (normalizedDoc.pages[0]) {
         setPendingFocus({pageId: normalizedDoc.pages[0].id, position: 'start'});
+      }
+
+      if (nextHandle && !fromBackup) {
+        void saveFileHandleForNotebook(
+          normalizedDoc.meta.id,
+          nextHandle,
+          nextFileName || nextHandle.name,
+          nextLastModified,
+        );
       }
 
       await persistDraftSafely(normalizedDoc, nextFileName, markDirty, false);
@@ -434,6 +477,7 @@ export default function App() {
           result.fileHandle,
           result.fileName,
           false,
+          {lastModified: result.lastModified, fromBackup: false},
         );
         showToast(`Đã mở tệp ${result.fileName}`);
       },
@@ -448,6 +492,7 @@ export default function App() {
         pending.fileHandle,
         pending.fileName,
         false,
+        {lastModified: pending.lastModified, fromBackup: false},
       );
     }
   }, [loadNotebook, showToast]);
@@ -491,6 +536,7 @@ export default function App() {
       return;
     }
     setActiveTableCell(null);
+    setSelectedTable(null);
     setSelectedImage({pageId, imageId});
   }, []);
 
@@ -498,6 +544,23 @@ export default function App() {
     setActiveTableCell(target);
     if (target) {
       setSelectedImage(null);
+      setSelectedTable(null);
+      const doc = notebookRef.current;
+      if (doc) {
+        const idx = doc.pages.findIndex((p) => p.id === target.pageId);
+        if (idx !== -1) {
+          setCurrentPageIndex(idx);
+          currentPageIndexRef.current = idx;
+        }
+      }
+    }
+  }, []);
+
+  const handleSelectTable = useCallback((target: SelectedTableTarget | null) => {
+    setSelectedTable(target);
+    if (target) {
+      setSelectedImage(null);
+      setActiveTableCell(null);
       const doc = notebookRef.current;
       if (doc) {
         const idx = doc.pages.findIndex((p) => p.id === target.pageId);
@@ -942,11 +1005,15 @@ export default function App() {
       setActiveTableCell((prev) =>
         prev && prev.pageId === pageId && prev.tableId === tableId ? null : prev,
       );
+      setSelectedTable((prev) =>
+        prev && prev.pageId === pageId && prev.tableId === tableId ? null : prev,
+      );
       setIsDirty(true);
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
+      showToast('Đã xóa bảng. Nhấn Ctrl+Z để hoàn tác.');
     },
-    [captureSnapshot, history, scheduleAutosave],
+    [captureSnapshot, history, scheduleAutosave, showToast],
   );
 
   // Insert one or more images (toolbar button, drag-and-drop, or Ctrl+V paste)
@@ -1278,6 +1345,7 @@ export default function App() {
       currentPageIndexRef.current = safeIdx;
       setSelectedImage(null);
       setActiveTableCell(null);
+      setSelectedTable(null);
       setIsDirty(true);
       isDirtyRef.current = true;
       setSyncNonce((n) => n + 1);
@@ -1307,7 +1375,13 @@ export default function App() {
   }, [applyHistorySnapshot, captureSnapshot, history]);
 
   const handleSave = useCallback(
-    async (forceSaveAs = false): Promise<boolean> => {
+    async (
+      forceSaveAs = false,
+      saveOptions?: {
+        skipOverwriteCheck?: boolean;
+        pendingActionAfterSave?: PendingAction;
+      },
+    ): Promise<boolean> => {
       const current = notebookRef.current;
       if (!current) return false;
 
@@ -1324,21 +1398,51 @@ export default function App() {
           assetStoreRef.current,
           fileHandleRef.current,
           fileNameRef.current,
-          forceSaveAs,
+          {
+            forceSaveAs,
+            lastKnownModified: lastKnownFileModifiedRef.current,
+            requireBackupConfirm: needsOverwriteConfirmFromBackupRef.current,
+            skipOverwriteCheck: saveOptions?.skipOverwriteCheck,
+          },
         );
-        if (!result.saved) return false;
 
-        // Always cancel any pending autosave timer so it cannot overwrite the post-save state
+        if (result.conflict) {
+          setOverwriteModal({
+            reason: result.conflict,
+            fileName: result.fileName,
+            diskLastModified: result.diskLastModified ?? null,
+            continueAction: saveOptions?.pendingActionAfterSave ?? null,
+          });
+          return false;
+        }
+
+        if (!result.saved) {
+          if (result.errorMessage) {
+            showToast(result.errorMessage);
+          }
+          return false;
+        }
+
         const latestDoc = notebookRef.current;
+        if (result.fileHandle) {
+          void saveFileHandleForNotebook(
+            savedNotebookId,
+            result.fileHandle,
+            result.fileName,
+            result.lastModified,
+          );
+        }
+
         if (!latestDoc || latestDoc.meta.id !== savedNotebookId) {
           showToast(
             result.usedFallbackDownload
-              ? `Đã tải xuống tệp ${result.fileName}`
+              ? `${result.fallbackReason ?? 'Trình duyệt không hỗ trợ ghi thẳng tệp'}. Đã tải xuống "${result.fileName}".`
               : `Đã lưu tệp ${result.fileName}`,
           );
           return false;
         }
 
+        // Always cancel any pending autosave timer so it cannot overwrite the post-save state
         cancelPendingAutosave();
 
         const changedDuringSave = docRevisionRef.current !== savedRevision;
@@ -1347,6 +1451,8 @@ export default function App() {
         fileHandleRef.current = result.fileHandle;
         setFileName(result.fileName);
         fileNameRef.current = result.fileName;
+        lastKnownFileModifiedRef.current = result.lastModified;
+        needsOverwriteConfirmFromBackupRef.current = false;
 
         if (changedDuringSave) {
           // Preserve newer edits and stay "Chưa lưu vào tệp"
@@ -1381,16 +1487,18 @@ export default function App() {
           true,
         );
 
-        if (autosaved) {
+        if (result.usedFallbackDownload) {
+          const reasonPrefix =
+            result.fallbackReason ?? 'Trình duyệt không hỗ trợ ghi thẳng tệp';
           showToast(
-            result.usedFallbackDownload
-              ? `Đã tải xuống tệp ${result.fileName}`
-              : `Đã lưu tệp ${result.fileName}`,
+            autosaved
+              ? `${reasonPrefix}. Đã tải xuống "${result.fileName}".`
+              : `${reasonPrefix}. Đã tải xuống "${result.fileName}", nhưng tự lưu thất bại.`,
           );
         } else {
           showToast(
-            result.usedFallbackDownload
-              ? `Đã tải xuống tệp ${result.fileName}, nhưng tự lưu thất bại.`
+            autosaved
+              ? `Đã lưu tệp ${result.fileName}`
               : `Đã lưu tệp ${result.fileName}, nhưng tự lưu thất bại.`,
           );
         }
@@ -1415,6 +1523,7 @@ export default function App() {
         result.fileHandle,
         result.fileName,
         false,
+        {lastModified: result.lastModified, fromBackup: false},
       );
       showToast(
         `Đã mở "${result.document.meta.name}" (${result.document.pages.length} trang)`,
@@ -1439,10 +1548,14 @@ export default function App() {
         setActiveEditor(null);
         setSelectedImage(null);
         setActiveTableCell(null);
+        setSelectedTable(null);
+        setOverwriteModal(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
         fileNameRef.current = null;
+        lastKnownFileModifiedRef.current = null;
+        needsOverwriteConfirmFromBackupRef.current = false;
         setIsDirty(false);
         isDirtyRef.current = false;
         setAutosaveFailed(false);
@@ -1469,10 +1582,14 @@ export default function App() {
         setActiveEditor(null);
         setSelectedImage(null);
         setActiveTableCell(null);
+        setSelectedTable(null);
+        setOverwriteModal(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
         fileNameRef.current = null;
+        lastKnownFileModifiedRef.current = null;
+        needsOverwriteConfirmFromBackupRef.current = false;
         setIsDirty(false);
         isDirtyRef.current = false;
         setAutosaveFailed(false);
@@ -1509,6 +1626,7 @@ export default function App() {
       currentPageIndexRef.current = clamped;
       setSelectedImage(null);
       setActiveTableCell(null);
+      setSelectedTable(null);
       if (focus) {
         setPendingFocus({pageId: doc.pages[clamped].id, position: 'start'});
       }
@@ -1563,6 +1681,7 @@ export default function App() {
     currentPageIndexRef.current = insertAt;
     setSelectedImage(null);
     setActiveTableCell(null);
+    setSelectedTable(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setPendingFocus({pageId: newPage.id, position: 'start'});
@@ -1593,6 +1712,7 @@ export default function App() {
     currentPageIndexRef.current = nextIdx;
     setSelectedImage(null);
     setActiveTableCell(null);
+    setSelectedTable(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setSyncNonce((n) => n + 1);
@@ -1712,7 +1832,8 @@ export default function App() {
         showExportPdfModal ||
         showShortcutsModal ||
         mathModal.open ||
-        pendingAction !== null
+        pendingAction !== null ||
+        overwriteModal !== null
       )
         return;
 
@@ -1902,8 +2023,29 @@ export default function App() {
         return;
       }
 
+      if (
+        notebookRef.current &&
+        selectedTableRef.current &&
+        !activeTableCellRef.current &&
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !isInputFocused &&
+        !target?.isContentEditable
+      ) {
+        event.preventDefault();
+        handleDeleteTable(
+          selectedTableRef.current.pageId,
+          selectedTableRef.current.tableId,
+        );
+        return;
+      }
+
       if (notebookRef.current && event.key === 'Escape' && selectedImageRef.current) {
         setSelectedImage(null);
+        return;
+      }
+
+      if (notebookRef.current && event.key === 'Escape' && selectedTableRef.current) {
+        setSelectedTable(null);
         return;
       }
 
@@ -1926,6 +2068,7 @@ export default function App() {
     handleUndo,
     handleRedo,
     handleDeleteImage,
+    handleDeleteTable,
     handlePrevPage,
     handleNextPage,
     handleStepFontSize,
@@ -1942,6 +2085,7 @@ export default function App() {
     showToast,
     mathModal.open,
     pendingAction,
+    overwriteModal,
   ]);
 
   // Allow Ctrl+V pasting an image onto the current page even when TipTap is blurred
@@ -1955,7 +2099,8 @@ export default function App() {
         showExportPdfModal ||
         showShortcutsModal ||
         mathModal.open ||
-        pendingAction !== null
+        pendingAction !== null ||
+        overwriteModal !== null
       )
         return;
       const target = event.target as HTMLElement | null;
@@ -1980,6 +2125,7 @@ export default function App() {
     showShortcutsModal,
     mathModal.open,
     pendingAction,
+    overwriteModal,
   ]);
 
   const handleCreateNotebook = useCallback(
@@ -1996,17 +2142,26 @@ export default function App() {
       const isBackup =
         draft.kind === 'backup' || draft.key === 'backup' || draft.key.startsWith('backup:');
       const neededIds = collectReferencedAssetIds(draft.document.pages);
-      const loadedAssets = await loadAssetsFromDb(neededIds);
+      const [loadedAssets, storedHandle] = await Promise.all([
+        loadAssetsFromDb(neededIds),
+        loadFileHandleForNotebook(draft.document.meta.id),
+      ]);
       await loadNotebook(
         draft.document,
         loadedAssets,
-        null,
-        draft.fileName,
+        storedHandle?.handle ?? null,
+        storedHandle?.fileName || draft.fileName,
         isBackup ? true : draft.isDirtyFromFile,
+        {
+          lastModified: storedHandle?.lastKnownModified ?? null,
+          fromBackup: isBackup,
+        },
       );
       showToast(
         isBackup
-          ? 'Đã khôi phục từ bản dự phòng'
+          ? storedHandle
+            ? 'Đã khôi phục từ bản dự phòng. Sẽ hỏi trước khi ghi đè tệp gốc.'
+            : 'Đã khôi phục từ bản dự phòng'
           : `Đã mở lại "${draft.document.meta.name}"`,
       );
     },
@@ -2418,7 +2573,13 @@ export default function App() {
                     ? activeTableCell
                     : null
                 }
+                selectedTable={
+                  selectedTable && selectedTable.pageId === item.page.id
+                    ? selectedTable
+                    : null
+                }
                 onFocusTableCell={handleFocusTableCell}
+                onSelectTable={handleSelectTable}
                 onUpdateTableGeometry={handleUpdateTableGeometry}
                 onUpdateTableCellContent={handleUpdateTableCellContent}
                 onInsertTableRow={(pageId, tableId, atIndex, tblH) =>
@@ -2501,7 +2662,8 @@ export default function App() {
         notebookName={notebook?.meta.name ?? ''}
         onSaveAndContinue={async () => {
           const action = pendingAction;
-          const saved = await handleSave(false);
+          setPendingAction(null);
+          const saved = await handleSave(false, {pendingActionAfterSave: action});
           if (saved && action) {
             executePendingAction(action);
           }
@@ -2511,6 +2673,30 @@ export default function App() {
           if (action) executePendingAction(action);
         }}
         onCancel={() => setPendingAction(null)}
+      />
+
+      <OverwriteConfirmModal
+        open={overwriteModal !== null}
+        reason={overwriteModal?.reason ?? 'modified'}
+        fileName={overwriteModal?.fileName ?? ''}
+        diskLastModified={overwriteModal?.diskLastModified ?? null}
+        onConfirmOverwrite={async () => {
+          const currentModal = overwriteModal;
+          setOverwriteModal(null);
+          const saved = await handleSave(false, {skipOverwriteCheck: true});
+          if (saved && currentModal?.continueAction) {
+            executePendingAction(currentModal.continueAction);
+          }
+        }}
+        onSaveAsNew={async () => {
+          const currentModal = overwriteModal;
+          setOverwriteModal(null);
+          const saved = await handleSave(true);
+          if (saved && currentModal?.continueAction) {
+            executePendingAction(currentModal.continueAction);
+          }
+        }}
+        onCancel={() => setOverwriteModal(null)}
       />
 
       <InstallGuideModal

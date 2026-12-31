@@ -9,9 +9,10 @@ import {
 } from '../../types/notebook';
 
 const DB_NAME = 'vo-ghi-chep-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_DRAFTS = 'drafts';
 const STORE_ASSETS = 'assets';
+const STORE_FILE_HANDLES = 'fileHandles';
 
 const BACKUP_ROTATE_INTERVAL_MS = 30_000;
 
@@ -36,6 +37,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_ASSETS)) {
         db.createObjectStore(STORE_ASSETS, {keyPath: 'id'});
+      }
+      if (!db.objectStoreNames.contains(STORE_FILE_HANDLES)) {
+        db.createObjectStore(STORE_FILE_HANDLES, {keyPath: 'notebookId'});
       }
     };
 
@@ -372,6 +376,101 @@ export async function clearStoredDraft(key: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_DRAFTS, 'readwrite');
       tx.objectStore(STORE_DRAFTS).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore errors
+  }
+}
+
+export interface StoredFileHandleRecord {
+  notebookId: string;
+  handle: FileSystemFileHandle;
+  fileName: string;
+  lastKnownModified: number | null;
+  updatedAt: string;
+}
+
+/**
+ * Persists a notebook's FileSystemFileHandle keyed by `meta.id` so reopening
+ * from drafts can write straight back to the same `.ntb` file on disk.
+ */
+export async function saveFileHandleForNotebook(
+  notebookId: string,
+  handle: FileSystemFileHandle,
+  fileName: string,
+  lastKnownModified: number | null,
+): Promise<void> {
+  if (!notebookId) return;
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILE_HANDLES, 'readwrite');
+      const record: StoredFileHandleRecord = {
+        notebookId,
+        handle,
+        fileName,
+        lastKnownModified,
+        updatedAt: new Date().toISOString(),
+      };
+      tx.objectStore(STORE_FILE_HANDLES).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch {
+    // Gracefully ignore if browser blocks structured cloning of FileSystemFileHandle
+  }
+}
+
+export async function loadFileHandleForNotebook(
+  notebookId: string,
+): Promise<StoredFileHandleRecord | null> {
+  if (!notebookId) return null;
+  try {
+    const db = await openDatabase();
+    return await new Promise<StoredFileHandleRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILE_HANDLES, 'readonly');
+      const req = tx.objectStore(STORE_FILE_HANDLES).get(notebookId);
+      let result: StoredFileHandleRecord | null = null;
+      req.onsuccess = () => {
+        const raw = req.result as StoredFileHandleRecord | undefined;
+        if (
+          raw &&
+          raw.notebookId === notebookId &&
+          raw.handle &&
+          typeof raw.handle.createWritable === 'function'
+        ) {
+          result = {
+            notebookId: raw.notebookId,
+            handle: raw.handle,
+            fileName: typeof raw.fileName === 'string' ? raw.fileName : (raw.handle.name ?? ''),
+            lastKnownModified:
+              typeof raw.lastKnownModified === 'number' && Number.isFinite(raw.lastKnownModified)
+                ? raw.lastKnownModified
+                : null,
+            updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+          };
+        }
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearFileHandleForNotebook(notebookId: string): Promise<void> {
+  if (!notebookId) return;
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_FILE_HANDLES, 'readwrite');
+      tx.objectStore(STORE_FILE_HANDLES).delete(notebookId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);

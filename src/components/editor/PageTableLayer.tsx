@@ -57,6 +57,11 @@ export interface ActiveTableCellTarget {
   focusEdge?: 'start' | 'end';
 }
 
+export interface SelectedTableTarget {
+  pageId: string;
+  tableId: string;
+}
+
 interface ContextMenuState {
   tableId: string;
   rowIndex: number;
@@ -71,12 +76,14 @@ interface PageTableLayerProps {
   pageIndex: number;
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
+  selectedTable: SelectedTableTarget | null;
   revealedIds: Set<string>;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
   presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
   onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
   onFocusCell: (target: ActiveTableCellTarget) => void;
+  onSelectTable: (target: SelectedTableTarget | null) => void;
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
@@ -613,6 +620,7 @@ interface FloatingTableProps {
   pageIndex: number;
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
+  selectedTable: SelectedTableTarget | null;
   revealedIds: Set<string>;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
@@ -621,6 +629,8 @@ interface FloatingTableProps {
   tableHeightsRef: React.MutableRefObject<Map<string, number>>;
   onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
   onFocusCell: (target: ActiveTableCellTarget) => void;
+  onSelectTable: (target: SelectedTableTarget | null) => void;
+  onDeleteTable: (pageId: string, tableId: string) => void;
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
@@ -650,6 +660,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   pageIndex,
   syncNonce,
   activeCell,
+  selectedTable,
   revealedIds,
   searchQuery,
   activeSearchMatch,
@@ -658,6 +669,8 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   tableHeightsRef,
   onActivateCellEditor,
   onFocusCell,
+  onSelectTable,
+  onDeleteTable,
   onUpdateTableGeometry,
   onUpdateCellContent,
   onTabAppendRow,
@@ -683,6 +696,10 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     Boolean(activeCell) &&
     activeCell?.pageId === pageId &&
     activeCell?.tableId === table.id;
+  const isTableSelected =
+    Boolean(selectedTable) &&
+    selectedTable?.pageId === pageId &&
+    selectedTable?.tableId === table.id;
 
   const displayX = dragPreview?.x ?? table.x;
   const displayY = dragPreview?.y ?? table.y;
@@ -783,10 +800,17 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
     let lastX = startX;
     let lastY = startY;
+    let didMove = false;
+
+    // Clicking the handle immediately selects the table frame so Delete works if user releases without dragging
+    onSelectTable({pageId, tableId: table.id});
 
     const handleMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startClientX) / scale;
-      const dy = (ev.clientY - startClientY) / scale;
+      const rawDx = ev.clientX - startClientX;
+      const rawDy = ev.clientY - startClientY;
+      if (Math.hypot(rawDx, rawDy) > 3) didMove = true;
+      const dx = rawDx / scale;
+      const dy = rawDy / scale;
       lastX = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(startX + dx)));
       lastY = Math.max(0, Math.min(maxY, Math.round(startY + dy)));
       setDragPreview({x: lastX, y: lastY, colWidths});
@@ -797,6 +821,8 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
       setDragPreview(null);
+
+      if (!didMove) return;
 
       const snappedMaxY = Math.max(
         0,
@@ -929,7 +955,10 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   };
 
   const handleBelowCorner = clampedDisplayY < 24;
-  const showHandle = isHovered || isTableActive || dragPreview !== null;
+  const handleInsideCorner =
+    handleBelowCorner && clampedDisplayY + totalTableHeight > A5_CONTENT_HEIGHT_PX - 26;
+  const showHandle =
+    isHovered || isTableActive || isTableSelected || dragPreview !== null;
 
   // Precompute cumulative column offsets for resize border handles
   const colRightOffsets: number[] = [];
@@ -943,7 +972,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     <div
       className={`ntb-table-wrap pointer-events-auto absolute ${
         isTableActive ? 'is-active' : ''
-      } ${dragPreview ? 'is-dragging' : ''}`}
+      } ${isTableSelected ? 'is-selected' : ''} ${dragPreview ? 'is-dragging' : ''}`}
       style={{
         left: `${displayX}px`,
         top: `${clampedDisplayY}px`,
@@ -956,23 +985,64 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
         e.stopPropagation();
       }}
     >
-      {/* Corner drag handle — ONLY dragging this handle moves the entire table */}
-      <button
-        type="button"
-        onPointerDown={startMoveTable}
-        onClick={(e) => {
+      {/* Floating table controls: corner drag handle + Delete table button */}
+      <div
+        className={`ntb-table-controls absolute z-[5] flex items-center gap-1 transition-opacity ${
+          handleInsideCorner
+            ? 'left-1 top-1'
+            : handleBelowCorner
+              ? '-left-px top-full mt-0.5'
+              : '-left-px bottom-full mb-0.5'
+        } ${showHandle ? 'opacity-100' : 'pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100'}`}
+      >
+        <button
+          type="button"
+          onPointerDown={startMoveTable}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          className="ntb-table-drag-handle inline-flex h-[20px] items-center gap-1 rounded px-1.5 text-[10px] font-medium whitespace-nowrap"
+          title="Bấm chọn khung bảng (nhấn Delete để xóa) hoặc kéo để di chuyển"
+          aria-label="Kéo để di chuyển bảng"
+        >
+          <GripHorizontal className="h-3 w-3" strokeWidth={2} />
+          <span>Kéo bảng</span>
+        </button>
+
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onDeleteTable(pageId, table.id);
+          }}
+          className="ntb-table-delete-btn inline-flex h-[20px] items-center gap-1 rounded px-1.5 text-[10px] font-medium whitespace-nowrap"
+          title="Xóa cả bảng (có thể hoàn tác bằng Ctrl+Z)"
+          aria-label="Xóa bảng"
+        >
+          <Trash2 className="h-3 w-3" strokeWidth={2} />
+          <span>Xóa bảng</span>
+        </button>
+      </div>
+
+      {/* Clickable outer border frame strips (selecting frame enables Delete key) */}
+      <div
+        className="ntb-table-frame-hit"
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
+          onSelectTable({pageId, tableId: table.id});
         }}
-        className={`ntb-table-drag-handle absolute -left-px z-[3] inline-flex h-[20px] items-center gap-1 rounded px-1.5 text-[10px] font-medium transition-opacity ${
-          handleBelowCorner ? 'top-full mt-0.5' : 'bottom-full mb-0.5'
-        } ${showHandle ? 'opacity-100' : 'opacity-0 focus:opacity-100'}`}
-        title="Kéo để di chuyển bảng (thả bám dòng kẻ 27px)"
-        aria-label="Kéo để di chuyển bảng"
+        aria-hidden="true"
       >
-        <GripHorizontal className="h-3 w-3" strokeWidth={2} />
-        <span>Kéo bảng</span>
-      </button>
+        <span className="ntb-table-frame-left" />
+      </div>
 
       {/* Grid rows */}
       <div className="ntb-table-grid">
@@ -1117,12 +1187,14 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
   pageIndex,
   syncNonce,
   activeCell,
+  selectedTable,
   revealedIds,
   searchQuery,
   activeSearchMatch,
   presetMarksRef,
   onActivateCellEditor,
   onFocusCell,
+  onSelectTable,
   onUpdateTableGeometry,
   onUpdateCellContent,
   onInsertRow,
@@ -1191,6 +1263,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
           pageIndex={pageIndex}
           syncNonce={syncNonce}
           activeCell={activeCell}
+          selectedTable={selectedTable}
           revealedIds={revealedIds}
           searchQuery={searchQuery}
           activeSearchMatch={activeSearchMatch}
@@ -1199,6 +1272,8 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
           tableHeightsRef={tableHeightsRef}
           onActivateCellEditor={onActivateCellEditor}
           onFocusCell={onFocusCell}
+          onSelectTable={onSelectTable}
+          onDeleteTable={onDeleteTable}
           onUpdateTableGeometry={onUpdateTableGeometry}
           onUpdateCellContent={onUpdateCellContent}
           onTabAppendRow={onTabAppendRow}

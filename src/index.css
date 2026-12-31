@@ -682,9 +682,51 @@ html.dark .notebook-lined-area .ProseMirror .ntb-search-match-active {
   border-left: 1px solid var(--table-border);
 }
 
-.ntb-table-wrap.is-active .ntb-table-grid {
+.ntb-table-wrap.is-active .ntb-table-grid,
+.ntb-table-wrap.is-selected .ntb-table-grid {
   border-color: var(--table-border-active);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--table-border-active) 35%, transparent);
+}
+
+.ntb-table-wrap.is-selected .ntb-table-grid {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--table-border-active) 60%, transparent);
+}
+
+.ntb-table-frame-hit {
+  position: absolute;
+  inset: -4px;
+  border: 5px solid transparent;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ntb-table-frame-hit::before,
+.ntb-table-frame-hit::after {
+  content: "";
+  position: absolute;
+  left: -5px;
+  right: -5px;
+  height: 6px;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.ntb-table-frame-hit::before {
+  top: -5px;
+}
+
+.ntb-table-frame-hit::after {
+  bottom: -5px;
+}
+
+.ntb-table-frame-left {
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  left: -5px;
+  width: 6px;
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .ntb-table-row {
@@ -693,7 +735,8 @@ html.dark .notebook-lined-area .ProseMirror .ntb-search-match-active {
   border-bottom: 1px solid var(--table-border);
 }
 
-.ntb-table-wrap.is-active .ntb-table-row {
+.ntb-table-wrap.is-active .ntb-table-row,
+.ntb-table-wrap.is-selected .ntb-table-row {
   border-bottom-color: color-mix(in srgb, var(--table-border-active) 65%, var(--table-border));
 }
 
@@ -707,9 +750,11 @@ html.dark .notebook-lined-area .ProseMirror .ntb-search-match-active {
   overflow-y: visible;
   user-select: text;
   position: relative;
+  z-index: 3;
 }
 
-.ntb-table-wrap.is-active .ntb-table-cell {
+.ntb-table-wrap.is-active .ntb-table-cell,
+.ntb-table-wrap.is-selected .ntb-table-cell {
   border-right-color: color-mix(in srgb, var(--table-border-active) 65%, var(--table-border));
 }
 
@@ -853,6 +898,19 @@ html.dark .ntb-table-cell .ntb-search-match-active {
 
 .ntb-table-drag-handle:active {
   cursor: grabbing;
+}
+
+.ntb-table-delete-btn {
+  background-color: var(--surface-danger-bg);
+  color: var(--surface-danger-ink);
+  border: 1px solid var(--surface-danger-border);
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+  transition: filter 120ms ease;
+}
+
+.ntb-table-delete-btn:hover {
+  filter: brightness(0.95);
 }
 
 .ntb-table-col-resizer {
