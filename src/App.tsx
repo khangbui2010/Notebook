@@ -7,6 +7,7 @@ import {
   type PendingFocusTarget,
 } from './components/editor/NotebookEditor';
 import {PaginationBar} from './components/editor/PaginationBar';
+import type {ActiveTableCellTarget} from './components/editor/PageTableLayer';
 import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
 import {PageViewport} from './components/layout/PageViewport';
@@ -56,10 +57,18 @@ import {
   saveActiveDraft,
 } from './services/storage/indexedDb';
 import {
+  A5_CONTENT_HEIGHT_PX,
+  A5_LINE_HEIGHT_PX,
+  A5_PAGE_WIDTH_PX,
   collectReferencedAssetIds,
   createBlankPage,
+  createEmptyCell,
   createNewNotebook,
+  createNewTable,
   isPageEmpty,
+  TABLE_MAX_WIDTH_PX,
+  TABLE_MIN_COL_WIDTH_PX,
+  TABLE_SIDE_PAD_PX,
   type NotebookDocument,
   type NotebookLayoutMode,
   type NotebookPage,
@@ -71,7 +80,7 @@ import {
 
 type PendingAction = 'home' | 'new' | 'open' | null;
 
-function collectRedactionIds(contents: Array<JSONContent | null | undefined>): string[] {
+function collectRedactionIds(pages: NotebookPage[]): string[] {
   const ids = new Set<string>();
   const walk = (node: JSONContent | null | undefined) => {
     if (!node) return;
@@ -89,7 +98,18 @@ function collectRedactionIds(contents: Array<JSONContent | null | undefined>): s
       for (const child of node.content) walk(child);
     }
   };
-  for (const content of contents) walk(content);
+  for (const page of pages) {
+    walk(page.content);
+    if (Array.isArray(page.tables)) {
+      for (const table of page.tables) {
+        for (const row of table.rows) {
+          for (const cell of row) {
+            walk(cell.content);
+          }
+        }
+      }
+    }
+  }
   return Array.from(ids);
 }
 
@@ -110,6 +130,7 @@ export default function App() {
     pageId: string;
     imageId: string;
   } | null>(null);
+  const [activeTableCell, setActiveTableCell] = useState<ActiveTableCellTarget | null>(null);
   const [, setAssetUrlVersion] = useState(0);
 
   const [fileHandle, setFileHandle] = useState<FileSystemFileHandle | null>(null);
@@ -353,6 +374,7 @@ export default function App() {
                 bookmarked: chunkIdx === 0 ? pg.bookmarked : false,
                 content: chunk,
                 images: chunkIdx === 0 ? pg.images : [],
+                tables: chunkIdx === 0 ? (pg.tables ?? []) : [],
               });
             });
           } else {
@@ -378,6 +400,7 @@ export default function App() {
       currentPageIndexRef.current = 0;
       setActiveEditor(null);
       setSelectedImage(null);
+      setActiveTableCell(null);
       setFileHandle(nextHandle);
       fileHandleRef.current = nextHandle;
       setFileName(nextFileName);
@@ -467,8 +490,464 @@ export default function App() {
       setSelectedImage((prev) => (prev && prev.pageId === pageId ? null : prev));
       return;
     }
+    setActiveTableCell(null);
     setSelectedImage({pageId, imageId});
   }, []);
+
+  const handleFocusTableCell = useCallback((target: ActiveTableCellTarget | null) => {
+    setActiveTableCell(target);
+    if (target) {
+      setSelectedImage(null);
+      const doc = notebookRef.current;
+      if (doc) {
+        const idx = doc.pages.findIndex((p) => p.id === target.pageId);
+        if (idx !== -1) {
+          setCurrentPageIndex(idx);
+          currentPageIndexRef.current = idx;
+        }
+      }
+    }
+  }, []);
+
+  const handleInsertTable = useCallback(
+    (rows: number, cols: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = currentPageIndexRef.current;
+      const targetPage = current.pages[idx];
+      if (!targetPage) return;
+
+      const existing = targetPage.tables ?? [];
+      if (existing.length >= 20) {
+        showToast('Mỗi trang chỉ hỗ trợ tối đa 20 bảng.');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const newTable = createNewTable(rows, cols);
+      // Slight cascade offset when inserting multiple tables on the same page
+      if (existing.length > 0) {
+        const tableH = newTable.rows.length * A5_LINE_HEIGHT_PX;
+        const totalW = newTable.colWidths.reduce((s, w) => s + w, 0);
+        const offsetSteps = existing.length % 5;
+        const maxX = Math.max(
+          TABLE_SIDE_PAD_PX,
+          A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - totalW,
+        );
+        const maxY = Math.max(
+          0,
+          Math.floor((A5_CONTENT_HEIGHT_PX - tableH) / A5_LINE_HEIGHT_PX) *
+            A5_LINE_HEIGHT_PX,
+        );
+        newTable.x = Math.min(maxX, newTable.x + offsetSteps * 14);
+        newTable.y = Math.min(maxY, newTable.y + offsetSteps * A5_LINE_HEIGHT_PX);
+      }
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...targetPage,
+        tables: [...existing, newTable],
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedImage(null);
+      setActiveTableCell({
+        pageId: targetPage.id,
+        tableId: newTable.id,
+        rowIndex: 0,
+        colIndex: 0,
+        focusEdge: 'start',
+      });
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleUpdateTableGeometry = useCallback(
+    (
+      pageId: string,
+      tableId: string,
+      next: {x: number; y: number; colWidths: number[]},
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      if (!tables.some((t) => t.id === tableId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        tables: tables.map((t) =>
+          t.id === tableId
+            ? {...t, x: next.x, y: next.y, colWidths: next.colWidths}
+            : t,
+        ),
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleUpdateTableCellContent = useCallback(
+    (
+      pageId: string,
+      tableId: string,
+      rowIndex: number,
+      colIndex: number,
+      content: JSONContent,
+      coalesceKey?: string,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      const tIdx = tables.findIndex((t) => t.id === tableId);
+      if (tIdx === -1) return;
+      const table = tables[tIdx];
+      if (!table.rows[rowIndex]?.[colIndex]) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap, coalesceKey);
+
+      const nextRows = table.rows.map((row, r) =>
+        r === rowIndex
+          ? row.map((cell, c) => (c === colIndex ? {...cell, content} : cell))
+          : row,
+      );
+      const nextTables = tables.slice();
+      nextTables[tIdx] = {...table, rows: nextRows};
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], tables: nextTables};
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleInsertTableRow = useCallback(
+    (
+      pageId: string,
+      tableId: string,
+      atIndex: number,
+      currentTableHeight: number,
+      focusInsertedFirstCell = false,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      const tIdx = tables.findIndex((t) => t.id === tableId);
+      if (tIdx === -1) return;
+      const table = tables[tIdx];
+
+      if (table.rows.length >= 30) {
+        showToast('Bảng đã đạt số hàng tối đa của trang (30 hàng).');
+        return;
+      }
+
+      const nextHeight = currentTableHeight + A5_LINE_HEIGHT_PX;
+      if (nextHeight > A5_CONTENT_HEIGHT_PX) {
+        showToast('Bảng đã đạt chiều cao tối đa của trang (30 dòng).');
+        return;
+      }
+
+      const maxY = Math.max(
+        0,
+        Math.floor((A5_CONTENT_HEIGHT_PX - nextHeight) / A5_LINE_HEIGHT_PX) *
+          A5_LINE_HEIGHT_PX,
+      );
+      const nextY = Math.min(table.y, maxY);
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const safeInsertAt = Math.max(0, Math.min(table.rows.length, atIndex));
+      const newRow = table.colWidths.map(() => createEmptyCell());
+      const nextRows = table.rows.slice();
+      nextRows.splice(safeInsertAt, 0, newRow);
+
+      const nextTables = tables.slice();
+      nextTables[tIdx] = {...table, y: nextY, rows: nextRows};
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], tables: nextTables};
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      if (focusInsertedFirstCell) {
+        setActiveTableCell({
+          pageId,
+          tableId,
+          rowIndex: safeInsertAt,
+          colIndex: 0,
+          focusEdge: 'start',
+        });
+      }
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleTabAppendTableRow = useCallback(
+    (pageId: string, tableId: string, currentTableHeight: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const page = current.pages.find((p) => p.id === pageId);
+      const table = page?.tables?.find((t) => t.id === tableId);
+      if (!table) return;
+      handleInsertTableRow(pageId, tableId, table.rows.length, currentTableHeight, true);
+    },
+    [handleInsertTableRow],
+  );
+
+  const handleInsertTableCol = useCallback(
+    (pageId: string, tableId: string, atIndex: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      const tIdx = tables.findIndex((t) => t.id === tableId);
+      if (tIdx === -1) return;
+      const table = tables[tIdx];
+
+      if (table.colWidths.length >= 12) {
+        showToast('Bảng đã đạt số cột tối đa (12 cột).');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const safeInsertAt = Math.max(0, Math.min(table.colWidths.length, atIndex));
+      const newColW = 100;
+      const nextColWidths = table.colWidths.slice();
+      nextColWidths.splice(safeInsertAt, 0, newColW);
+
+      let totalW = nextColWidths.reduce((s, w) => s + w, 0);
+      if (totalW > TABLE_MAX_WIDTH_PX) {
+        const scale = TABLE_MAX_WIDTH_PX / totalW;
+        for (let i = 0; i < nextColWidths.length; i += 1) {
+          nextColWidths[i] = Math.max(
+            TABLE_MIN_COL_WIDTH_PX,
+            Math.floor(nextColWidths[i] * scale),
+          );
+        }
+        // Trim any residual overflow from rounding down to min width
+        let residual = nextColWidths.reduce((s, w) => s + w, 0) - TABLE_MAX_WIDTH_PX;
+        for (let i = nextColWidths.length - 1; i >= 0 && residual > 0; i -= 1) {
+          const reducible = nextColWidths[i] - TABLE_MIN_COL_WIDTH_PX;
+          if (reducible > 0) {
+            const take = Math.min(reducible, residual);
+            nextColWidths[i] -= take;
+            residual -= take;
+          }
+        }
+        totalW = nextColWidths.reduce((s, w) => s + w, 0);
+      }
+
+      const maxX = Math.max(
+        TABLE_SIDE_PAD_PX,
+        A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - totalW,
+      );
+      const nextX = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, table.x));
+
+      const nextRows = table.rows.map((row) => {
+        const copy = row.slice();
+        copy.splice(safeInsertAt, 0, createEmptyCell());
+        return copy;
+      });
+
+      const nextTables = tables.slice();
+      nextTables[tIdx] = {
+        ...table,
+        x: nextX,
+        colWidths: nextColWidths,
+        rows: nextRows,
+      };
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], tables: nextTables};
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleDeleteTableRow = useCallback(
+    (pageId: string, tableId: string, rowIndex: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      const tIdx = tables.findIndex((t) => t.id === tableId);
+      if (tIdx === -1) return;
+      const table = tables[tIdx];
+      if (table.rows.length <= 1) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextRows = table.rows.filter((_, r) => r !== rowIndex);
+      const nextTables = tables.slice();
+      nextTables[tIdx] = {...table, rows: nextRows};
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], tables: nextTables};
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setActiveTableCell((prev) => {
+        if (!prev || prev.pageId !== pageId || prev.tableId !== tableId) return prev;
+        const safeRow = Math.min(nextRows.length - 1, prev.rowIndex);
+        return {...prev, rowIndex: safeRow};
+      });
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleDeleteTableCol = useCallback(
+    (pageId: string, tableId: string, colIndex: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      const tIdx = tables.findIndex((t) => t.id === tableId);
+      if (tIdx === -1) return;
+      const table = tables[tIdx];
+      if (table.colWidths.length <= 1) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextColWidths = table.colWidths.filter((_, c) => c !== colIndex);
+      const nextRows = table.rows.map((row) => row.filter((_, c) => c !== colIndex));
+      const nextTables = tables.slice();
+      nextTables[tIdx] = {...table, colWidths: nextColWidths, rows: nextRows};
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], tables: nextTables};
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setActiveTableCell((prev) => {
+        if (!prev || prev.pageId !== pageId || prev.tableId !== tableId) return prev;
+        const safeCol = Math.min(nextColWidths.length - 1, prev.colIndex);
+        return {...prev, colIndex: safeCol};
+      });
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleDeleteTable = useCallback(
+    (pageId: string, tableId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const tables = current.pages[idx].tables ?? [];
+      if (!tables.some((t) => t.id === tableId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        tables: tables.filter((t) => t.id !== tableId),
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setActiveTableCell((prev) =>
+        prev && prev.pageId === pageId && prev.tableId === tableId ? null : prev,
+      );
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
 
   // Insert one or more images (toolbar button, drag-and-drop, or Ctrl+V paste)
   const handleInsertImageFiles = useCallback(
@@ -716,7 +1195,11 @@ export default function App() {
         !isPaste &&
         overflowChunks.length === 1 &&
         idx + 1 < nextPages.length &&
-        isPageEmpty(nextPages[idx + 1].content, nextPages[idx + 1].images)
+        isPageEmpty(
+          nextPages[idx + 1].content,
+          nextPages[idx + 1].images,
+          nextPages[idx + 1].tables,
+        )
       ) {
         nextPages[idx + 1] = {
           ...nextPages[idx + 1],
@@ -794,6 +1277,7 @@ export default function App() {
       setCurrentPageIndex(safeIdx);
       currentPageIndexRef.current = safeIdx;
       setSelectedImage(null);
+      setActiveTableCell(null);
       setIsDirty(true);
       isDirtyRef.current = true;
       setSyncNonce((n) => n + 1);
@@ -954,6 +1438,7 @@ export default function App() {
         notebookRef.current = null;
         setActiveEditor(null);
         setSelectedImage(null);
+        setActiveTableCell(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -983,6 +1468,7 @@ export default function App() {
         notebookRef.current = null;
         setActiveEditor(null);
         setSelectedImage(null);
+        setActiveTableCell(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -1022,6 +1508,7 @@ export default function App() {
       setCurrentPageIndex(clamped);
       currentPageIndexRef.current = clamped;
       setSelectedImage(null);
+      setActiveTableCell(null);
       if (focus) {
         setPendingFocus({pageId: doc.pages[clamped].id, position: 'start'});
       }
@@ -1075,6 +1562,7 @@ export default function App() {
     setCurrentPageIndex(insertAt);
     currentPageIndexRef.current = insertAt;
     setSelectedImage(null);
+    setActiveTableCell(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setPendingFocus({pageId: newPage.id, position: 'start'});
@@ -1104,6 +1592,7 @@ export default function App() {
     setCurrentPageIndex(nextIdx);
     currentPageIndexRef.current = nextIdx;
     setSelectedImage(null);
+    setActiveTableCell(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setSyncNonce((n) => n + 1);
@@ -1656,7 +2145,7 @@ export default function App() {
   }, [notebook, currentPageIndex, layoutMode]);
 
   const visibleRedactionIds = useMemo(
-    () => collectRedactionIds(visibleEntries.map((item) => item.page.content)),
+    () => collectRedactionIds(visibleEntries.map((item) => item.page)),
     [visibleEntries],
   );
 
@@ -1861,6 +2350,7 @@ export default function App() {
             }}
             onInsertMath={handleOpenInsertMath}
             onInsertCodeBlock={handleInsertCodeBlock}
+            onInsertTable={handleInsertTable}
             onPickImageFiles={(files) => {
               const targetPage = notebook.pages[currentPageIndexRef.current];
               if (targetPage) {
@@ -1923,6 +2413,23 @@ export default function App() {
                 onEditMath={handleEditMath}
                 onRenameNotebook={handleRenameNotebook}
                 onSelectionTick={handleSelectionTick}
+                activeTableCell={
+                  activeTableCell && activeTableCell.pageId === item.page.id
+                    ? activeTableCell
+                    : null
+                }
+                onFocusTableCell={handleFocusTableCell}
+                onUpdateTableGeometry={handleUpdateTableGeometry}
+                onUpdateTableCellContent={handleUpdateTableCellContent}
+                onInsertTableRow={(pageId, tableId, atIndex, tblH) =>
+                  handleInsertTableRow(pageId, tableId, atIndex, tblH, false)
+                }
+                onInsertTableCol={handleInsertTableCol}
+                onDeleteTableRow={handleDeleteTableRow}
+                onDeleteTableCol={handleDeleteTableCol}
+                onDeleteTable={handleDeleteTable}
+                onTabAppendTableRow={handleTabAppendTableRow}
+                onToast={showToast}
               />
             ))}
 
@@ -1978,7 +2485,13 @@ export default function App() {
       <DeletePageModal
         open={showDeletePageModal}
         pageNumber={currentPageIndex + 1}
-        hasContent={!isPageEmpty(currentPageObj?.content, currentPageObj?.images)}
+        hasContent={
+          !isPageEmpty(
+            currentPageObj?.content,
+            currentPageObj?.images,
+            currentPageObj?.tables,
+          )
+        }
         onConfirm={handleConfirmDeletePage}
         onCancel={() => setShowDeletePageModal(false)}
       />

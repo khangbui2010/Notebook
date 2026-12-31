@@ -1,0 +1,1328 @@
+import {Extension} from '@tiptap/core';
+import {EditorContent, useEditor, type Editor, type JSONContent} from '@tiptap/react';
+import {
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  Columns2,
+  GripHorizontal,
+  Rows2,
+  Trash2,
+} from 'lucide-react';
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {createPortal} from 'react-dom';
+import {createNotebookTableCellExtensions} from '../../editor/extensions';
+import {
+  deserializePresetMarks,
+  presetMarksPluginKey,
+  serializePresetMarks,
+  type PresetMarkJson,
+} from '../../editor/extensions/presetMarks';
+import {
+  createSearchHighlightMetaForCell,
+  searchHighlightPluginKey,
+} from '../../editor/extensions/searchHighlight';
+import {LARGE_FONT_SIZE_THRESHOLD} from '../../editor/fonts';
+import {
+  findNormalizedRanges,
+  normalizeViSearch,
+  type SearchMatch,
+} from '../../editor/search/notebookSearch';
+import {
+  A5_CONTENT_HEIGHT_PX,
+  A5_LINE_HEIGHT_PX,
+  A5_PAGE_WIDTH_PX,
+  createEmptyContent,
+  TABLE_AREA_TOP_PX,
+  TABLE_MAX_WIDTH_PX,
+  TABLE_MIN_COL_WIDTH_PX,
+  TABLE_SIDE_PAD_PX,
+  type NotebookPageTable,
+  type NotebookPageTableCell,
+} from '../../types/notebook';
+
+export interface ActiveTableCellTarget {
+  pageId: string;
+  tableId: string;
+  rowIndex: number;
+  colIndex: number;
+  focusEdge?: 'start' | 'end';
+}
+
+interface ContextMenuState {
+  tableId: string;
+  rowIndex: number;
+  colIndex: number;
+  x: number;
+  y: number;
+}
+
+interface PageTableLayerProps {
+  tables: NotebookPageTable[];
+  pageId: string;
+  pageIndex: number;
+  syncNonce: number;
+  activeCell: ActiveTableCellTarget | null;
+  revealedIds: Set<string>;
+  searchQuery: string;
+  activeSearchMatch: SearchMatch | null;
+  presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
+  onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
+  onFocusCell: (target: ActiveTableCellTarget) => void;
+  onUpdateTableGeometry: (
+    pageId: string,
+    tableId: string,
+    next: {x: number; y: number; colWidths: number[]},
+  ) => void;
+  onUpdateCellContent: (
+    pageId: string,
+    tableId: string,
+    rowIndex: number,
+    colIndex: number,
+    content: JSONContent,
+    coalesceKey?: string,
+  ) => void;
+  onInsertRow: (
+    pageId: string,
+    tableId: string,
+    atIndex: number,
+    currentTableHeight: number,
+  ) => void;
+  onInsertCol: (pageId: string, tableId: string, atIndex: number) => void;
+  onDeleteRow: (pageId: string, tableId: string, rowIndex: number) => void;
+  onDeleteCol: (pageId: string, tableId: string, colIndex: number) => void;
+  onDeleteTable: (pageId: string, tableId: string) => void;
+  onTabAppendRow: (
+    pageId: string,
+    tableId: string,
+    currentTableHeight: number,
+  ) => void;
+  onToggleRedactionId: (id: string) => void;
+  onSelectionTick: () => void;
+  onToast: (message: string) => void;
+}
+
+function extractFontSizePx(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const match = raw.match(/(\d+(?:\.\d+)?)\s*px/i);
+  if (!match) return null;
+  const parsed = Number.parseFloat(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function paragraphNeedsDoubleSpan(node: JSONContent): boolean {
+  if (!Array.isArray(node.content)) return false;
+  for (const child of node.content) {
+    if (Array.isArray(child.marks)) {
+      for (const mark of child.marks) {
+        if (mark.type === 'textStyle') {
+          const size = extractFontSizePx(mark.attrs?.fontSize);
+          if (size !== null && size >= LARGE_FONT_SIZE_THRESHOLD) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function renderTextWithSearch(
+  text: string,
+  needle: string,
+  keyPrefix: string,
+  matchState: {
+    pos: number;
+    activeFrom: number | null;
+    activeTo: number | null;
+  },
+): React.ReactNode {
+  const startPos = matchState.pos;
+  matchState.pos += text.length;
+
+  if (!needle) return text;
+  const ranges = findNormalizedRanges(text, needle);
+  if (ranges.length === 0) return text;
+
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < ranges.length; i += 1) {
+    const r = ranges[i];
+    if (r.start > cursor) {
+      parts.push(text.slice(cursor, r.start));
+    }
+    const absFrom = startPos + r.start;
+    const absTo = startPos + r.end;
+    const isActive =
+      matchState.activeFrom === absFrom && matchState.activeTo === absTo;
+    parts.push(
+      <span
+        key={`${keyPrefix}-s${i}`}
+        className={
+          isActive
+            ? 'ntb-search-match ntb-search-match-active'
+            : 'ntb-search-match'
+        }
+      >
+        {text.slice(r.start, r.end)}
+      </span>,
+    );
+    cursor = r.end;
+  }
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts;
+}
+
+/**
+ * Shared lightweight rich-text renderer for inactive table cells and PrintDocument.
+ */
+export function renderStaticTableCellNodes(
+  content: JSONContent | null | undefined,
+  options: {
+    revealedIds?: Set<string>;
+    revealAllRedactions?: boolean;
+    searchQuery?: string;
+    activeMatchFrom?: number | null;
+    activeMatchTo?: number | null;
+  } = {},
+): React.ReactNode {
+  const blocks = Array.isArray(content?.content) ? content.content : [];
+  if (blocks.length === 0) {
+    return <p />;
+  }
+
+  const needle = options.searchQuery ? normalizeViSearch(options.searchQuery) : '';
+  const matchState = {
+    pos: 0,
+    activeFrom: options.activeMatchFrom ?? null,
+    activeTo: options.activeMatchTo ?? null,
+  };
+
+  return blocks.map((block, bIdx) => {
+    if (block.type !== 'paragraph') return null;
+    // ProseMirror paragraph open token
+    matchState.pos += 1;
+
+    const doubleSpan = paragraphNeedsDoubleSpan(block);
+    const children = Array.isArray(block.content)
+      ? block.content.map((child, cIdx) => {
+          const key = `tc-${bIdx}-${cIdx}`;
+          if (child.type === 'hardBreak') {
+            matchState.pos += 1;
+            return <br key={key} />;
+          }
+          if (child.type !== 'text' || typeof child.text !== 'string') {
+            return null;
+          }
+
+          let el: React.ReactNode = renderTextWithSearch(
+            child.text,
+            needle,
+            key,
+            matchState,
+          );
+          const marks = Array.isArray(child.marks) ? child.marks : [];
+
+          for (let i = 0; i < marks.length; i += 1) {
+            const mark = marks[i];
+            const markKey = `${key}-m${i}`;
+            switch (mark.type) {
+              case 'bold':
+                el = <strong key={markKey}>{el}</strong>;
+                break;
+              case 'italic':
+                el = <em key={markKey}>{el}</em>;
+                break;
+              case 'underline':
+                el = <u key={markKey}>{el}</u>;
+                break;
+              case 'textStyle': {
+                const style: React.CSSProperties = {};
+                if (typeof mark.attrs?.fontFamily === 'string' && mark.attrs.fontFamily) {
+                  style.fontFamily = mark.attrs.fontFamily;
+                }
+                if (typeof mark.attrs?.fontSize === 'string' && mark.attrs.fontSize) {
+                  style.fontSize = mark.attrs.fontSize;
+                }
+                if (typeof mark.attrs?.color === 'string' && mark.attrs.color) {
+                  style.color = mark.attrs.color;
+                }
+                el = (
+                  <span key={markKey} style={style}>
+                    {el}
+                  </span>
+                );
+                break;
+              }
+              case 'highlight': {
+                const color =
+                  typeof mark.attrs?.color === 'string' && mark.attrs.color
+                    ? mark.attrs.color
+                    : '#fef08a';
+                el = (
+                  <mark key={markKey} style={{backgroundColor: color}}>
+                    {el}
+                  </mark>
+                );
+                break;
+              }
+              case 'redaction': {
+                const id =
+                  typeof mark.attrs?.id === 'string' && mark.attrs.id
+                    ? mark.attrs.id
+                    : undefined;
+                const isRevealed =
+                  Boolean(options.revealAllRedactions) ||
+                  Boolean(id && options.revealedIds?.has(id));
+                el = (
+                  <span
+                    key={markKey}
+                    data-redaction-id={id}
+                    className={
+                      isRevealed
+                        ? 'ntb-redaction ntb-redaction-revealed'
+                        : 'ntb-redaction'
+                    }
+                  >
+                    {el}
+                  </span>
+                );
+                break;
+              }
+              default:
+                break;
+            }
+          }
+          return <React.Fragment key={key}>{el}</React.Fragment>;
+        })
+      : null;
+
+    // ProseMirror paragraph close token
+    matchState.pos += 1;
+
+    return (
+      <p key={`p-${bIdx}`} data-line-span={doubleSpan ? '2' : undefined}>
+        {children && children.length > 0 ? children : null}
+      </p>
+    );
+  });
+}
+
+function createTableCellTabExtension(
+  onTabRef: React.MutableRefObject<() => boolean>,
+  onShiftTabRef: React.MutableRefObject<() => boolean>,
+) {
+  return Extension.create({
+    name: 'tableCellTabNav',
+    priority: 1000,
+    addKeyboardShortcuts() {
+      return {
+        Tab: () => {
+          if (this.editor.view.composing) return false;
+          return onTabRef.current();
+        },
+        'Shift-Tab': () => {
+          if (this.editor.view.composing) return false;
+          return onShiftTabRef.current();
+        },
+      };
+    },
+  });
+}
+
+interface ActiveTableCellEditorProps {
+  cell: NotebookPageTableCell;
+  pageId: string;
+  pageIndex: number;
+  tableId: string;
+  rowIndex: number;
+  colIndex: number;
+  focusEdge: 'start' | 'end';
+  syncNonce: number;
+  searchQuery: string;
+  activeSearchMatch: SearchMatch | null;
+  presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
+  onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
+  onUpdateCellContent: (
+    pageId: string,
+    tableId: string,
+    rowIndex: number,
+    colIndex: number,
+    content: JSONContent,
+    coalesceKey?: string,
+  ) => void;
+  onTab: () => boolean;
+  onShiftTab: () => boolean;
+  onToggleRedactionId: (id: string) => void;
+  onSelectionTick: () => void;
+}
+
+const ActiveTableCellEditor: React.FC<ActiveTableCellEditorProps> = ({
+  cell,
+  pageId,
+  pageIndex,
+  tableId,
+  rowIndex,
+  colIndex,
+  focusEdge,
+  syncNonce,
+  searchQuery,
+  activeSearchMatch,
+  presetMarksRef,
+  onActivateCellEditor,
+  onUpdateCellContent,
+  onTab,
+  onShiftTab,
+  onToggleRedactionId,
+  onSelectionTick,
+}) => {
+  const pendingImeUpdateRef = useRef(false);
+  const lastSyncNonceRef = useRef(syncNonce);
+  const lastCellIdRef = useRef(cell.id);
+  const pointerDownPosRef = useRef<{x: number; y: number} | null>(null);
+
+  const onTabRef = useRef(onTab);
+  onTabRef.current = onTab;
+  const onShiftTabRef = useRef(onShiftTab);
+  onShiftTabRef.current = onShiftTab;
+
+  const latestPropsRef = useRef({
+    pageId,
+    pageIndex,
+    tableId,
+    rowIndex,
+    colIndex,
+    presetMarksRef,
+    onActivateCellEditor,
+    onUpdateCellContent,
+    onSelectionTick,
+  });
+  latestPropsRef.current = {
+    pageId,
+    pageIndex,
+    tableId,
+    rowIndex,
+    colIndex,
+    presetMarksRef,
+    onActivateCellEditor,
+    onUpdateCellContent,
+    onSelectionTick,
+  };
+
+  const extensions = useMemo(
+    () => [
+      createTableCellTabExtension(onTabRef, onShiftTabRef),
+      ...createNotebookTableCellExtensions(),
+    ],
+    [],
+  );
+
+  const editor = useEditor({
+    extensions,
+    content: cell.content ?? createEmptyContent(),
+    editorProps: {
+      attributes: {
+        spellcheck: 'false',
+        autocomplete: 'off',
+        autocorrect: 'off',
+        autocapitalize: 'off',
+        'aria-label': `Ô hàng ${rowIndex + 1}, cột ${colIndex + 1}`,
+      },
+    },
+    immediatelyRender: true,
+    onFocus: ({editor: ed}) => {
+      const p = latestPropsRef.current;
+      p.onActivateCellEditor(p.pageIndex, ed);
+
+      if (
+        !ed.view.composing &&
+        ed.state.selection.empty &&
+        ed.state.selection.$from.parent.content.size === 0 &&
+        !ed.state.storedMarks &&
+        p.presetMarksRef.current &&
+        p.presetMarksRef.current.length > 0
+      ) {
+        const restored = deserializePresetMarks(p.presetMarksRef.current, ed.schema);
+        if (restored.length > 0) {
+          ed.view.dispatch(
+            ed.state.tr
+              .setStoredMarks(restored)
+              .setMeta(presetMarksPluginKey, {action: 'sync'}),
+          );
+        }
+      }
+      p.onSelectionTick();
+    },
+    onUpdate: ({editor: ed}) => {
+      if (ed.view.composing) {
+        pendingImeUpdateRef.current = true;
+        return;
+      }
+      const p = latestPropsRef.current;
+      p.onUpdateCellContent(
+        p.pageId,
+        p.tableId,
+        p.rowIndex,
+        p.colIndex,
+        ed.getJSON(),
+        `table:${p.tableId}:${p.rowIndex}:${p.colIndex}`,
+      );
+    },
+    onSelectionUpdate: ({editor: ed}) => {
+      if (ed.view.composing) return;
+      latestPropsRef.current.onSelectionTick();
+    },
+    onTransaction: ({editor: ed, transaction}) => {
+      if (ed.view.composing) return;
+      const p = latestPropsRef.current;
+      if (transaction.storedMarksSet && ed.state.selection.empty) {
+        p.presetMarksRef.current =
+          ed.state.storedMarks !== null
+            ? serializePresetMarks(ed.state.storedMarks)
+            : null;
+      } else if (
+        !transaction.docChanged &&
+        transaction.selectionSet &&
+        !transaction.storedMarksSet &&
+        !transaction.getMeta(presetMarksPluginKey) &&
+        ed.state.selection.$from.parent.content.size > 0
+      ) {
+        p.presetMarksRef.current = null;
+      }
+      if (
+        transaction.docChanged ||
+        transaction.selectionSet ||
+        transaction.storedMarksSet
+      ) {
+        p.onSelectionTick();
+      }
+    },
+  });
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    onActivateCellEditor(pageIndex, editor);
+    window.requestAnimationFrame(() => {
+      if (!editor.isDestroyed) {
+        editor.commands.focus(focusEdge);
+      }
+    });
+  }, [editor, pageIndex, onActivateCellEditor, focusEdge]);
+
+  useEffect(() => {
+    if (!editor) return;
+    const dom = editor.view.dom;
+    const handleCompositionEnd = () => {
+      window.setTimeout(() => {
+        if (editor.isDestroyed) return;
+        if (pendingImeUpdateRef.current) {
+          pendingImeUpdateRef.current = false;
+          const p = latestPropsRef.current;
+          p.onUpdateCellContent(
+            p.pageId,
+            p.tableId,
+            p.rowIndex,
+            p.colIndex,
+            editor.getJSON(),
+            `table:${p.tableId}:${p.rowIndex}:${p.colIndex}`,
+          );
+        }
+        latestPropsRef.current.onSelectionTick();
+      }, 0);
+    };
+    dom.addEventListener('compositionend', handleCompositionEnd);
+    return () => {
+      dom.removeEventListener('compositionend', handleCompositionEnd);
+    };
+  }, [editor]);
+
+  useEffect(() => {
+    if (!editor) return;
+    const cellChanged = lastCellIdRef.current !== cell.id;
+    const syncChanged = lastSyncNonceRef.current !== syncNonce;
+    if (!cellChanged && !syncChanged) return;
+
+    lastCellIdRef.current = cell.id;
+    lastSyncNonceRef.current = syncNonce;
+    if (editor.view.composing) return;
+
+    const prevSel = editor.state.selection;
+    editor.commands.setContent(cell.content ?? createEmptyContent(), {
+      emitUpdate: false,
+    });
+    if (!cellChanged && syncChanged) {
+      const maxPos = editor.state.doc.content.size;
+      const safePos = Math.max(1, Math.min(maxPos - 1, prevSel.from));
+      try {
+        editor.commands.setTextSelection(safePos);
+      } catch {
+        // Ignore if doc changed drastically
+      }
+    }
+  }, [editor, cell.id, cell.content, syncNonce]);
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    const meta = createSearchHighlightMetaForCell(
+      searchQuery,
+      activeSearchMatch,
+      pageId,
+      tableId,
+      rowIndex,
+      colIndex,
+    );
+    editor.view.dispatch(editor.state.tr.setMeta(searchHighlightPluginKey, meta));
+  }, [editor, searchQuery, activeSearchMatch, pageId, tableId, rowIndex, colIndex, syncNonce]);
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        pointerDownPosRef.current = {x: e.clientX, y: e.clientY};
+      }}
+      onClick={(e) => {
+        const start = pointerDownPosRef.current;
+        pointerDownPosRef.current = null;
+        if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 5) {
+          return;
+        }
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed) return;
+        const target = e.target as HTMLElement | null;
+        const redactionEl = target?.closest('.ntb-redaction') as HTMLElement | null;
+        if (!redactionEl) return;
+        const id = redactionEl.getAttribute('data-redaction-id');
+        if (id) onToggleRedactionId(id);
+      }}
+    >
+      <EditorContent editor={editor} />
+    </div>
+  );
+};
+
+interface FloatingTableProps {
+  table: NotebookPageTable;
+  pageId: string;
+  pageIndex: number;
+  syncNonce: number;
+  activeCell: ActiveTableCellTarget | null;
+  revealedIds: Set<string>;
+  searchQuery: string;
+  activeSearchMatch: SearchMatch | null;
+  presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
+  layerRef: React.RefObject<HTMLDivElement | null>;
+  tableHeightsRef: React.MutableRefObject<Map<string, number>>;
+  onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
+  onFocusCell: (target: ActiveTableCellTarget) => void;
+  onUpdateTableGeometry: (
+    pageId: string,
+    tableId: string,
+    next: {x: number; y: number; colWidths: number[]},
+  ) => void;
+  onUpdateCellContent: (
+    pageId: string,
+    tableId: string,
+    rowIndex: number,
+    colIndex: number,
+    content: JSONContent,
+    coalesceKey?: string,
+  ) => void;
+  onTabAppendRow: (
+    pageId: string,
+    tableId: string,
+    currentTableHeight: number,
+  ) => void;
+  onToggleRedactionId: (id: string) => void;
+  onSelectionTick: () => void;
+  onOpenContextMenu: (menu: ContextMenuState) => void;
+}
+
+const FloatingTable: React.FC<FloatingTableProps> = ({
+  table,
+  pageId,
+  pageIndex,
+  syncNonce,
+  activeCell,
+  revealedIds,
+  searchQuery,
+  activeSearchMatch,
+  presetMarksRef,
+  layerRef,
+  tableHeightsRef,
+  onActivateCellEditor,
+  onFocusCell,
+  onUpdateTableGeometry,
+  onUpdateCellContent,
+  onTabAppendRow,
+  onToggleRedactionId,
+  onSelectionTick,
+  onOpenContextMenu,
+}) => {
+  const [rowHeights, setRowHeights] = useState<number[]>(() =>
+    table.rows.map(() => A5_LINE_HEIGHT_PX),
+  );
+  const [dragPreview, setDragPreview] = useState<{
+    x: number;
+    y: number;
+    colWidths: number[];
+  } | null>(null);
+  const [isHovered, setIsHovered] = useState(false);
+
+  const innerMeasureRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastTableRef = useRef(table);
+  lastTableRef.current = table;
+
+  const isTableActive =
+    Boolean(activeCell) &&
+    activeCell?.pageId === pageId &&
+    activeCell?.tableId === table.id;
+
+  const displayX = dragPreview?.x ?? table.x;
+  const displayY = dragPreview?.y ?? table.y;
+  const displayColWidths = dragPreview?.colWidths ?? table.colWidths;
+  const totalWidth = displayColWidths.reduce((sum, w) => sum + w, 0);
+
+  const totalTableHeight = useMemo(() => {
+    let sum = 0;
+    for (let r = 0; r < table.rows.length; r += 1) {
+      sum += rowHeights[r] ?? A5_LINE_HEIGHT_PX;
+    }
+    return sum;
+  }, [table.rows.length, rowHeights]);
+
+  // Keep table height registry synced for row-add boundary checks
+  useLayoutEffect(() => {
+    tableHeightsRef.current.set(table.id, totalTableHeight);
+    return () => {
+      tableHeightsRef.current.delete(table.id);
+    };
+  }, [table.id, totalTableHeight, tableHeightsRef]);
+
+  // Ensure table visual Y stays clamped inside 810px writing area even if content grows
+  const clampedDisplayY = Math.max(
+    0,
+    Math.min(
+      Math.max(0, Math.floor((A5_CONTENT_HEIGHT_PX - totalTableHeight) / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX),
+      displayY,
+    ),
+  );
+
+  // Measure natural height of every inner cell wrapper & snap each row to multiples of 27px
+  const measureRows = useCallback(() => {
+    const nextHeights = table.rows.map((row) => {
+      let maxH = A5_LINE_HEIGHT_PX;
+      for (const cell of row) {
+        const el = innerMeasureRefs.current.get(cell.id);
+        if (el) {
+          const h = el.offsetHeight;
+          if (h > maxH) maxH = h;
+        }
+      }
+      return Math.max(1, Math.ceil((maxH - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+    });
+
+    setRowHeights((prev) => {
+      if (
+        prev.length === nextHeights.length &&
+        prev.every((v, i) => v === nextHeights[i])
+      ) {
+        return prev;
+      }
+      return nextHeights;
+    });
+  }, [table.rows]);
+
+  useLayoutEffect(() => {
+    measureRows();
+  }, [measureRows, displayColWidths, table.rows, syncNonce]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      measureRows();
+    });
+    for (const el of innerMeasureRefs.current.values()) {
+      ro.observe(el);
+    }
+    return () => ro.disconnect();
+  }, [table.rows, measureRows]);
+
+  const getZoomScale = useCallback(() => {
+    const layerEl = layerRef.current;
+    if (!layerEl) return 1;
+    const rect = layerEl.getBoundingClientRect();
+    return rect.width > 0 ? rect.width / A5_PAGE_WIDTH_PX : 1;
+  }, [layerRef]);
+
+  const startMoveTable = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const startX = table.x;
+    const startY = clampedDisplayY;
+    const colWidths = [...table.colWidths];
+    const tblW = colWidths.reduce((s, w) => s + w, 0);
+    const tblH = totalTableHeight;
+    const scale = getZoomScale();
+
+    const maxX = Math.max(
+      TABLE_SIDE_PAD_PX,
+      A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - tblW,
+    );
+    const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - tblH);
+
+    let lastX = startX;
+    let lastY = startY;
+
+    const handleMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startClientX) / scale;
+      const dy = (ev.clientY - startClientY) / scale;
+      lastX = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(startX + dx)));
+      lastY = Math.max(0, Math.min(maxY, Math.round(startY + dy)));
+      setDragPreview({x: lastX, y: lastY, colWidths});
+    };
+
+    const handleUp = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      setDragPreview(null);
+
+      const snappedMaxY = Math.max(
+        0,
+        Math.floor((A5_CONTENT_HEIGHT_PX - tblH) / A5_LINE_HEIGHT_PX) *
+          A5_LINE_HEIGHT_PX,
+      );
+      const snappedY = Math.max(
+        0,
+        Math.min(
+          snappedMaxY,
+          Math.round(lastY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
+        ),
+      );
+      onUpdateTableGeometry(pageId, table.id, {
+        x: lastX,
+        y: snappedY,
+        colWidths,
+      });
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+  };
+
+  const startResizeColumn = (
+    e: React.PointerEvent<HTMLDivElement>,
+    colIndex: number,
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startClientX = e.clientX;
+    const baseColWidths = [...table.colWidths];
+    const startW = baseColWidths[colIndex];
+    const otherColsW = baseColWidths.reduce(
+      (sum, w, i) => (i === colIndex ? sum : sum + w),
+      0,
+    );
+    const maxColW = Math.max(
+      TABLE_MIN_COL_WIDTH_PX,
+      Math.min(
+        TABLE_MAX_WIDTH_PX - otherColsW,
+        A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - table.x - otherColsW,
+      ),
+    );
+    const scale = getZoomScale();
+    let latestWidths = baseColWidths;
+
+    const handleMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startClientX) / scale;
+      const nextW = Math.max(
+        TABLE_MIN_COL_WIDTH_PX,
+        Math.min(maxColW, Math.round(startW + dx)),
+      );
+      latestWidths = baseColWidths.map((w, i) => (i === colIndex ? nextW : w));
+      setDragPreview({x: table.x, y: clampedDisplayY, colWidths: latestWidths});
+    };
+
+    const handleUp = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      setDragPreview(null);
+      if (latestWidths.some((w, i) => w !== baseColWidths[i])) {
+        onUpdateTableGeometry(pageId, table.id, {
+          x: table.x,
+          y: clampedDisplayY,
+          colWidths: latestWidths,
+        });
+      }
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+  };
+
+  const handleCellTab = (rowIndex: number, colIndex: number): boolean => {
+    const tbl = lastTableRef.current;
+    const colCount = tbl.colWidths.length;
+    if (colIndex + 1 < colCount) {
+      onFocusCell({
+        pageId,
+        tableId: tbl.id,
+        rowIndex,
+        colIndex: colIndex + 1,
+        focusEdge: 'end',
+      });
+      return true;
+    }
+    if (rowIndex + 1 < tbl.rows.length) {
+      onFocusCell({
+        pageId,
+        tableId: tbl.id,
+        rowIndex: rowIndex + 1,
+        colIndex: 0,
+        focusEdge: 'end',
+      });
+      return true;
+    }
+    onTabAppendRow(pageId, tbl.id, totalTableHeight);
+    return true;
+  };
+
+  const handleCellShiftTab = (rowIndex: number, colIndex: number): boolean => {
+    const tbl = lastTableRef.current;
+    if (colIndex > 0) {
+      onFocusCell({
+        pageId,
+        tableId: tbl.id,
+        rowIndex,
+        colIndex: colIndex - 1,
+        focusEdge: 'end',
+      });
+      return true;
+    }
+    if (rowIndex > 0) {
+      onFocusCell({
+        pageId,
+        tableId: tbl.id,
+        rowIndex: rowIndex - 1,
+        colIndex: tbl.colWidths.length - 1,
+        focusEdge: 'end',
+      });
+      return true;
+    }
+    return true;
+  };
+
+  const handleBelowCorner = clampedDisplayY < 24;
+  const showHandle = isHovered || isTableActive || dragPreview !== null;
+
+  // Precompute cumulative column offsets for resize border handles
+  const colRightOffsets: number[] = [];
+  let runningX = 0;
+  for (let c = 0; c < displayColWidths.length; c += 1) {
+    runningX += displayColWidths[c];
+    colRightOffsets.push(runningX);
+  }
+
+  return (
+    <div
+      className={`ntb-table-wrap pointer-events-auto absolute ${
+        isTableActive ? 'is-active' : ''
+      } ${dragPreview ? 'is-dragging' : ''}`}
+      style={{
+        left: `${displayX}px`,
+        top: `${clampedDisplayY}px`,
+        width: `${totalWidth}px`,
+      }}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      onMouseDown={(e) => {
+        // Prevent NotebookEditor article onMouseDown from clobbering activeEditor back to page body
+        e.stopPropagation();
+      }}
+    >
+      {/* Corner drag handle — ONLY dragging this handle moves the entire table */}
+      <button
+        type="button"
+        onPointerDown={startMoveTable}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        className={`ntb-table-drag-handle absolute -left-px z-[3] inline-flex h-[20px] items-center gap-1 rounded px-1.5 text-[10px] font-medium transition-opacity ${
+          handleBelowCorner ? 'top-full mt-0.5' : 'bottom-full mb-0.5'
+        } ${showHandle ? 'opacity-100' : 'opacity-0 focus:opacity-100'}`}
+        title="Kéo để di chuyển bảng (thả bám dòng kẻ 27px)"
+        aria-label="Kéo để di chuyển bảng"
+      >
+        <GripHorizontal className="h-3 w-3" strokeWidth={2} />
+        <span>Kéo bảng</span>
+      </button>
+
+      {/* Grid rows */}
+      <div className="ntb-table-grid">
+        {table.rows.map((row, rowIndex) => {
+          const snappedH = rowHeights[rowIndex] ?? A5_LINE_HEIGHT_PX;
+          return (
+            <div
+              key={row[0]?.id ?? `r-${rowIndex}`}
+              className="ntb-table-row flex"
+              style={{height: `${snappedH}px`}}
+            >
+              {row.map((cell, colIndex) => {
+                const colW = displayColWidths[colIndex] ?? TABLE_MIN_COL_WIDTH_PX;
+                const isCellFocused =
+                  isTableActive &&
+                  activeCell?.rowIndex === rowIndex &&
+                  activeCell?.colIndex === colIndex;
+                const isCellActiveSearchMatch =
+                  Boolean(activeSearchMatch) &&
+                  activeSearchMatch?.pageId === pageId &&
+                  activeSearchMatch?.tableId === table.id &&
+                  activeSearchMatch?.rowIndex === rowIndex &&
+                  activeSearchMatch?.colIndex === colIndex;
+
+                return (
+                  <div
+                    key={cell.id}
+                    className={`ntb-table-cell ${
+                      isCellFocused ? 'is-cell-focused' : ''
+                    } ${isCellActiveSearchMatch ? 'is-cell-search-active' : ''}`}
+                    style={{
+                      width: `${colW}px`,
+                      minWidth: `${colW}px`,
+                      maxWidth: `${colW}px`,
+                    }}
+                    onMouseDown={(e) => {
+                      if (e.button !== 0) return;
+                      if (!isCellFocused) {
+                        onFocusCell({
+                          pageId,
+                          tableId: table.id,
+                          rowIndex,
+                          colIndex,
+                          focusEdge: 'end',
+                        });
+                      }
+                    }}
+                    onClick={(e) => {
+                      if (isCellFocused) return;
+                      const sel = window.getSelection();
+                      if (sel && !sel.isCollapsed) return;
+                      const target = e.target as HTMLElement | null;
+                      const redactionEl = target?.closest(
+                        '.ntb-redaction',
+                      ) as HTMLElement | null;
+                      if (redactionEl) {
+                        e.stopPropagation();
+                        const id = redactionEl.getAttribute('data-redaction-id');
+                        if (id) onToggleRedactionId(id);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenContextMenu({
+                        tableId: table.id,
+                        rowIndex,
+                        colIndex,
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
+                  >
+                    <div
+                      ref={(node) => {
+                        if (node) innerMeasureRefs.current.set(cell.id, node);
+                        else innerMeasureRefs.current.delete(cell.id);
+                      }}
+                      className="ntb-table-cell-measure"
+                    >
+                      {isCellFocused ? (
+                        <ActiveTableCellEditor
+                          cell={cell}
+                          pageId={pageId}
+                          pageIndex={pageIndex}
+                          tableId={table.id}
+                          rowIndex={rowIndex}
+                          colIndex={colIndex}
+                          focusEdge={activeCell?.focusEdge ?? 'end'}
+                          syncNonce={syncNonce}
+                          searchQuery={searchQuery}
+                          activeSearchMatch={activeSearchMatch}
+                          presetMarksRef={presetMarksRef}
+                          onActivateCellEditor={onActivateCellEditor}
+                          onUpdateCellContent={onUpdateCellContent}
+                          onTab={() => handleCellTab(rowIndex, colIndex)}
+                          onShiftTab={() => handleCellShiftTab(rowIndex, colIndex)}
+                          onToggleRedactionId={onToggleRedactionId}
+                          onSelectionTick={onSelectionTick}
+                        />
+                      ) : (
+                        <div className="ntb-table-cell-static">
+                          {renderStaticTableCellNodes(cell.content, {
+                            revealedIds,
+                            searchQuery,
+                            activeMatchFrom: isCellActiveSearchMatch
+                              ? activeSearchMatch?.from ?? null
+                              : null,
+                            activeMatchTo: isCellActiveSearchMatch
+                              ? activeSearchMatch?.to ?? null
+                              : null,
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Column border resize handles */}
+      {colRightOffsets.map((offsetX, colIdx) => (
+        <div
+          key={`resizer-${colIdx}`}
+          className="ntb-table-col-resizer"
+          style={{left: `${offsetX - 4}px`}}
+          onPointerDown={(e) => startResizeColumn(e, colIdx)}
+          title="Kéo để đổi độ rộng cột"
+          aria-hidden="true"
+        />
+      ))}
+    </div>
+  );
+};
+
+export const PageTableLayer: React.FC<PageTableLayerProps> = ({
+  tables,
+  pageId,
+  pageIndex,
+  syncNonce,
+  activeCell,
+  revealedIds,
+  searchQuery,
+  activeSearchMatch,
+  presetMarksRef,
+  onActivateCellEditor,
+  onFocusCell,
+  onUpdateTableGeometry,
+  onUpdateCellContent,
+  onInsertRow,
+  onInsertCol,
+  onDeleteRow,
+  onDeleteCol,
+  onDeleteTable,
+  onTabAppendRow,
+  onToggleRedactionId,
+  onSelectionTick,
+}) => {
+  const layerRef = useRef<HTMLDivElement | null>(null);
+  const tableHeightsRef = useRef<Map<string, number>>(new Map());
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const handleOutside = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) close();
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [contextMenu]);
+
+  if (tables.length === 0) return null;
+
+  const menuTable = contextMenu
+    ? tables.find((t) => t.id === contextMenu.tableId) ?? null
+    : null;
+
+  const menuLeft = contextMenu
+    ? Math.max(8, Math.min(window.innerWidth - 216, contextMenu.x))
+    : 0;
+  const menuTop = contextMenu
+    ? Math.max(8, Math.min(window.innerHeight - 280, contextMenu.y))
+    : 0;
+
+  return (
+    <div
+      ref={layerRef}
+      className="pointer-events-none absolute left-0 right-0 overflow-hidden"
+      style={{
+        top: `${TABLE_AREA_TOP_PX}px`,
+        height: `${A5_CONTENT_HEIGHT_PX}px`,
+        zIndex: 6,
+      }}
+    >
+      {tables.map((table) => (
+        <FloatingTable
+          key={table.id}
+          table={table}
+          pageId={pageId}
+          pageIndex={pageIndex}
+          syncNonce={syncNonce}
+          activeCell={activeCell}
+          revealedIds={revealedIds}
+          searchQuery={searchQuery}
+          activeSearchMatch={activeSearchMatch}
+          presetMarksRef={presetMarksRef}
+          layerRef={layerRef}
+          tableHeightsRef={tableHeightsRef}
+          onActivateCellEditor={onActivateCellEditor}
+          onFocusCell={onFocusCell}
+          onUpdateTableGeometry={onUpdateTableGeometry}
+          onUpdateCellContent={onUpdateCellContent}
+          onTabAppendRow={onTabAppendRow}
+          onToggleRedactionId={onToggleRedactionId}
+          onSelectionTick={onSelectionTick}
+          onOpenContextMenu={setContextMenu}
+        />
+      ))}
+
+      {contextMenu &&
+        menuTable &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="fixed z-[120] w-52 rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1.5 shadow-xl"
+            style={{left: `${menuLeft}px`, top: `${menuTop}px`}}
+            role="menu"
+            aria-label="Thao tác bảng"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const h =
+                  tableHeightsRef.current.get(menuTable.id) ??
+                  menuTable.rows.length * A5_LINE_HEIGHT_PX;
+                onInsertRow(pageId, menuTable.id, contextMenu.rowIndex, h);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+            >
+              <ArrowUpToLine className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Thêm hàng lên trên</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const h =
+                  tableHeightsRef.current.get(menuTable.id) ??
+                  menuTable.rows.length * A5_LINE_HEIGHT_PX;
+                onInsertRow(pageId, menuTable.id, contextMenu.rowIndex + 1, h);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Thêm hàng xuống dưới</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--chrome-border)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onInsertCol(pageId, menuTable.id, contextMenu.colIndex);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+            >
+              <ArrowLeftToLine className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Thêm cột bên trái</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onInsertCol(pageId, menuTable.id, contextMenu.colIndex + 1);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+            >
+              <ArrowRightToLine className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Thêm cột bên phải</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--chrome-border)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              disabled={menuTable.rows.length <= 1}
+              onClick={() => {
+                onDeleteRow(pageId, menuTable.id, contextMenu.rowIndex);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Rows2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Xóa hàng</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={menuTable.colWidths.length <= 1}
+              onClick={() => {
+                onDeleteCol(pageId, menuTable.id, contextMenu.colIndex);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Columns2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>Xóa cột</span>
+            </button>
+
+            <div className="my-1 h-px bg-[var(--chrome-border)]" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onDeleteTable(pageId, menuTable.id);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium text-[var(--surface-danger-ink)] hover:bg-[var(--surface-danger-bg)]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Xóa bảng</span>
+            </button>
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+};

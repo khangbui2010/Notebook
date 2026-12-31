@@ -33,6 +33,10 @@ import {
   SelectedImageOverlay,
   useImageTransformController,
 } from './PageImageLayer';
+import {
+  PageTableLayer,
+  type ActiveTableCellTarget,
+} from './PageTableLayer';
 
 export interface PendingFocusTarget {
   pageId: string;
@@ -87,6 +91,37 @@ interface NotebookEditorProps {
   onEditMath: (pageId: string, editor: Editor, detail: MathEditEventDetail) => void;
   onRenameNotebook: (name: string) => void;
   onSelectionTick: () => void;
+  activeTableCell: ActiveTableCellTarget | null;
+  onFocusTableCell: (target: ActiveTableCellTarget | null) => void;
+  onUpdateTableGeometry: (
+    pageId: string,
+    tableId: string,
+    next: {x: number; y: number; colWidths: number[]},
+  ) => void;
+  onUpdateTableCellContent: (
+    pageId: string,
+    tableId: string,
+    rowIndex: number,
+    colIndex: number,
+    content: JSONContent,
+    coalesceKey?: string,
+  ) => void;
+  onInsertTableRow: (
+    pageId: string,
+    tableId: string,
+    atIndex: number,
+    currentTableHeight: number,
+  ) => void;
+  onInsertTableCol: (pageId: string, tableId: string, atIndex: number) => void;
+  onDeleteTableRow: (pageId: string, tableId: string, rowIndex: number) => void;
+  onDeleteTableCol: (pageId: string, tableId: string, colIndex: number) => void;
+  onDeleteTable: (pageId: string, tableId: string) => void;
+  onTabAppendTableRow: (
+    pageId: string,
+    tableId: string,
+    currentTableHeight: number,
+  ) => void;
+  onToast: (message: string) => void;
 }
 
 interface BaselineMetrics {
@@ -231,6 +266,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onEditMath,
   onRenameNotebook,
   onSelectionTick,
+  activeTableCell,
+  onFocusTableCell,
+  onUpdateTableGeometry,
+  onUpdateTableCellContent,
+  onInsertTableRow,
+  onInsertTableCol,
+  onDeleteTableRow,
+  onDeleteTableCol,
+  onDeleteTable,
+  onTabAppendTableRow,
+  onToast,
 }) => {
   const [metrics, setMetrics] = useState<BaselineMetrics>(() => {
     if (!cachedMetrics) {
@@ -273,6 +319,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onInsertImageFiles,
     onSelectImage,
     onEditMath,
+    onFocusTableCell,
   });
   latestPropsRef.current = {
     page,
@@ -286,6 +333,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onInsertImageFiles,
     onSelectImage,
     onEditMath,
+    onFocusTableCell,
   };
 
   const cover = getCoverOption(coverColor);
@@ -393,6 +441,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       const currentProps = latestPropsRef.current;
       currentProps.onActivate(currentProps.pageIndex, ed);
       currentProps.onSelectImage(currentProps.page.id, null);
+      currentProps.onFocusTableCell(null);
 
       // Restore preset marks when returning from the ribbon onto an empty paragraph
       if (
@@ -475,10 +524,10 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   }, [selectedImageId, editor]);
 
   useEffect(() => {
-    if (editor && isActive) {
+    if (editor && isActive && activeTableCell?.pageId !== page.id) {
       onActivate(pageIndex, editor);
     }
-  }, [editor, isActive, pageIndex, onActivate]);
+  }, [editor, isActive, pageIndex, page.id, activeTableCell?.pageId, onActivate]);
 
   useEffect(() => {
     if (!editor) return;
@@ -590,13 +639,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       .map((id) => {
         const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
         return `
-.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] {
+.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
+.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
+.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] {
   background-color: rgba(100, 116, 139, 0.14);
   background-image: none;
   color: inherit !important;
   box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.35);
 }
-.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] * {
+.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
+.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
+.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] * {
   color: inherit !important;
 }`;
       })
@@ -636,8 +689,11 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       if (selectedImageId) {
         onSelectImage(page.id, null);
       }
+      if (activeTableCell) {
+        onFocusTableCell(null);
+      }
     },
-    [page.id, pageImages, selectedImageId, onSelectImage],
+    [page.id, pageImages, selectedImageId, onSelectImage, activeTableCell, onFocusTableCell],
   );
 
   const handleEditorClick = useCallback(
@@ -899,6 +955,32 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         getAssetUrl={getAssetUrl}
         onSelectImage={(imgId) => onSelectImage(page.id, imgId)}
         onStartMove={(e, img) => startDrag('move', e, img)}
+      />
+
+      {/* Free-floating editable tables layer (z-index: 6) */}
+      <PageTableLayer
+        tables={page.tables ?? []}
+        pageId={page.id}
+        pageIndex={pageIndex}
+        syncNonce={syncNonce}
+        activeCell={activeTableCell}
+        revealedIds={revealedIds}
+        searchQuery={searchQuery}
+        activeSearchMatch={activeSearchMatch}
+        presetMarksRef={presetMarksRef}
+        onActivateCellEditor={onActivate}
+        onFocusCell={(target) => onFocusTableCell(target)}
+        onUpdateTableGeometry={onUpdateTableGeometry}
+        onUpdateCellContent={onUpdateTableCellContent}
+        onInsertRow={onInsertTableRow}
+        onInsertCol={onInsertTableCol}
+        onDeleteRow={onDeleteTableRow}
+        onDeleteCol={onDeleteTableCol}
+        onDeleteTable={onDeleteTable}
+        onTabAppendRow={onTabAppendTableRow}
+        onToggleRedactionId={onToggleRedactionId}
+        onSelectionTick={onSelectionTick}
+        onToast={onToast}
       />
 
       {/* Interactive selection box, corner handles, and layer/delete controls (always on top) */}

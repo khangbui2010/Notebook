@@ -13,6 +13,15 @@ export const A5_LINE_HEIGHT_PX = 27;
 export const A5_LINES_PER_PAGE = 30;
 export const A5_CONTENT_HEIGHT_PX = A5_LINE_HEIGHT_PX * A5_LINES_PER_PAGE; // 810px
 
+/**
+ * Vertical offset from the inside top of `.notebook-sheet` to the start of the
+ * 30-line writing area (4px cover strip + 32px header + 5px gap = 41px).
+ */
+export const TABLE_AREA_TOP_PX = 41;
+export const TABLE_MIN_COL_WIDTH_PX = 44;
+export const TABLE_SIDE_PAD_PX = 4;
+export const TABLE_MAX_WIDTH_PX = A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX * 2; // 612px
+
 export type NotebookTheme = 'light'; // Future: | 'dark'
 export type NotebookLayoutMode = 'single' | 'spread';
 export type NotebookLineSpacing = 27;
@@ -68,11 +77,29 @@ export interface NotebookPageIndexEntry {
   bookmarked?: boolean;
 }
 
+export interface NotebookPageTableCell {
+  id: string;
+  content: JSONContent;
+}
+
+/**
+ * Free-positioned table anchored to the 620 × 877 writing area coordinate grid.
+ * `x` is px from page left edge; `y` is px from top of the 30-line writing area (snapped to 27px).
+ */
+export interface NotebookPageTable {
+  id: string;
+  x: number;
+  y: number;
+  colWidths: number[];
+  rows: NotebookPageTableCell[][];
+}
+
 export interface NotebookPage {
   id: string;
   bookmarked: boolean;
   content: JSONContent;
   images?: NotebookPageImage[];
+  tables?: NotebookPageTable[];
 }
 
 export interface NotebookMeta {
@@ -145,20 +172,74 @@ export function createEmptyContent(): JSONContent {
   };
 }
 
+export function createTableId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `tbl-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `tbl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createTableCellId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `cell-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `cell-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createEmptyCell(): NotebookPageTableCell {
+  return {
+    id: createTableCellId(),
+    content: createEmptyContent(),
+  };
+}
+
+export function createNewTable(rowCount: number, colCount: number): NotebookPageTable {
+  const safeRows = Math.max(1, Math.min(20, Math.floor(rowCount)));
+  const safeCols = Math.max(1, Math.min(10, Math.floor(colCount)));
+
+  const preferredColW = 112;
+  const rawTotal = safeCols * preferredColW;
+  const maxDefaultW = Math.min(TABLE_MAX_WIDTH_PX, 540);
+  const colW =
+    rawTotal <= maxDefaultW
+      ? preferredColW
+      : Math.max(TABLE_MIN_COL_WIDTH_PX, Math.floor(maxDefaultW / safeCols));
+  const colWidths = Array.from({length: safeCols}, () => colW);
+  const totalW = colWidths.reduce((sum, w) => sum + w, 0);
+
+  const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - totalW, Math.round((A5_PAGE_WIDTH_PX - totalW) / 2)));
+  const y = A5_LINE_HEIGHT_PX * 2; // Line 3 by default, snapped cleanly to 27px grid
+
+  const rows: NotebookPageTableCell[][] = Array.from({length: safeRows}, () =>
+    Array.from({length: safeCols}, () => createEmptyCell()),
+  );
+
+  return {
+    id: createTableId(),
+    x,
+    y,
+    colWidths,
+    rows,
+  };
+}
+
 export function createBlankPage(id?: string): NotebookPage {
   return {
     id: id ?? createPageId(),
     bookmarked: false,
     content: createEmptyContent(),
     images: [],
+    tables: [],
   };
 }
 
 export function isPageEmpty(
   content: JSONContent | null | undefined,
   images?: NotebookPageImage[],
+  tables?: NotebookPageTable[],
 ): boolean {
   if (Array.isArray(images) && images.length > 0) return false;
+  if (Array.isArray(tables) && tables.length > 0) return false;
   if (!content || !Array.isArray(content.content) || content.content.length === 0) {
     return true;
   }
@@ -236,6 +317,68 @@ function sanitizeImageRatios(raw: unknown): NotebookPageImage | null {
   return {id, assetId, x, y, width, height, layer};
 }
 
+function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  const id =
+    typeof obj.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(obj.id)
+      ? obj.id
+      : createTableId();
+  if (!Array.isArray(obj.colWidths) || obj.colWidths.length === 0) return null;
+  if (!Array.isArray(obj.rows) || obj.rows.length === 0) return null;
+
+  const colWidths = obj.colWidths
+    .slice(0, 12)
+    .map((w) =>
+      typeof w === 'number' && Number.isFinite(w)
+        ? Math.max(TABLE_MIN_COL_WIDTH_PX, Math.min(TABLE_MAX_WIDTH_PX, Math.round(w)))
+        : 100,
+    );
+  const totalW = colWidths.reduce((s, w) => s + w, 0);
+  if (totalW > TABLE_MAX_WIDTH_PX) {
+    const scale = TABLE_MAX_WIDTH_PX / totalW;
+    for (let i = 0; i < colWidths.length; i += 1) {
+      colWidths[i] = Math.max(TABLE_MIN_COL_WIDTH_PX, Math.floor(colWidths[i] * scale));
+    }
+  }
+  const finalTotalW = colWidths.reduce((s, w) => s + w, 0);
+
+  const rows: NotebookPageTableCell[][] = obj.rows
+    .slice(0, 30)
+    .filter((r): r is unknown[] => Array.isArray(r))
+    .map((r) =>
+      Array.from({length: colWidths.length}, (_, cIdx) => {
+        const rawCell = r[cIdx];
+        if (typeof rawCell === 'object' && rawCell !== null) {
+          const cellObj = rawCell as Record<string, unknown>;
+          const cellId =
+            typeof cellObj.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(cellObj.id)
+              ? cellObj.id
+              : createTableCellId();
+          const content =
+            typeof cellObj.content === 'object' &&
+            cellObj.content !== null &&
+            (cellObj.content as JSONContent).type === 'doc'
+              ? (cellObj.content as JSONContent)
+              : createEmptyContent();
+          return {id: cellId, content};
+        }
+        return createEmptyCell();
+      }),
+    );
+
+  if (rows.length === 0) return null;
+
+  const rawX = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : TABLE_SIDE_PAD_PX;
+  const rawY = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 0;
+  const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - finalTotalW);
+  const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
+  const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
+  const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+
+  return {id, x, y, colWidths, rows};
+}
+
 /**
  * Ensures older v1/v2 drafts (without `images` or `assets`) loaded from IndexedDB
  * seamlessly upgrade into the current multi-page structure.
@@ -293,6 +436,11 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
               .map(sanitizeImageRatios)
               .filter((item): item is NotebookPageImage => item !== null)
           : [];
+        const tables = Array.isArray(p.tables)
+          ? p.tables
+              .map(sanitizeDraftTable)
+              .filter((item): item is NotebookPageTable => item !== null)
+          : [];
         return {
           id: typeof p.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(p.id) ? p.id : createPageId(),
           bookmarked: Boolean(p.bookmarked),
@@ -301,6 +449,7 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
               ? (p.content as JSONContent)
               : createEmptyContent(),
           images,
+          tables,
         };
       });
     if (pages.length > 0) {

@@ -1,18 +1,22 @@
 import type {JSONContent} from '@tiptap/react';
 import {Bookmark} from 'lucide-react';
-import React, {useEffect, useMemo, useRef} from 'react';
+import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import {getCoverOption} from '../../constants/covers';
 import {ALLOWED_CODE_LANGUAGES, CODE_LANGUAGES, lowlight} from '../../editor/extensions/codeBlock';
 import {isTallInlineLatex, renderLatexIntoElement} from '../../editor/extensions/math';
 import {LARGE_FONT_SIZE_THRESHOLD} from '../../editor/fonts';
 import {
+  A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
+  TABLE_AREA_TOP_PX,
   type NotebookDocument,
   type NotebookPage,
   type NotebookPageImage,
+  type NotebookPageTable,
 } from '../../types/notebook';
+import {renderStaticTableCellNodes} from '../editor/PageTableLayer';
 
 export interface PrintJobOptions {
   fromPage: number; // 1-based inclusive
@@ -402,6 +406,114 @@ const PrintImageLayer: React.FC<{
   );
 };
 
+const PrintTableItem: React.FC<{
+  table: NotebookPageTable;
+  revealRedactions: boolean;
+}> = ({table, revealRedactions}) => {
+  const [rowHeights, setRowHeights] = useState<number[]>(() =>
+    table.rows.map(() => A5_LINE_HEIGHT_PX),
+  );
+  const measureRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useLayoutEffect(() => {
+    const nextHeights = table.rows.map((row) => {
+      let maxH = A5_LINE_HEIGHT_PX;
+      for (const cell of row) {
+        const el = measureRefs.current.get(cell.id);
+        if (el) {
+          const h = el.offsetHeight;
+          if (h > maxH) maxH = h;
+        }
+      }
+      return Math.max(1, Math.ceil((maxH - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+    });
+    setRowHeights((prev) =>
+      prev.length === nextHeights.length && prev.every((v, i) => v === nextHeights[i])
+        ? prev
+        : nextHeights,
+    );
+  }, [table]);
+
+  const totalW = table.colWidths.reduce((s, w) => s + w, 0);
+  const totalH = rowHeights.reduce((s, h) => s + h, 0);
+  const maxY = Math.max(
+    0,
+    Math.floor((A5_CONTENT_HEIGHT_PX - totalH) / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
+  );
+  const safeY = Math.max(0, Math.min(maxY, table.y));
+
+  return (
+    <div
+      className="ntb-table-wrap absolute"
+      style={{left: `${table.x}px`, top: `${safeY}px`, width: `${totalW}px`}}
+    >
+      <div className="ntb-table-grid">
+        {table.rows.map((row, rIdx) => (
+          <div
+            key={row[0]?.id ?? `pr-${rIdx}`}
+            className="ntb-table-row flex"
+            style={{height: `${rowHeights[rIdx] ?? A5_LINE_HEIGHT_PX}px`}}
+          >
+            {row.map((cell, cIdx) => {
+              const colW = table.colWidths[cIdx] ?? 44;
+              return (
+                <div
+                  key={cell.id}
+                  className="ntb-table-cell"
+                  style={{
+                    width: `${colW}px`,
+                    minWidth: `${colW}px`,
+                    maxWidth: `${colW}px`,
+                  }}
+                >
+                  <div
+                    ref={(node) => {
+                      if (node) measureRefs.current.set(cell.id, node);
+                      else measureRefs.current.delete(cell.id);
+                    }}
+                    className="ntb-table-cell-measure"
+                  >
+                    <div className="ntb-table-cell-static">
+                      {renderStaticTableCellNodes(cell.content, {
+                        revealAllRedactions: revealRedactions,
+                      })}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+const PrintTableLayer: React.FC<{
+  tables: NotebookPageTable[];
+  revealRedactions: boolean;
+}> = ({tables, revealRedactions}) => {
+  if (tables.length === 0) return null;
+  return (
+    <div
+      className="pointer-events-none absolute left-0 right-0 overflow-hidden"
+      style={{
+        top: `${TABLE_AREA_TOP_PX}px`,
+        height: `${A5_CONTENT_HEIGHT_PX}px`,
+        zIndex: 6,
+      }}
+    >
+      {tables.map((table) => (
+        <PrintTableItem
+          key={table.id}
+          table={table}
+          revealRedactions={revealRedactions}
+        />
+      ))}
+    </div>
+  );
+};
+
 interface PrintSheetProps {
   page: NotebookPage;
   pageIndex: number;
@@ -506,6 +618,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       </footer>
 
       <PrintImageLayer images={pageImages} layer="above" getAssetUrl={getAssetUrl} />
+      <PrintTableLayer tables={page.tables ?? []} revealRedactions={revealRedactions} />
     </article>
   );
 };

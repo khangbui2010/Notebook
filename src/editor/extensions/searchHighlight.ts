@@ -65,11 +65,33 @@ export function createSearchHighlightMeta(
   activeMatch: SearchMatch | null,
   currentPageId: string,
 ): SearchHighlightState {
-  const isOnThisPage = activeMatch && activeMatch.pageId === currentPageId;
+  const isOnThisPage =
+    activeMatch && activeMatch.pageId === currentPageId && !activeMatch.tableId;
   return {
     query,
     activeFrom: isOnThisPage ? activeMatch.from : null,
     activeTo: isOnThisPage ? activeMatch.to : null,
+  };
+}
+
+export function createSearchHighlightMetaForCell(
+  query: string,
+  activeMatch: SearchMatch | null,
+  currentPageId: string,
+  tableId: string,
+  rowIndex: number,
+  colIndex: number,
+): SearchHighlightState {
+  const isOnThisCell =
+    activeMatch &&
+    activeMatch.pageId === currentPageId &&
+    activeMatch.tableId === tableId &&
+    activeMatch.rowIndex === rowIndex &&
+    activeMatch.colIndex === colIndex;
+  return {
+    query,
+    activeFrom: isOnThisCell ? activeMatch.from : null,
+    activeTo: isOnThisCell ? activeMatch.to : null,
   };
 }
 

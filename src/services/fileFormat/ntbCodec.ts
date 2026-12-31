@@ -4,15 +4,23 @@ import {ALLOWED_CODE_LANGUAGES} from '../../editor/extensions/codeBlock';
 import {NOTEBOOK_FONTS} from '../../editor/fonts';
 import {detectImageMimeFromBytes, type AllowedImageMime} from '../images/imageProcessor';
 import {
+  A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
+  A5_PAGE_WIDTH_PX,
   collectReferencedAssetIds,
   createBlankPage,
+  createEmptyCell,
   createEmptyContent,
   createImageInstanceId,
   createPageId,
+  createTableCellId,
+  createTableId,
   DEFAULT_PAGE_SETTINGS,
   NTB_FORMAT_VERSION,
+  TABLE_MAX_WIDTH_PX,
+  TABLE_MIN_COL_WIDTH_PX,
+  TABLE_SIDE_PAD_PX,
   type NotebookAssetEntry,
   type NotebookDocument,
   type NotebookImageLayer,
@@ -20,6 +28,8 @@ import {
   type NotebookPage,
   type NotebookPageImage,
   type NotebookPageIndexEntry,
+  type NotebookPageTable,
+  type NotebookPageTableCell,
   type StoredAssetBlob,
 } from '../../types/notebook';
 
@@ -36,6 +46,9 @@ const MAX_IMAGE_ENTRY_BYTES = 15 * 1024 * 1024; // 15 MB per image file
 const MAX_ZIP_ENTRIES = 2500;
 const MAX_PAGES = 1000;
 const MAX_IMAGES_PER_PAGE = 50;
+const MAX_TABLES_PER_PAGE = 20;
+const MAX_TABLE_ROWS = 30;
+const MAX_TABLE_COLS = 12;
 const MAX_JSON_DEPTH = 20;
 const MAX_NODES_PER_PAGE = 6000;
 const MAX_TEXT_LENGTH_PER_NODE = 50_000;
@@ -333,6 +346,76 @@ function sanitizePageImages(
   return results;
 }
 
+function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
+  if (!Array.isArray(rawTables)) return [];
+  const results: NotebookPageTable[] = [];
+
+  for (const item of rawTables) {
+    if (results.length >= MAX_TABLES_PER_PAGE) break;
+    if (!isRecord(item)) continue;
+
+    if (!Array.isArray(item.colWidths) || item.colWidths.length === 0) continue;
+    if (!Array.isArray(item.rows) || item.rows.length === 0) continue;
+
+    const colCount = Math.min(MAX_TABLE_COLS, item.colWidths.length);
+    const colWidths = item.colWidths.slice(0, colCount).map((w) =>
+      typeof w === 'number' && Number.isFinite(w)
+        ? Math.max(TABLE_MIN_COL_WIDTH_PX, Math.min(TABLE_MAX_WIDTH_PX, Math.round(w)))
+        : 100,
+    );
+
+    const totalW = colWidths.reduce((sum, w) => sum + w, 0);
+    if (totalW > TABLE_MAX_WIDTH_PX) {
+      const scale = TABLE_MAX_WIDTH_PX / totalW;
+      for (let i = 0; i < colWidths.length; i += 1) {
+        colWidths[i] = Math.max(TABLE_MIN_COL_WIDTH_PX, Math.floor(colWidths[i] * scale));
+      }
+    }
+    const finalTotalW = colWidths.reduce((sum, w) => sum + w, 0);
+
+    const rows: NotebookPageTableCell[][] = item.rows
+      .slice(0, MAX_TABLE_ROWS)
+      .filter((r): r is unknown[] => Array.isArray(r))
+      .map((row) =>
+        Array.from({length: colCount}, (_, cIdx) => {
+          const rawCell = row[cIdx];
+          if (!isRecord(rawCell)) return createEmptyCell();
+          const cellId =
+            typeof rawCell.id === 'string' && SAFE_ID_RE.test(rawCell.id)
+              ? rawCell.id
+              : createTableCellId();
+          const cellContent = sanitizeNotebookContent(rawCell.content);
+          // Restrict cell top-level nodes to paragraphs only
+          const paragraphs = Array.isArray(cellContent.content)
+            ? cellContent.content.filter((n) => n.type === 'paragraph')
+            : [];
+          return {
+            id: cellId,
+            content: {
+              type: 'doc',
+              content: paragraphs.length > 0 ? paragraphs : [{type: 'paragraph'}],
+            },
+          };
+        }),
+      );
+
+    if (rows.length === 0) continue;
+
+    const rawId = typeof item.id === 'string' ? item.id : '';
+    const id = SAFE_ID_RE.test(rawId) ? rawId : createTableId();
+    const rawX = typeof item.x === 'number' && Number.isFinite(item.x) ? item.x : TABLE_SIDE_PAD_PX;
+    const rawY = typeof item.y === 'number' && Number.isFinite(item.y) ? item.y : 0;
+    const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - finalTotalW);
+    const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
+    const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
+    const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+
+    results.push({id, x, y, colWidths, rows});
+  }
+
+  return results;
+}
+
 interface JSZipInternalStream {
   on(event: 'data', cb: (chunk: Uint8Array) => void): JSZipInternalStream;
   on(event: 'error', cb: (err: Error) => void): JSZipInternalStream;
@@ -462,11 +545,13 @@ export async function packNotebookToNtb(
     const safeId = SAFE_ID_RE.test(page.id) ? page.id : createPageId();
     const file = `${PAGES_FOLDER}/page-${safeId}.json`;
     const activeImages = (page.images ?? []).filter((img) => referencedIds.has(img.assetId));
+    const activeTables = page.tables ?? [];
 
     // Keep TipTap `type: 'doc'` + `content` intact at root level for backwards compatibility,
-    // attaching `images` cleanly only when present (no base64 anywhere).
-    const payload =
-      activeImages.length > 0 ? {...page.content, images: activeImages} : page.content;
+    // attaching `images` and `tables` cleanly only when present (no base64 anywhere).
+    const payload: Record<string, unknown> = {...page.content};
+    if (activeImages.length > 0) payload.images = activeImages;
+    if (activeTables.length > 0) payload.tables = activeTables;
     zip.file(file, JSON.stringify(payload));
 
     return {
@@ -730,12 +815,14 @@ export async function unpackNotebookFromNtb(
       const pageImages = isRecord(parsedPage)
         ? sanitizePageImages(parsedPage.images, validAssetIds)
         : [];
+      const pageTables = isRecord(parsedPage) ? sanitizePageTables(parsedPage.tables) : [];
 
       pages.push({
         id: pageId,
         bookmarked: Boolean(rawEntry.bookmarked),
         content: sanitizeNotebookContent(parsedPage),
         images: pageImages,
+        tables: pageTables,
       });
     }
 

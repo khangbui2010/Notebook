@@ -7,6 +7,9 @@ export interface SearchMatch {
   from: number;
   to: number;
   isMathAtom: boolean;
+  tableId?: string;
+  rowIndex?: number;
+  colIndex?: number;
 }
 
 /**
@@ -79,8 +82,8 @@ export function findNormalizedRanges(
 }
 
 /**
- * Searches all pages of the notebook using exact ProseMirror document positions
- * without mounting editors for closed pages.
+ * Searches all pages of the notebook (body text, math formulas, and floating tables)
+ * using exact ProseMirror document positions without mounting editors for closed pages.
  */
 export function findAllMatchesInNotebook(
   pages: NotebookPage[],
@@ -94,44 +97,76 @@ export function findAllMatchesInNotebook(
 
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
     const page = pages[pageIndex];
-    let pmDoc;
     try {
-      pmDoc = schema.nodeFromJSON(page.content);
+      const pmDoc = schema.nodeFromJSON(page.content);
+      pmDoc.descendants((node, pos) => {
+        if (node.isText && typeof node.text === 'string') {
+          const ranges = findNormalizedRanges(node.text, needle);
+          for (const r of ranges) {
+            matches.push({
+              pageIndex,
+              pageId: page.id,
+              from: pos + r.start,
+              to: pos + r.end,
+              isMathAtom: false,
+            });
+          }
+          return false;
+        }
+
+        if (node.type.name === 'mathInline' || node.type.name === 'mathBlock') {
+          const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
+          if (latex && findNormalizedRanges(latex, needle).length > 0) {
+            matches.push({
+              pageIndex,
+              pageId: page.id,
+              from: pos,
+              to: pos + node.nodeSize,
+              isMathAtom: true,
+            });
+          }
+          return false;
+        }
+
+        return true;
+      });
     } catch {
-      continue;
+      // Skip malformed page content safely
     }
 
-    pmDoc.descendants((node, pos) => {
-      if (node.isText && typeof node.text === 'string') {
-        const ranges = findNormalizedRanges(node.text, needle);
-        for (const r of ranges) {
-          matches.push({
-            pageIndex,
-            pageId: page.id,
-            from: pos + r.start,
-            to: pos + r.end,
-            isMathAtom: false,
-          });
+    const tables = Array.isArray(page.tables) ? page.tables : [];
+    for (const table of tables) {
+      for (let rowIndex = 0; rowIndex < table.rows.length; rowIndex += 1) {
+        const row = table.rows[rowIndex];
+        for (let colIndex = 0; colIndex < row.length; colIndex += 1) {
+          const cell = row[colIndex];
+          try {
+            const cellDoc = schema.nodeFromJSON(cell.content);
+            cellDoc.descendants((node, pos) => {
+              if (node.isText && typeof node.text === 'string') {
+                const ranges = findNormalizedRanges(node.text, needle);
+                for (const r of ranges) {
+                  matches.push({
+                    pageIndex,
+                    pageId: page.id,
+                    from: pos + r.start,
+                    to: pos + r.end,
+                    isMathAtom: false,
+                    tableId: table.id,
+                    rowIndex,
+                    colIndex,
+                  });
+                }
+                return false;
+              }
+              return true;
+            });
+          } catch {
+            // Skip malformed cell content safely
+          }
         }
-        return false;
       }
-
-      if (node.type.name === 'mathInline' || node.type.name === 'mathBlock') {
-        const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
-        if (latex && findNormalizedRanges(latex, needle).length > 0) {
-          matches.push({
-            pageIndex,
-            pageId: page.id,
-            from: pos,
-            to: pos + node.nodeSize,
-            isMathAtom: true,
-          });
-        }
-        return false;
-      }
-
-      return true;
-    });
+    }
   }
 
   return matches;

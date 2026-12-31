@@ -54,3 +54,39 @@ export function createNotebookExtensions(): Extensions {
     SearchHighlight,
   ];
 }
+
+/**
+ * Lightweight TipTap extension set for the currently focused table cell editor.
+ * Keeps formatting marks (font, size, color, B/I/U, highlight, redaction, lineScale,
+ * darkInk, presetMarks) identical to page text so the main ribbon works natively.
+ */
+export function createNotebookTableCellExtensions(): Extensions {
+  return [
+    StarterKit.configure({
+      undoRedo: false,
+      underline: {},
+      heading: false,
+      blockquote: false,
+      bulletList: false,
+      orderedList: false,
+      listItem: false,
+      code: false,
+      codeBlock: false,
+      horizontalRule: false,
+      link: false,
+      strike: false,
+    }),
+    TextStyle,
+    Color,
+    FontFamily,
+    FontSize,
+    Highlight.configure({
+      multicolor: true,
+    }),
+    Redaction,
+    LineScale,
+    DarkInk,
+    PresetMarks,
+    SearchHighlight,
+  ];
+}

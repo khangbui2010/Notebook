@@ -54,6 +54,7 @@ import type {ThemePreference} from '../../hooks/useTheme';
 import {ColorPalettePopover} from '../common/ColorPalettePopover';
 import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
+import {TableGridPicker} from './TableGridPicker';
 
 type RibbonTab = 'file' | 'home' | 'insert' | 'view';
 
@@ -108,6 +109,7 @@ interface ToolbarProps {
   onHighlightColorPicked: (color: string) => void;
   onInsertMath: (mode: 'inline' | 'block') => void;
   onInsertCodeBlock: () => void;
+  onInsertTable: (rows: number, cols: number) => void;
   onPickImageFiles: (files: File[]) => void;
   onOpenShortcuts: () => void;
   onInstall: () => void;
@@ -172,6 +174,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onHighlightColorPicked,
   onInsertMath,
   onInsertCodeBlock,
+  onInsertTable,
   onPickImageFiles,
   onOpenShortcuts,
   onInstall,
@@ -813,6 +816,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <Code2 className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
               <span>Khối code</span>
             </button>
+
+            <TableGridPicker onSelect={onInsertTable} />
 
             <Divider />
 
