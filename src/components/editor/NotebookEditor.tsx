@@ -18,6 +18,7 @@ import {
   searchHighlightPluginKey,
 } from '../../editor/extensions/searchHighlight';
 import type {SearchMatch} from '../../editor/search/notebookSearch';
+import type {FlashingInsertTarget} from '../../editor/placement/smartPlacement';
 import {
   doesViewOverflow,
   splitDocIntoA5Pages,
@@ -193,15 +194,17 @@ interface NotebookEditorProps {
   onEditMathFloat: (pageId: string, fl: NotebookPageMathFloat) => void;
   onDockFloatToFlow: (pageId: string, floatId: string) => void;
   onDeleteFloat: (pageId: string, floatId: string) => void;
+  flashingInsert?: FlashingInsertTarget | null;
+  pendingCodeFocus?: {pageId: string; floatId: string; nonce: number} | null;
   onToast: (message: string) => void;
 }
 
-interface BaselineMetrics {
+export interface BaselineMetrics {
   baselineY: number;
   largeShiftY: number;
 }
 
-function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
+export function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
   if (typeof document === 'undefined') {
     return {
       baselineY: Math.round(lineHeight * 0.74),
@@ -260,6 +263,33 @@ function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
     baselineY: Math.round(b1 * 100) / 100,
     largeShiftY: Math.round(largeShiftY * 100) / 100,
   };
+}
+
+export function buildRedactionRevealCss(
+  revealedIds: Set<string>,
+  scopePrefix = '',
+): string {
+  if (revealedIds.size === 0) return '';
+  const prefix = scopePrefix ? `${scopePrefix} ` : '';
+  return Array.from(revealedIds)
+    .map((id) => {
+      const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+      return `
+${prefix}.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
+${prefix}.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
+${prefix}.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] {
+  background-color: rgba(100, 116, 139, 0.14);
+  background-image: none;
+  color: inherit !important;
+  box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.35);
+}
+${prefix}.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
+${prefix}.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
+${prefix}.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] * {
+  color: inherit !important;
+}`;
+    })
+    .join('\n');
 }
 
 let cachedMetrics: BaselineMetrics | null = null;
@@ -418,6 +448,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onEditMathFloat,
   onDockFloatToFlow,
   onDeleteFloat,
+  flashingInsert = null,
+  pendingCodeFocus = null,
   onToast,
 }) => {
   const [metrics, setMetrics] = useState<BaselineMetrics>(() => {
@@ -985,28 +1017,10 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     };
   }, [editor, pendingFlash, page.id, onConsumeFlash]);
 
-  const redactionRevealCss = useMemo(() => {
-    if (revealedIds.size === 0) return '';
-    return Array.from(revealedIds)
-      .map((id) => {
-        const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
-        return `
-.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
-.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"],
-.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] {
-  background-color: rgba(100, 116, 139, 0.14);
-  background-image: none;
-  color: inherit !important;
-  box-shadow: inset 0 0 0 1px rgba(100, 116, 139, 0.35);
-}
-.notebook-lined-area .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
-.ntb-table-cell .ProseMirror .ntb-redaction[data-redaction-id="${safeId}"] *,
-.ntb-table-cell .ntb-redaction[data-redaction-id="${safeId}"] * {
-  color: inherit !important;
-}`;
-      })
-      .join('\n');
-  }, [revealedIds]);
+  const redactionRevealCss = useMemo(
+    () => buildRedactionRevealCss(revealedIds),
+    [revealedIds],
+  );
 
   const handlePointerDown = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
@@ -1354,6 +1368,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   return (
     <article
       ref={pageRef}
+      data-page-id={page.id}
       className={`notebook-sheet ${spreadClass} ${showRedMargin ? '' : 'no-margin'} ${
         isActive && spreadPosition !== 'single' ? 'is-active-page' : ''
       } ${isDragOver ? 'is-image-drag-over' : ''}`}
@@ -1620,6 +1635,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onTabAppendRow={onTabAppendTableRow}
         onToggleRedactionId={onToggleRedactionId}
         onSelectionTick={onSelectionTick}
+        flashingTableId={
+          flashingInsert &&
+          flashingInsert.kind === 'table' &&
+          flashingInsert.pageId === page.id
+            ? flashingInsert.itemId
+            : null
+        }
         onToast={onToast}
       />
 
@@ -1635,6 +1657,18 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onEditMathFloat={onEditMathFloat}
         onDockFloatToFlow={onDockFloatToFlow}
         onDeleteFloat={onDeleteFloat}
+        flashingFloatId={
+          flashingInsert &&
+          (flashingInsert.kind === 'code' || flashingInsert.kind === 'math') &&
+          flashingInsert.pageId === page.id
+            ? flashingInsert.itemId
+            : null
+        }
+        focusCodeFloat={
+          pendingCodeFocus && pendingCodeFocus.pageId === page.id
+            ? {floatId: pendingCodeFocus.floatId, nonce: pendingCodeFocus.nonce}
+            : null
+        }
       />
 
       {/* Interactive selection box, corner handles, and layer/delete controls (always on top) */}
@@ -1643,6 +1677,12 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           image={selectedImage}
           pageRef={pageRef}
           previewRect={previewRect}
+          flashing={Boolean(
+            flashingInsert &&
+              flashingInsert.kind === 'image' &&
+              flashingInsert.pageId === page.id &&
+              flashingInsert.itemId === selectedImage.id,
+          )}
           onStartDrag={startDrag}
           onToggleLayer={(imgId) => onToggleImageLayer(page.id, imgId)}
           onDelete={(imgId) => onDeleteImage(page.id, imgId)}
@@ -1654,6 +1694,12 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         <SelectedGraphOverlay
           graph={selectedGraph}
           previewRect={graphPreviewRect}
+          flashing={Boolean(
+            flashingInsert &&
+              flashingInsert.kind === 'graph' &&
+              flashingInsert.pageId === page.id &&
+              flashingInsert.itemId === selectedGraph.id,
+          )}
           onStartDrag={startGraphDrag}
           onEdit={(graph) => onEditGraph(page.id, graph)}
           onToggleLayer={(graphId) => onToggleGraphLayer(page.id, graphId)}

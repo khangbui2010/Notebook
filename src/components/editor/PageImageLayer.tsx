@@ -117,6 +117,7 @@ export const PageImageVisuals: React.FC<PageImageVisualsProps> = ({
         return (
           <div
             key={img.id}
+            data-image-id={img.id}
             className={`absolute select-none ${
               layer === 'above' ? 'pointer-events-auto cursor-move' : 'pointer-events-none'
             } ${isSelected ? 'opacity-100' : ''}`}
@@ -153,6 +154,7 @@ interface SelectedImageOverlayProps {
   image: NotebookPageImage;
   pageRef: React.RefObject<HTMLElement | null>;
   previewRect: {imageId: string; x: number; y: number; width: number; height: number} | null;
+  flashing?: boolean;
   onStartDrag: (mode: 'move' | CornerHandle, event: React.PointerEvent, img: NotebookPageImage) => void;
   onToggleLayer: (imageId: string) => void;
   onDelete: (imageId: string) => void;
@@ -166,6 +168,7 @@ interface SelectedImageOverlayProps {
 export const SelectedImageOverlay: React.FC<SelectedImageOverlayProps> = ({
   image,
   previewRect,
+  flashing = false,
   onStartDrag,
   onToggleLayer,
   onDelete,
@@ -179,7 +182,10 @@ export const SelectedImageOverlay: React.FC<SelectedImageOverlayProps> = ({
   return (
     <div className="pointer-events-none absolute inset-0 z-[12]">
       <div
-        className="pointer-events-auto absolute cursor-move ring-2 ring-[#1e3a5f]/85"
+        data-selected-image-id={image.id}
+        className={`pointer-events-auto absolute cursor-move ring-2 ring-[#1e3a5f]/85 ${
+          flashing ? 'ntb-insert-flash' : ''
+        }`}
         style={{
           left: `${rect.x * 100}%`,
           top: `${rect.y * 100}%`,

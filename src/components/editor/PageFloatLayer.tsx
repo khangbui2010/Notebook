@@ -111,6 +111,8 @@ interface PageFloatLayerProps {
   pageId: string;
   floats: NotebookPageFloat[];
   selectedFloat: SelectedFloatTarget | null;
+  flashingFloatId?: string | null;
+  focusCodeFloat?: {floatId: string; nonce: number} | null;
   searchQuery?: string;
   onSelectFloat: (target: SelectedFloatTarget | null) => void;
   onUpdateFloatGeometry: (
@@ -151,6 +153,7 @@ export const HighlightedCodeStatic: React.FC<{language: string; code: string}> =
 interface CodeFloatBodyProps {
   fl: NotebookPageCodeFloat;
   searchQuery?: string;
+  autoFocusNonce?: number;
   onUpdateCode: (patch: Partial<Pick<NotebookPageCodeFloat, 'code' | 'language'>>, coalesceKey?: string) => void;
   onHeightChange: (h: number) => void;
 }
@@ -158,6 +161,7 @@ interface CodeFloatBodyProps {
 const CodeFloatBody: React.FC<CodeFloatBodyProps> = ({
   fl,
   searchQuery = '',
+  autoFocusNonce,
   onUpdateCode,
   onHeightChange,
 }) => {
@@ -178,6 +182,7 @@ const CodeFloatBody: React.FC<CodeFloatBodyProps> = ({
       onLanguageChange={(nextLang) => onUpdateCode({language: nextLang})}
       onHeightChange={handleHeightChange}
       searchQuery={searchQuery}
+      autoFocusNonce={autoFocusNonce}
       isFloat
     />
   );
@@ -233,6 +238,8 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
   pageId,
   floats,
   selectedFloat,
+  flashingFloatId = null,
+  focusCodeFloat = null,
   searchQuery = '',
   onSelectFloat,
   onUpdateFloatGeometry,
@@ -482,7 +489,7 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
             data-float-id={fl.id}
             className={`ntb-float-block pointer-events-auto absolute ${
               isSel ? 'ring-2 ring-[#1e3a5f]/85 rounded-md' : ''
-            }`}
+            } ${flashingFloatId === fl.id ? 'ntb-insert-flash rounded-md' : ''}`}
             style={{
               left: `${pos.x}px`,
               top: `${safeY}px`,
@@ -590,6 +597,11 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
               <CodeFloatBody
                 fl={fl}
                 searchQuery={searchQuery}
+                autoFocusNonce={
+                  focusCodeFloat && focusCodeFloat.floatId === fl.id
+                    ? focusCodeFloat.nonce
+                    : undefined
+                }
                 onUpdateCode={(patch, key) => onUpdateCodeFloat(pageId, fl.id, patch, key)}
                 onHeightChange={(h) => recordHeight(fl.id, h)}
               />

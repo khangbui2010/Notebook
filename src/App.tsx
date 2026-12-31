@@ -48,6 +48,20 @@ import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
 import {serializePresetMarks, type PresetMarkJson} from './editor/extensions/presetMarks';
 import {splitDocIntoA5Pages} from './editor/pagination/overflowEngine';
+import {
+  estimateFloatHeightPx,
+  estimateTableHeightPx,
+  findInsertBlockElement,
+  getPreferredInsertY,
+  prefersReducedMotion,
+  ratioRectToWritingArea,
+  resolveSmartPlacement,
+  scrollElementIntoViewport,
+  writingAreaYToRatioY,
+  type FlashingInsertTarget,
+  type PendingInsertEffect,
+  type PlacedRect,
+} from './editor/placement/smartPlacement';
 import {findAllMatchesInNotebook} from './editor/search/notebookSearch';
 import {
   useNotebookHistory,
@@ -86,6 +100,7 @@ import {
 import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
+  A5_PAGE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
   collectReferencedAssetIds,
   createBlankPage,
@@ -183,6 +198,15 @@ export default function App() {
   const [syncNonce, setSyncNonce] = useState(0);
   const [pendingFocus, setPendingFocus] = useState<PendingFocusTarget | null>(null);
   const [pendingFlash, setPendingFlash] = useState<PendingFlashTarget | null>(null);
+  const insertNonceRef = useRef(0);
+  const insertFlashTimerRef = useRef<number | null>(null);
+  const [pendingInsert, setPendingInsert] = useState<PendingInsertEffect | null>(null);
+  const [flashingInsert, setFlashingInsert] = useState<FlashingInsertTarget | null>(null);
+  const [pendingCodeFocus, setPendingCodeFocus] = useState<{
+    pageId: string;
+    floatId: string;
+    nonce: number;
+  } | null>(null);
   const [selectedImage, setSelectedImage] = useState<{
     pageId: string;
     imageId: string;
@@ -1112,6 +1136,99 @@ export default function App() {
     }
   }, []);
 
+  const navigateToInsertedPage = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      setCurrentPageIndex(toIdx);
+      currentPageIndexRef.current = toIdx;
+      if (toIdx !== fromIdx) {
+        const needsFlip =
+          viewLayoutModeRef.current !== 'spread' ||
+          Math.floor(toIdx / 2) !== Math.floor(fromIdx / 2);
+        if (needsFlip) {
+          triggerPageFlip(toIdx > fromIdx ? 'next' : 'prev');
+        }
+      }
+    },
+    [triggerPageFlip],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (insertFlashTimerRef.current !== null) {
+        window.clearTimeout(insertFlashTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingInsert) return;
+    // Wait until any page-flip 3D transform finishes so measurements are exact
+    if (pageFlip.flipState !== null) return;
+
+    const target = pendingInsert;
+    let cancelled = false;
+    let rafId = 0;
+    let attempts = 0;
+    let settleFrames = 0;
+
+    const tick = () => {
+      if (cancelled) return;
+      const viewportEl = viewportContainerRef.current;
+      const blockEl = findInsertBlockElement(viewportEl, target);
+      if (blockEl && viewportEl) {
+        const r = blockEl.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          settleFrames += 1;
+          // Wait 2 extra frames so CodeMirror/KaTeX/table row heights finish settling
+          if (settleFrames >= 3) {
+            const reduced = prefersReducedMotion();
+            scrollElementIntoViewport(viewportEl, blockEl, reduced, 32);
+
+            if (insertFlashTimerRef.current !== null) {
+              window.clearTimeout(insertFlashTimerRef.current);
+            }
+            setFlashingInsert({
+              pageId: target.pageId,
+              kind: target.kind,
+              itemId: target.itemId,
+              nonce: target.nonce,
+            });
+            insertFlashTimerRef.current = window.setTimeout(
+              () => {
+                insertFlashTimerRef.current = null;
+                setFlashingInsert((prev) =>
+                  prev && prev.nonce === target.nonce ? null : prev,
+                );
+              },
+              reduced ? 900 : 1150,
+            );
+            setPendingInsert((prev) =>
+              prev && prev.nonce === target.nonce ? null : prev,
+            );
+            return;
+          }
+          rafId = window.requestAnimationFrame(tick);
+          return;
+        }
+      }
+
+      attempts += 1;
+      if (attempts < 45) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        setPendingInsert((prev) =>
+          prev && prev.nonce === target.nonce ? null : prev,
+        );
+      }
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [pendingInsert, pageFlip.flipState]);
+
   const handleInsertTable = useCallback(
     (rows: number, cols: number) => {
       const current = notebookRef.current;
@@ -1120,8 +1237,33 @@ export default function App() {
       const targetPage = current.pages[idx];
       if (!targetPage) return;
 
-      const existing = targetPage.tables ?? [];
-      if (existing.length >= 20) {
+      const newTable = createNewTable(rows, cols);
+      const blockWidth = newTable.colWidths.reduce((s, w) => s + w, 0);
+      const blockHeight = estimateTableHeightPx(newTable);
+      const preferredY = getPreferredInsertY({
+        pageId: targetPage.id,
+        blockHeight,
+        activeEditor,
+        viewportEl: viewportContainerRef.current,
+      });
+      const placement = resolveSmartPlacement({
+        pages: current.pages,
+        startPageIndex: idx,
+        x: newTable.x,
+        width: blockWidth,
+        height: blockHeight,
+        preferredY,
+        viewportEl: viewportContainerRef.current,
+      });
+
+      const nextPages = current.pages.slice();
+      if (placement.needsNewPage) {
+        nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+      }
+      const destPage = nextPages[placement.targetPageIndex];
+      if (!destPage) return;
+      const destTables = destPage.tables ?? [];
+      if (destTables.length >= 20) {
         showToast('Mỗi trang chỉ hỗ trợ tối đa 20 bảng.');
         return;
       }
@@ -1129,29 +1271,10 @@ export default function App() {
       const snap = captureSnapshot();
       if (snap) history.recordBeforeChange(snap);
 
-      const newTable = createNewTable(rows, cols);
-      // Slight cascade offset when inserting multiple tables on the same page
-      if (existing.length > 0) {
-        const tableH = newTable.rows.length * A5_LINE_HEIGHT_PX;
-        const totalW = newTable.colWidths.reduce((s, w) => s + w, 0);
-        const offsetSteps = existing.length % 5;
-        const maxX = Math.max(
-          TABLE_SIDE_PAD_PX,
-          A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - totalW,
-        );
-        const maxY = Math.max(
-          0,
-          Math.floor((A5_CONTENT_HEIGHT_PX - tableH) / A5_LINE_HEIGHT_PX) *
-            A5_LINE_HEIGHT_PX,
-        );
-        newTable.x = Math.min(maxX, newTable.x + offsetSteps * 14);
-        newTable.y = Math.min(maxY, newTable.y + offsetSteps * A5_LINE_HEIGHT_PX);
-      }
-
-      const nextPages = current.pages.slice();
-      nextPages[idx] = {
-        ...targetPage,
-        tables: [...existing, newTable],
+      newTable.y = placement.y;
+      nextPages[placement.targetPageIndex] = {
+        ...destPage,
+        tables: [...destTables, newTable],
       };
 
       const nextDoc: NotebookDocument = {
@@ -1162,19 +1285,42 @@ export default function App() {
       docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
+      navigateToInsertedPage(idx, placement.targetPageIndex);
       setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
+      setSelectedTable({pageId: destPage.id, tableId: newTable.id});
       setActiveTableCell({
-        pageId: targetPage.id,
+        pageId: destPage.id,
         tableId: newTable.id,
         rowIndex: 0,
         colIndex: 0,
         focusEdge: 'start',
       });
+      setPendingInsert({
+        nonce: ++insertNonceRef.current,
+        pageId: destPage.id,
+        kind: 'table',
+        itemId: newTable.id,
+      });
       setIsDirty(true);
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
+
+      if (placement.needsNewPage) {
+        showToast('Trang đã đầy — đã thêm trang mới và chèn bảng.');
+      } else if (placement.targetPageIndex !== idx) {
+        showToast('Trang đã đầy — đã chèn bảng sang trang sau.');
+      }
     },
-    [captureSnapshot, history, scheduleAutosave, showToast],
+    [
+      activeEditor,
+      captureSnapshot,
+      history,
+      navigateToInsertedPage,
+      scheduleAutosave,
+      showToast,
+    ],
   );
 
   const handleUpdateTableGeometry = useCallback(
@@ -1582,9 +1728,7 @@ export default function App() {
                 x: Math.min(0.92, dropRatio.x + i * 0.03),
                 y: Math.min(0.92, dropRatio.y + i * 0.03),
               }
-            : files.length > 1
-              ? {x: 0.48 + i * 0.03, y: 0.36 + i * 0.03}
-              : undefined;
+            : undefined;
 
           addedPlacements.push(createInitialImagePlacement(processed, offsetRatio));
         } catch (err) {
@@ -1605,11 +1749,84 @@ export default function App() {
       if (snap) history.recordBeforeChange(snap);
 
       const nextPages = latest.pages.slice();
-      const targetPage = nextPages[latestIdx];
-      nextPages[latestIdx] = {
-        ...targetPage,
-        images: [...(targetPage.images ?? []), ...addedPlacements],
-      };
+      let destPageId = pageId;
+      let destPageIdx = latestIdx;
+      let lastImageId = addedPlacements[addedPlacements.length - 1].id;
+      let addedNewPage = false;
+      let movedToNextPage = false;
+
+      if (dropRatio) {
+        // Explicit drag-and-drop: keep the exact drop position on the target page
+        const targetPage = nextPages[latestIdx];
+        nextPages[latestIdx] = {
+          ...targetPage,
+          images: [...(targetPage.images ?? []), ...addedPlacements],
+        };
+      } else {
+        // Ribbon button or Ctrl+V: smart cursor/viewport non-overlapping placement
+        const extraOccupiedByPageId = new Map<string, PlacedRect[]>();
+        let searchStartIdx = latestIdx;
+        let lastPlacedY = 0;
+
+        for (let i = 0; i < addedPlacements.length; i += 1) {
+          const placement = {...addedPlacements[i]};
+          const blockW = placement.width * A5_PAGE_WIDTH_PX;
+          const blockH = placement.height * A5_PAGE_HEIGHT_PX;
+          const xPx = placement.x * A5_PAGE_WIDTH_PX;
+          const startPage = nextPages[searchStartIdx];
+          if (!startPage) continue;
+
+          const preferredY =
+            i === 0
+              ? getPreferredInsertY({
+                  pageId: startPage.id,
+                  blockHeight: blockH,
+                  activeEditor,
+                  viewportEl: viewportContainerRef.current,
+                })
+              : lastPlacedY;
+
+          const res = resolveSmartPlacement({
+            pages: nextPages,
+            startPageIndex: searchStartIdx,
+            x: xPx,
+            width: blockW,
+            height: blockH,
+            preferredY,
+            viewportEl: viewportContainerRef.current,
+            extraOccupiedByPageId,
+          });
+
+          if (res.needsNewPage) {
+            nextPages.splice(res.targetPageIndex, 0, createBlankPage());
+            addedNewPage = true;
+          } else if (res.targetPageIndex !== latestIdx) {
+            movedToNextPage = true;
+          }
+
+          const destPage = nextPages[res.targetPageIndex];
+          if (!destPage) continue;
+
+          placement.y = Number(
+            Math.max(0, Math.min(1 - placement.height, writingAreaYToRatioY(res.y))).toFixed(4),
+          );
+
+          const occList = extraOccupiedByPageId.get(destPage.id) ?? [];
+          occList.push(ratioRectToWritingArea(placement));
+          extraOccupiedByPageId.set(destPage.id, occList);
+
+          nextPages[res.targetPageIndex] = {
+            ...destPage,
+            images: [...(destPage.images ?? []), placement],
+          };
+
+          searchStartIdx = res.targetPageIndex;
+          lastPlacedY = res.y;
+          destPageId = destPage.id;
+          destPageIdx = res.targetPageIndex;
+          lastImageId = placement.id;
+        }
+      }
 
       const nextDoc: NotebookDocument = {
         ...latest,
@@ -1620,19 +1837,41 @@ export default function App() {
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setAssetUrlVersion((v) => v + 1);
+      navigateToInsertedPage(latestIdx, destPageIdx);
+      setSelectedGraph(null);
+      setSelectedTable(null);
+      setActiveTableCell(null);
+      setSelectedFloat(null);
       setSelectedImage({
-        pageId,
-        imageId: addedPlacements[addedPlacements.length - 1].id,
+        pageId: destPageId,
+        imageId: lastImageId,
+      });
+      setPendingInsert({
+        nonce: ++insertNonceRef.current,
+        pageId: destPageId,
+        kind: 'image',
+        itemId: lastImageId,
       });
       setIsDirty(true);
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
 
-      if (dedupedCount > 0 && addedPlacements.length === 1) {
+      if (addedNewPage) {
+        showToast('Trang đã đầy — đã thêm trang mới và chèn ảnh.');
+      } else if (movedToNextPage) {
+        showToast('Trang đã đầy — đã chèn ảnh sang trang sau.');
+      } else if (dedupedCount > 0 && addedPlacements.length === 1) {
         showToast('Đã chèn ảnh (tự dùng lại bản đã lưu để không trùng).');
       }
     },
-    [captureSnapshot, history, scheduleAutosave, showToast],
+    [
+      activeEditor,
+      captureSnapshot,
+      history,
+      navigateToInsertedPage,
+      scheduleAutosave,
+      showToast,
+    ],
   );
 
   const handleUpdateImageGeometry = useCallback(
@@ -1961,6 +2200,9 @@ export default function App() {
       setSelectedFloat(null);
       setActiveTableCell(null);
       setSelectedTable(null);
+      setPendingInsert(null);
+      setFlashingInsert(null);
+      setPendingCodeFocus(null);
       setIsDirty(true);
       isDirtyRef.current = true;
       setSyncNonce((n) => n + 1);
@@ -3860,8 +4102,8 @@ export default function App() {
 
   const handleOpenInsertMath = useCallback(
     (mode: 'inline' | 'block') => {
-      if (!activeEditor) {
-        showToast('Hãy bấm vào một trang vở trước khi chèn công thức.');
+      if (mode === 'inline' && !activeEditor) {
+        showToast('Hãy bấm vào một trang vở trước khi chèn công thức trong dòng.');
         return;
       }
       setMathModal({
@@ -3950,20 +4192,48 @@ export default function App() {
         return;
       }
 
-      if (existing.length >= 20) {
+      const newGraph = createNewGraph(data);
+      const xPx = newGraph.x * A5_PAGE_WIDTH_PX;
+      const blockW = newGraph.width * A5_PAGE_WIDTH_PX;
+      const blockH = newGraph.height * A5_PAGE_HEIGHT_PX;
+      const preferredY = getPreferredInsertY({
+        pageId: targetPage.id,
+        blockHeight: blockH,
+        activeEditor,
+        viewportEl: viewportContainerRef.current,
+      });
+      const placement = resolveSmartPlacement({
+        pages: current.pages,
+        startPageIndex: idx,
+        x: xPx,
+        width: blockW,
+        height: blockH,
+        preferredY,
+        viewportEl: viewportContainerRef.current,
+      });
+
+      const nextPages = current.pages.slice();
+      if (placement.needsNewPage) {
+        nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+      }
+      const destPage = nextPages[placement.targetPageIndex];
+      if (!destPage) return;
+      const destGraphs = destPage.graphs ?? [];
+      if (destGraphs.length >= 20) {
         showToast('Mỗi trang chỉ hỗ trợ tối đa 20 đồ thị.');
         return;
       }
+
       const snap = captureSnapshot();
       if (snap) history.recordBeforeChange(snap);
-      const newGraph = createNewGraph(data);
-      if (existing.length > 0) {
-        const offset = (existing.length % 5) * 0.03;
-        newGraph.x = Math.min(1 - newGraph.width - 0.02, newGraph.x + offset);
-        newGraph.y = Math.min(1 - newGraph.height - 0.02, newGraph.y + offset);
-      }
-      const nextPages = current.pages.slice();
-      nextPages[idx] = {...targetPage, graphs: [...existing, newGraph]};
+
+      newGraph.y = Number(
+        Math.max(0, Math.min(1 - newGraph.height, writingAreaYToRatioY(placement.y))).toFixed(4),
+      );
+      nextPages[placement.targetPageIndex] = {
+        ...destPage,
+        graphs: [...destGraphs, newGraph],
+      };
       const nextDoc: NotebookDocument = {
         ...current,
         meta: {...current.meta, updatedAt: new Date().toISOString()},
@@ -3972,16 +4242,37 @@ export default function App() {
       docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
+      navigateToInsertedPage(idx, placement.targetPageIndex);
       setSelectedImage(null);
       setSelectedTable(null);
       setActiveTableCell(null);
       setSelectedFloat(null);
-      setSelectedGraph({pageId: modal.pageId, graphId: newGraph.id});
+      setSelectedGraph({pageId: destPage.id, graphId: newGraph.id});
+      setPendingInsert({
+        nonce: ++insertNonceRef.current,
+        pageId: destPage.id,
+        kind: 'graph',
+        itemId: newGraph.id,
+      });
       setIsDirty(true);
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
+
+      if (placement.needsNewPage) {
+        showToast('Trang đã đầy — đã thêm trang mới và chèn đồ thị.');
+      } else if (placement.targetPageIndex !== idx) {
+        showToast('Trang đã đầy — đã chèn đồ thị sang trang sau.');
+      }
     },
-    [captureSnapshot, graphModal, history, scheduleAutosave, showToast],
+    [
+      activeEditor,
+      captureSnapshot,
+      graphModal,
+      history,
+      navigateToInsertedPage,
+      scheduleAutosave,
+      showToast,
+    ],
   );
 
   const handleUpdateGraphGeometry = useCallback(
@@ -4333,22 +4624,44 @@ export default function App() {
         const idx = currentPageIndexRef.current;
         const targetPage = current.pages[idx];
         if (!targetPage) return;
-        const existing = targetPage.floats ?? [];
-        if (existing.length >= 30) {
+
+        const newFloat = createNewMathFloat(latex);
+        const blockHeight = estimateFloatHeightPx(newFloat);
+        const preferredY = getPreferredInsertY({
+          pageId: targetPage.id,
+          blockHeight,
+          activeEditor,
+          viewportEl: viewportContainerRef.current,
+        });
+        const placement = resolveSmartPlacement({
+          pages: current.pages,
+          startPageIndex: idx,
+          x: newFloat.x,
+          width: newFloat.width,
+          height: blockHeight,
+          preferredY,
+          viewportEl: viewportContainerRef.current,
+        });
+
+        const nextPages = current.pages.slice();
+        if (placement.needsNewPage) {
+          nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+        }
+        const destPage = nextPages[placement.targetPageIndex];
+        if (!destPage) return;
+        const destFloats = destPage.floats ?? [];
+        if (destFloats.length >= 30) {
           showToast('Mỗi trang chỉ hỗ trợ tối đa 30 khối tự do.');
           return;
         }
+
         const snap = captureSnapshot();
         if (snap) history.recordBeforeChange(snap);
 
-        const offsetSteps = existing.length % 5;
-        const newFloat = createNewMathFloat(latex, {
-          y: A5_LINE_HEIGHT_PX * (2 + offsetSteps),
-        });
-        const nextPages = current.pages.slice();
-        nextPages[idx] = {
-          ...targetPage,
-          floats: [...existing, newFloat],
+        newFloat.y = placement.y;
+        nextPages[placement.targetPageIndex] = {
+          ...destPage,
+          floats: [...destFloats, newFloat],
         };
         const nextDoc: NotebookDocument = {
           ...current,
@@ -4358,14 +4671,27 @@ export default function App() {
         docRevisionRef.current += 1;
         notebookRef.current = nextDoc;
         setNotebook(nextDoc);
+        navigateToInsertedPage(idx, placement.targetPageIndex);
         setSelectedImage(null);
         setSelectedGraph(null);
         setSelectedTable(null);
         setActiveTableCell(null);
-        setSelectedFloat({pageId: targetPage.id, floatId: newFloat.id});
+        setSelectedFloat({pageId: destPage.id, floatId: newFloat.id});
+        setPendingInsert({
+          nonce: ++insertNonceRef.current,
+          pageId: destPage.id,
+          kind: 'math',
+          itemId: newFloat.id,
+        });
         setIsDirty(true);
         isDirtyRef.current = true;
         scheduleAutosave(nextDoc, true);
+
+        if (placement.needsNewPage) {
+          showToast('Trang đã đầy — đã thêm trang mới và chèn công thức.');
+        } else if (placement.targetPageIndex !== idx) {
+          showToast('Trang đã đầy — đã chèn công thức sang trang sau.');
+        }
         return;
       }
 
@@ -4379,6 +4705,7 @@ export default function App() {
       history,
       mathModal.editor,
       mathModal.editPos,
+      navigateToInsertedPage,
       scheduleAutosave,
       showToast,
     ],
@@ -4410,40 +4737,85 @@ export default function App() {
     const idx = currentPageIndexRef.current;
     const targetPage = current.pages[idx];
     if (!targetPage) return;
-    const existing = targetPage.floats ?? [];
-    if (existing.length >= 30) {
+
+    const newFloat = createNewCodeFloat('javascript', '');
+    const blockHeight = estimateFloatHeightPx(newFloat);
+    const preferredY = getPreferredInsertY({
+      pageId: targetPage.id,
+      blockHeight,
+      activeEditor,
+      viewportEl: viewportContainerRef.current,
+    });
+    const placement = resolveSmartPlacement({
+      pages: current.pages,
+      startPageIndex: idx,
+      x: newFloat.x,
+      width: newFloat.width,
+      height: blockHeight,
+      preferredY,
+      viewportEl: viewportContainerRef.current,
+    });
+
+    const nextPages = current.pages.slice();
+    if (placement.needsNewPage) {
+      nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+    }
+    const destPage = nextPages[placement.targetPageIndex];
+    if (!destPage) return;
+    const destFloats = destPage.floats ?? [];
+    if (destFloats.length >= 30) {
       showToast('Mỗi trang chỉ hỗ trợ tối đa 30 khối tự do.');
       return;
     }
+
     const snap = captureSnapshot();
     if (snap) history.recordBeforeChange(snap);
 
-    const offsetSteps = existing.length % 5;
-    const newFloat = createNewCodeFloat('javascript', '', {
-      y: A5_LINE_HEIGHT_PX * (2 + offsetSteps),
-    });
-    const nextPages = current.pages.slice();
-    nextPages[idx] = {
-      ...targetPage,
-      floats: [...existing, newFloat],
+    newFloat.y = placement.y;
+    nextPages[placement.targetPageIndex] = {
+      ...destPage,
+      floats: [...destFloats, newFloat],
     };
     const nextDoc: NotebookDocument = {
       ...current,
       meta: {...current.meta, updatedAt: new Date().toISOString()},
       pages: nextPages,
     };
+    const nonce = ++insertNonceRef.current;
     docRevisionRef.current += 1;
     notebookRef.current = nextDoc;
     setNotebook(nextDoc);
+    navigateToInsertedPage(idx, placement.targetPageIndex);
     setSelectedImage(null);
     setSelectedGraph(null);
     setSelectedTable(null);
     setActiveTableCell(null);
-    setSelectedFloat({pageId: targetPage.id, floatId: newFloat.id});
+    setSelectedFloat({pageId: destPage.id, floatId: newFloat.id});
+    setPendingCodeFocus({pageId: destPage.id, floatId: newFloat.id, nonce});
+    setPendingInsert({
+      nonce,
+      pageId: destPage.id,
+      kind: 'code',
+      itemId: newFloat.id,
+      focusCode: true,
+    });
     setIsDirty(true);
     isDirtyRef.current = true;
     scheduleAutosave(nextDoc, true);
-  }, [captureSnapshot, history, scheduleAutosave, showToast]);
+
+    if (placement.needsNewPage) {
+      showToast('Trang đã đầy — đã thêm trang mới và chèn khối code.');
+    } else if (placement.targetPageIndex !== idx) {
+      showToast('Trang đã đầy — đã chèn khối code sang trang sau.');
+    }
+  }, [
+    activeEditor,
+    captureSnapshot,
+    history,
+    navigateToInsertedPage,
+    scheduleAutosave,
+    showToast,
+  ]);
 
   const handleToggleRedactionMark = useCallback(() => {
     if (!activeEditor) return;
@@ -4686,6 +5058,8 @@ export default function App() {
                     onEditMathFloat={handleEditMathFloat}
                     onDockFloatToFlow={handleDockFloatToFlow}
                     onDeleteFloat={handleDeleteFloat}
+                    flashingInsert={flashingInsert}
+                    pendingCodeFocus={pendingCodeFocus}
                     onToast={showToast}
                   />
                 ))}

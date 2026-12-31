@@ -375,6 +375,7 @@ export const PageGraphVisuals: React.FC<PageGraphVisualsProps> = ({
         return (
           <div
             key={graph.id}
+            data-graph-id={graph.id}
             className={`absolute select-none ${
               layer === 'above' ? 'pointer-events-auto cursor-move' : 'pointer-events-none'
             }`}
@@ -418,6 +419,7 @@ export const PageGraphVisuals: React.FC<PageGraphVisualsProps> = ({
 interface SelectedGraphOverlayProps {
   graph: NotebookPageGraph;
   previewRect: {graphId: string; x: number; y: number; width: number; height: number} | null;
+  flashing?: boolean;
   onStartDrag: (
     mode: 'move' | CornerHandle,
     event: React.PointerEvent,
@@ -431,6 +433,7 @@ interface SelectedGraphOverlayProps {
 export const SelectedGraphOverlay: React.FC<SelectedGraphOverlayProps> = ({
   graph,
   previewRect,
+  flashing = false,
   onStartDrag,
   onEdit,
   onToggleLayer,
@@ -444,7 +447,10 @@ export const SelectedGraphOverlay: React.FC<SelectedGraphOverlayProps> = ({
   return (
     <div className="pointer-events-none absolute inset-0 z-[13]">
       <div
-        className="pointer-events-auto absolute cursor-move ring-2 ring-[#1e3a5f]/85"
+        data-selected-graph-id={graph.id}
+        className={`pointer-events-auto absolute cursor-move ring-2 ring-[#1e3a5f]/85 ${
+          flashing ? 'ntb-insert-flash' : ''
+        }`}
         style={{
           left: `${rect.x * 100}%`,
           top: `${rect.y * 100}%`,

@@ -24,25 +24,9 @@ export const CODE_LABEL_MAP = new Map(CODE_LANGUAGES.map((l) => [l.value, l.labe
 
 export const AUTOCOMPLETE_PREF_KEY = 'ntb-code-autocomplete';
 export const WORD_WRAP_PREF_KEY = 'ntb-code-word-wrap';
-export const INDENT_MODE_PREF_KEY = 'ntb-code-indent-mode';
 
-export type CodeIndentMode = '2' | '4' | 'tab';
-
-export const CODE_INDENT_OPTIONS: Array<{value: CodeIndentMode; label: string; title: string}> = [
-  {value: '2', label: '2', title: 'Thụt lề 2 dấu cách'},
-  {value: '4', label: '4', title: 'Thụt lề 4 dấu cách'},
-  {value: 'tab', label: 'Tab', title: 'Thụt lề bằng ký tự Tab (rộng 4)'},
-];
-
-export function getIndentUnitString(mode: CodeIndentMode): string {
-  if (mode === '2') return '  ';
-  if (mode === 'tab') return '\t';
-  return '    ';
-}
-
-export function getTabSize(mode: CodeIndentMode): number {
-  return mode === '2' ? 2 : 4;
-}
+export const CODE_INDENT_UNIT = '    ';
+export const CODE_TAB_SIZE = 4;
 
 const languageExtensionCache = new Map<string, Extension>();
 
@@ -427,16 +411,13 @@ function getLanguageSnippets(language: string, indentUnitStr: string): Completio
   }
 }
 
-export function createCodeCompletionSource(
-  language: string,
-  indentMode: CodeIndentMode = '4',
-) {
+export function createCodeCompletionSource(language: string) {
   const safeLang = ALLOWED_CODE_LANGUAGES.has(language) ? language : 'plaintext';
   const keywordOptions: Completion[] = (LANGUAGE_KEYWORDS[safeLang] ?? []).map((kw) => ({
     label: kw,
     type: kw.startsWith('#') ? 'meta' : 'keyword',
   }));
-  const snippetOptions = getLanguageSnippets(safeLang, getIndentUnitString(indentMode));
+  const snippetOptions = getLanguageSnippets(safeLang, CODE_INDENT_UNIT);
 
   return (context: CompletionContext): CompletionResult | null => {
     const word = context.matchBefore(/[#A-Za-z_][\w]*/);
@@ -497,24 +478,6 @@ export function readBoolPref(key: string, fallback: boolean): boolean {
 export function writeBoolPref(key: string, value: boolean): void {
   try {
     window.localStorage.setItem(key, value ? '1' : '0');
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-export function readIndentModePref(): CodeIndentMode {
-  try {
-    const val = window.localStorage.getItem(INDENT_MODE_PREF_KEY);
-    if (val === '2' || val === '4' || val === 'tab') return val;
-    return '4';
-  } catch {
-    return '4';
-  }
-}
-
-export function writeIndentModePref(mode: CodeIndentMode): void {
-  try {
-    window.localStorage.setItem(INDENT_MODE_PREF_KEY, mode);
   } catch {
     // Ignore storage errors
   }

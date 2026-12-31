@@ -58,18 +58,14 @@ import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from '
 import {
   ALLOWED_CODE_LANGUAGES,
   AUTOCOMPLETE_PREF_KEY,
-  CODE_INDENT_OPTIONS,
+  CODE_INDENT_UNIT,
   CODE_LANGUAGES,
+  CODE_TAB_SIZE,
   WORD_WRAP_PREF_KEY,
   createCodeCompletionSource,
-  getIndentUnitString,
-  getTabSize,
   loadCodeLanguageExtension,
   readBoolPref,
-  readIndentModePref,
   writeBoolPref,
-  writeIndentModePref,
-  type CodeIndentMode,
 } from '../../editor/code/codeConfig';
 import {
   isInsideFlipAnimation,
@@ -113,12 +109,10 @@ function detectDarkMode(): boolean {
   return document.documentElement.classList.contains('dark');
 }
 
-function buildIndentExtension(mode: CodeIndentMode): Extension {
-  return [
-    indentUnit.of(getIndentUnitString(mode)),
-    EditorState.tabSize.of(getTabSize(mode)),
-  ];
-}
+const FIXED_INDENT_EXTENSIONS: Extension = [
+  indentUnit.of(CODE_INDENT_UNIT),
+  EditorState.tabSize.of(CODE_TAB_SIZE),
+];
 
 export interface CodeMirrorCodeEditorProps {
   value: string;
@@ -131,6 +125,7 @@ export interface CodeMirrorCodeEditorProps {
   searchQuery?: string;
   isFloat?: boolean;
   placeholder?: string;
+  autoFocusNonce?: number;
 }
 
 /**
@@ -148,6 +143,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   searchQuery = '',
   isFloat = false,
   placeholder = 'Nhập mã nguồn…',
+  autoFocusNonce,
 }) => {
   const safeLang = ALLOWED_CODE_LANGUAGES.has(language) ? language : 'plaintext';
 
@@ -159,7 +155,6 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   const themeCompartmentRef = useRef(new Compartment());
   const autocompleteCompartmentRef = useRef(new Compartment());
   const wrapCompartmentRef = useRef(new Compartment());
-  const indentCompartmentRef = useRef(new Compartment());
 
   const lastEmittedValueRef = useRef(value);
   const valueRef = useRef(value);
@@ -184,9 +179,6 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   );
   const [wordWrapEnabled, setWordWrapEnabled] = useState<boolean>(() =>
     readBoolPref(WORD_WRAP_PREF_KEY, isFloat),
-  );
-  const [indentMode, setIndentMode] = useState<CodeIndentMode>(() =>
-    readIndentModePref(),
   );
 
   const reportHeight = useCallback(() => {
@@ -216,10 +208,10 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   }, [reportHeight]);
 
   const buildAutocompleteExt = useCallback(
-    (lang: string, enabled: boolean, mode: CodeIndentMode): Extension => {
+    (lang: string, enabled: boolean): Extension => {
       if (!enabled) return [];
       return autocompletion({
-        override: [createCodeCompletionSource(lang, mode)],
+        override: [createCodeCompletionSource(lang)],
         activateOnTyping: true,
         maxRenderedOptions: 14,
       });
@@ -249,7 +241,6 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       const initialDark = detectDarkMode();
       const initialWrap = readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
       const initialAuto = readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
-      const initialIndent = readIndentModePref();
 
       const ideKeymap = keymap.of([
         {key: 'Mod-/', run: toggleComment},
@@ -284,7 +275,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
           rectangularSelection(),
           crosshairCursor(),
           indentOnInput(),
-          indentCompartmentRef.current.of(buildIndentExtension(initialIndent)),
+          FIXED_INDENT_EXTENSIONS,
           bracketMatching(),
           closeBrackets(),
           highlightActiveLine(),
@@ -297,7 +288,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
           langCompartmentRef.current.of([]),
           themeCompartmentRef.current.of(createCodeThemeExtension(initialDark)),
           autocompleteCompartmentRef.current.of(
-            buildAutocompleteExt(initialLang, initialAuto, initialIndent),
+            buildAutocompleteExt(initialLang, initialAuto),
           ),
           wrapCompartmentRef.current.of(initialWrap ? EditorView.lineWrapping : []),
           EditorView.domEventHandlers({
@@ -415,7 +406,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
 
     view.dispatch({
       effects: autocompleteCompartmentRef.current.reconfigure(
-        buildAutocompleteExt(safeLang, autocompleteEnabled, indentMode),
+        buildAutocompleteExt(safeLang, autocompleteEnabled),
       ),
     });
 
@@ -430,18 +421,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [viewReady, safeLang, autocompleteEnabled, indentMode, buildAutocompleteExt, scheduleRemeasure]);
-
-  // Reconfigure indentUnit and tabSize only; never rewrite existing code indentation
-  useEffect(() => {
-    if (!viewReady) return;
-    const view = viewRef.current;
-    if (!view) return;
-    view.dispatch({
-      effects: indentCompartmentRef.current.reconfigure(buildIndentExtension(indentMode)),
-    });
-    scheduleRemeasure();
-  }, [viewReady, indentMode, scheduleRemeasure]);
+  }, [viewReady, safeLang, autocompleteEnabled, buildAutocompleteExt, scheduleRemeasure]);
 
   // Toggle word wrap cleanly and re-measure wrapped line heights & gutters
   useEffect(() => {
@@ -487,6 +467,21 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       effects: setNotebookSearchQueryEffect.of(searchQuery),
     });
   }, [viewReady, searchQuery]);
+
+  // Focus newly inserted code blocks cleanly without triggering browser jump-scroll
+  const lastAutoFocusNonceRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!viewReady || !autoFocusNonce) return;
+    if (lastAutoFocusNonceRef.current === autoFocusNonce) return;
+    const view = viewRef.current;
+    if (!view) return;
+    lastAutoFocusNonceRef.current = autoFocusNonce;
+    try {
+      view.contentDOM.focus({preventScroll: true});
+    } catch {
+      view.focus();
+    }
+  }, [viewReady, autoFocusNonce]);
 
   // Observe un-zoomed layout height via ResizeObserver + offsetHeight
   useLayoutEffect(() => {
@@ -567,36 +562,6 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
               </option>
             ))}
           </select>
-
-          <div
-            className="ntb-cm-indent-group"
-            role="group"
-            aria-label="Chế độ thụt lề"
-            title="Thụt lề cho Tab, Shift+Tab, Enter và độ rộng ký tự Tab"
-          >
-            {CODE_INDENT_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setIndentMode(opt.value);
-                  writeIndentModePref(opt.value);
-                }}
-                className={`ntb-cm-indent-btn ${indentMode === opt.value ? 'ntb-cm-indent-btn-active' : ''}`}
-                title={opt.title}
-                aria-pressed={indentMode === opt.value}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
         </div>
 
         <div className="flex items-center gap-1">
@@ -653,7 +618,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
         <div
           className="ntb-cm-flip-placeholder"
           aria-hidden="true"
-          style={{tabSize: getTabSize(indentMode)}}
+          style={{tabSize: CODE_TAB_SIZE}}
         >
           <div className="ntb-cm-flip-gutter">
             {Array.from({length: Math.max(1, value.split('\n').length)}, (_, i) => i + 1).join('\n')}

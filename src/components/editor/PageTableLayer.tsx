@@ -77,6 +77,7 @@ interface PageTableLayerProps {
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
   selectedTable: SelectedTableTarget | null;
+  flashingTableId?: string | null;
   revealedIds: Set<string>;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
@@ -519,7 +520,12 @@ const ActiveTableCellEditor: React.FC<ActiveTableCellEditorProps> = ({
     onActivateCellEditor(pageIndex, editor);
     window.requestAnimationFrame(() => {
       if (!editor.isDestroyed) {
-        editor.commands.focus(focusEdge);
+        try {
+          editor.view.dom.focus({preventScroll: true});
+        } catch {
+          // Ignore focus errors in edge environments
+        }
+        editor.commands.focus(focusEdge, {scrollIntoView: false});
       }
     });
   }, [editor, pageIndex, onActivateCellEditor, focusEdge]);
@@ -621,6 +627,7 @@ interface FloatingTableProps {
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
   selectedTable: SelectedTableTarget | null;
+  isFlashing?: boolean;
   revealedIds: Set<string>;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
@@ -661,6 +668,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   syncNonce,
   activeCell,
   selectedTable,
+  isFlashing = false,
   revealedIds,
   searchQuery,
   activeSearchMatch,
@@ -1187,9 +1195,12 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
   return (
     <div
+      data-table-id={table.id}
       className={`ntb-table-wrap pointer-events-auto absolute ${
         isTableActive ? 'is-active' : ''
-      } ${isTableSelected ? 'is-selected' : ''} ${dragPreview ? 'is-dragging' : ''}`}
+      } ${isTableSelected ? 'is-selected' : ''} ${dragPreview ? 'is-dragging' : ''} ${
+        isFlashing ? 'ntb-insert-flash rounded-[2px]' : ''
+      }`}
       style={{
         left: `${displayX}px`,
         top: `${clampedDisplayY}px`,
@@ -1405,6 +1416,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
   syncNonce,
   activeCell,
   selectedTable,
+  flashingTableId = null,
   revealedIds,
   searchQuery,
   activeSearchMatch,
@@ -1481,6 +1493,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
           syncNonce={syncNonce}
           activeCell={activeCell}
           selectedTable={selectedTable}
+          isFlashing={flashingTableId === table.id}
           revealedIds={revealedIds}
           searchQuery={searchQuery}
           activeSearchMatch={activeSearchMatch}
