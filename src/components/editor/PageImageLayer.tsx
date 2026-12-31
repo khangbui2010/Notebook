@@ -1,18 +1,80 @@
 import {ArrowDownToLine, ArrowUpToLine, Trash2} from 'lucide-react';
 import React, {useEffect, useRef, useState} from 'react';
-import {A5_PAGE_WIDTH_PX, type NotebookPageImage} from '../../types/notebook';
+import {
+  A5_PAGE_HEIGHT_PX,
+  A5_PAGE_WIDTH_PX,
+  type NotebookPageImage,
+} from '../../types/notebook';
 
 type CornerHandle = 'nw' | 'ne' | 'sw' | 'se';
+
+const AUTO_SCROLL_EDGE_PX = 48;
+const AUTO_SCROLL_MAX_SPEED_PX = 18;
+const MIN_IMAGE_SIZE_PX = 36;
 
 interface DragSession {
   mode: 'move' | CornerHandle;
   imageId: string;
-  startClientX: number;
-  startClientY: number;
-  pageW: number;
-  pageH: number;
   initial: NotebookPageImage;
+  lastClientX: number;
+  lastClientY: number;
+  // Normalized page ratios for move
+  grabOffsetX: number;
+  grabOffsetY: number;
+  // Logical page px (620 × 877) for aspect-locked corner resize
   aspectPx: number;
+  anchorRight: boolean;
+  anchorBottom: boolean;
+  anchorX: number;
+  anchorY: number;
+  grabOffsetPxX: number;
+  grabOffsetPxY: number;
+}
+
+function findVerticalScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  let curr = el?.parentElement ?? null;
+  while (curr) {
+    const style = window.getComputedStyle(curr);
+    const overflowY = style.overflowY;
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+      curr.scrollHeight > curr.clientHeight
+    ) {
+      return curr;
+    }
+    curr = curr.parentElement;
+  }
+  return null;
+}
+
+function getEdgeAutoScrollStep(scrollEl: HTMLElement, clientY: number): number {
+  const maxScrollTop = scrollEl.scrollHeight - scrollEl.clientHeight;
+  if (maxScrollTop <= 0) return 0;
+
+  const rect = scrollEl.getBoundingClientRect();
+  if (clientY < rect.top + AUTO_SCROLL_EDGE_PX && scrollEl.scrollTop > 0) {
+    const ratio = Math.min(1, Math.max(0, (rect.top + AUTO_SCROLL_EDGE_PX - clientY) / AUTO_SCROLL_EDGE_PX));
+    return -Math.max(1, Math.ceil(ratio * AUTO_SCROLL_MAX_SPEED_PX));
+  }
+  if (clientY > rect.bottom - AUTO_SCROLL_EDGE_PX && scrollEl.scrollTop < maxScrollTop) {
+    const ratio = Math.min(1, Math.max(0, (clientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) / AUTO_SCROLL_EDGE_PX));
+    return Math.max(1, Math.ceil(ratio * AUTO_SCROLL_MAX_SPEED_PX));
+  }
+  return 0;
+}
+
+function observePageZoomAncestors(
+  el: HTMLElement,
+  onResize: () => void,
+): ResizeObserver | null {
+  if (typeof ResizeObserver === 'undefined') return null;
+  const ro = new ResizeObserver(() => onResize());
+  let curr: HTMLElement | null = el;
+  for (let depth = 0; curr && depth < 5; depth += 1) {
+    ro.observe(curr);
+    curr = curr.parentElement;
+  }
+  return ro;
 }
 
 interface PageImageVisualsProps {
@@ -232,6 +294,7 @@ export function useImageTransformController(
   ) => void,
 ) {
   const sessionRef = useRef<DragSession | null>(null);
+  const cleanupActiveRef = useRef<(() => void) | null>(null);
   const previewRef = useRef<{
     imageId: string;
     x: number;
@@ -251,71 +314,227 @@ export function useImageTransformController(
   onCommitRef.current = onCommit;
 
   useEffect(() => {
-    const handleMove = (event: PointerEvent) => {
+    return () => {
+      cleanupActiveRef.current?.();
+      cleanupActiveRef.current = null;
+      sessionRef.current = null;
+      previewRef.current = null;
+    };
+  }, []);
+
+  const startDrag = (
+    mode: 'move' | CornerHandle,
+    event: React.PointerEvent,
+    img: NotebookPageImage,
+  ) => {
+    if (event.button !== 0) return;
+    const pageEl = pageRef.current;
+    if (!pageEl) return;
+    const startRect = pageEl.getBoundingClientRect();
+    if (startRect.width <= 0 || startRect.height <= 0) return;
+
+    event.preventDefault();
+    cleanupActiveRef.current?.();
+
+    const pointerRatioX = (event.clientX - startRect.left) / startRect.width;
+    const pointerRatioY = (event.clientY - startRect.top) / startRect.height;
+
+    const initLeft = img.x * A5_PAGE_WIDTH_PX;
+    const initTop = img.y * A5_PAGE_HEIGHT_PX;
+    const initW = img.width * A5_PAGE_WIDTH_PX;
+    const initH = img.height * A5_PAGE_HEIGHT_PX;
+    const aspectPx = initW / Math.max(0.001, initH);
+
+    const anchorRight = mode === 'nw' || mode === 'sw';
+    const anchorBottom = mode === 'nw' || mode === 'ne';
+    const anchorX = anchorRight ? initLeft + initW : initLeft;
+    const anchorY = anchorBottom ? initTop + initH : initTop;
+    const cornerX = anchorRight ? initLeft : initLeft + initW;
+    const cornerY = anchorBottom ? initTop : initTop + initH;
+
+    sessionRef.current = {
+      mode,
+      imageId: img.id,
+      initial: img,
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
+      grabOffsetX: pointerRatioX - img.x,
+      grabOffsetY: pointerRatioY - img.y,
+      aspectPx,
+      anchorRight,
+      anchorBottom,
+      anchorX,
+      anchorY,
+      grabOffsetPxX: pointerRatioX * A5_PAGE_WIDTH_PX - cornerX,
+      grabOffsetPxY: pointerRatioY * A5_PAGE_HEIGHT_PX - cornerY,
+    };
+
+    let autoScrollRaf: number | null = null;
+    let wheelRaf: number | null = null;
+    let disposed = false;
+
+    const recompute = () => {
+      if (disposed) return;
       const s = sessionRef.current;
-      if (!s) return;
+      const currentPageEl = pageRef.current;
+      if (!s || !currentPageEl) return;
 
-      const dx = event.clientX - s.startClientX;
-      const dy = event.clientY - s.startClientY;
+      const rect = currentPageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
 
-      const initLeft = s.initial.x * s.pageW;
-      const initTop = s.initial.y * s.pageH;
-      const initW = s.initial.width * s.pageW;
-      const initH = s.initial.height * s.pageH;
+      const pRatioX = (s.lastClientX - rect.left) / rect.width;
+      const pRatioY = (s.lastClientY - rect.top) / rect.height;
 
-      let left = initLeft;
-      let top = initTop;
-      let w = initW;
-      let h = initH;
+      let nextX = s.initial.x;
+      let nextY = s.initial.y;
+      let nextW = s.initial.width;
+      let nextH = s.initial.height;
 
       if (s.mode === 'move') {
-        left = Math.max(0, Math.min(s.pageW - initW, initLeft + dx));
-        top = Math.max(0, Math.min(s.pageH - initH, initTop + dy));
+        nextX = Math.max(0, Math.min(1 - s.initial.width, pRatioX - s.grabOffsetX));
+        nextY = Math.max(0, Math.min(1 - s.initial.height, pRatioY - s.grabOffsetY));
       } else {
-        const aspect = s.aspectPx;
-        const zoomScale = s.pageW / A5_PAGE_WIDTH_PX;
-        const minSizePx = 36 * zoomScale;
-        const minW = aspect >= 1 ? minSizePx * aspect : minSizePx;
+        const pointerPxX = pRatioX * A5_PAGE_WIDTH_PX;
+        const pointerPxY = pRatioY * A5_PAGE_HEIGHT_PX;
+        const targetCornerX = pointerPxX - s.grabOffsetPxX;
+        const targetCornerY = pointerPxY - s.grabOffsetPxY;
 
-        // Anchor the opposite corner cleanly
-        const anchorRight = s.mode === 'nw' || s.mode === 'sw';
-        const anchorBottom = s.mode === 'nw' || s.mode === 'ne';
-        const anchorX = anchorRight ? initLeft + initW : initLeft;
-        const anchorY = anchorBottom ? initTop + initH : initTop;
+        const vx = s.anchorRight ? s.anchorX - targetCornerX : targetCornerX - s.anchorX;
+        const vy = s.anchorBottom ? s.anchorY - targetCornerY : targetCornerY - s.anchorY;
+        const t = (vx * s.aspectPx + vy) / (s.aspectPx * s.aspectPx + 1);
+        const rawW = t * s.aspectPx;
 
-        const rawW = anchorRight ? initW - dx : initW + dx;
-        const maxWByX = anchorRight ? anchorX : s.pageW - anchorX;
-        const maxHByY = anchorBottom ? anchorY : s.pageH - anchorY;
-        const maxWByY = maxHByY * aspect;
+        const minW = s.aspectPx >= 1 ? MIN_IMAGE_SIZE_PX * s.aspectPx : MIN_IMAGE_SIZE_PX;
+        const maxWByX = s.anchorRight ? s.anchorX : A5_PAGE_WIDTH_PX - s.anchorX;
+        const maxHByY = s.anchorBottom ? s.anchorY : A5_PAGE_HEIGHT_PX - s.anchorY;
+        const maxWByY = maxHByY * s.aspectPx;
         const maxAllowedW = Math.max(minW, Math.min(maxWByX, maxWByY));
 
-        w = Math.max(Math.min(minW, maxAllowedW), Math.min(maxAllowedW, rawW));
-        h = w / aspect;
+        const wPx = Math.max(Math.min(minW, maxAllowedW), Math.min(maxAllowedW, rawW));
+        const hPx = wPx / s.aspectPx;
 
-        left = anchorRight ? anchorX - w : anchorX;
-        top = anchorBottom ? anchorY - h : anchorY;
+        let leftPx = s.anchorRight ? s.anchorX - wPx : s.anchorX;
+        let topPx = s.anchorBottom ? s.anchorY - hPx : s.anchorY;
+        leftPx = Math.max(0, Math.min(A5_PAGE_WIDTH_PX - wPx, leftPx));
+        topPx = Math.max(0, Math.min(A5_PAGE_HEIGHT_PX - hPx, topPx));
 
-        // Final safety clamp within exact page bounds
-        left = Math.max(0, Math.min(s.pageW - w, left));
-        top = Math.max(0, Math.min(s.pageH - h, top));
+        nextX = leftPx / A5_PAGE_WIDTH_PX;
+        nextY = topPx / A5_PAGE_HEIGHT_PX;
+        nextW = wPx / A5_PAGE_WIDTH_PX;
+        nextH = hPx / A5_PAGE_HEIGHT_PX;
       }
 
       const next = {
         imageId: s.imageId,
-        x: Number((left / s.pageW).toFixed(5)),
-        y: Number((top / s.pageH).toFixed(5)),
-        width: Number((w / s.pageW).toFixed(5)),
-        height: Number((h / s.pageH).toFixed(5)),
+        x: Number(nextX.toFixed(5)),
+        y: Number(nextY.toFixed(5)),
+        width: Number(nextW.toFixed(5)),
+        height: Number(nextH.toFixed(5)),
       };
       previewRef.current = next;
       setPreviewRect(next);
     };
 
+    const stopAutoScroll = () => {
+      if (autoScrollRaf !== null) {
+        cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
+    };
+
+    const tickAutoScroll = () => {
+      autoScrollRaf = null;
+      if (disposed) return;
+      const s = sessionRef.current;
+      const currentPageEl = pageRef.current;
+      if (!s || !currentPageEl) return;
+
+      const scrollEl = findVerticalScrollContainer(currentPageEl);
+      if (!scrollEl) return;
+
+      const step = getEdgeAutoScrollStep(scrollEl, s.lastClientY);
+      if (step === 0) return;
+
+      const prevTop = scrollEl.scrollTop;
+      scrollEl.scrollTop += step;
+      if (scrollEl.scrollTop !== prevTop) {
+        recompute();
+        autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const ensureAutoScroll = () => {
+      if (disposed || autoScrollRaf !== null) return;
+      const s = sessionRef.current;
+      const currentPageEl = pageRef.current;
+      if (!s || !currentPageEl) return;
+      const scrollEl = findVerticalScrollContainer(currentPageEl);
+      if (!scrollEl) return;
+      if (getEdgeAutoScrollStep(scrollEl, s.lastClientY) !== 0) {
+        autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const scheduleWheelRecompute = () => {
+      if (wheelRaf !== null) return;
+      wheelRaf = requestAnimationFrame(() => {
+        wheelRaf = null;
+        recompute();
+        ensureAutoScroll();
+      });
+    };
+
+    const handleMove = (ev: PointerEvent) => {
+      const s = sessionRef.current;
+      if (!s) return;
+      s.lastClientX = ev.clientX;
+      s.lastClientY = ev.clientY;
+      recompute();
+      ensureAutoScroll();
+    };
+
+    const handleScroll = () => {
+      recompute();
+      ensureAutoScroll();
+    };
+
+    const handleWindowResize = () => {
+      recompute();
+      ensureAutoScroll();
+    };
+
+    const resizeObserver = observePageZoomAncestors(pageEl, () => {
+      recompute();
+      ensureAutoScroll();
+    });
+
+    const detach = () => {
+      if (disposed) return;
+      disposed = true;
+      stopAutoScroll();
+      if (wheelRaf !== null) {
+        cancelAnimationFrame(wheelRaf);
+        wheelRaf = null;
+      }
+      resizeObserver?.disconnect();
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('wheel', scheduleWheelRecompute, true);
+      window.removeEventListener('resize', handleWindowResize);
+      if (cleanupActiveRef.current === detach) {
+        cleanupActiveRef.current = null;
+      }
+    };
+
     const handleUp = () => {
+      recompute();
       const s = sessionRef.current;
       const finalRect = previewRef.current;
       sessionRef.current = null;
       previewRef.current = null;
+      detach();
       setPreviewRect(null);
 
       if (!s || !finalRect) return;
@@ -335,40 +554,13 @@ export function useImageTransformController(
       }
     };
 
+    cleanupActiveRef.current = detach;
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('pointercancel', handleUp);
-    return () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
-    };
-  }, []);
-
-  const startDrag = (
-    mode: 'move' | CornerHandle,
-    event: React.PointerEvent,
-    img: NotebookPageImage,
-  ) => {
-    if (event.button !== 0) return;
-    const pageEl = pageRef.current;
-    if (!pageEl) return;
-    const rect = pageEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    event.preventDefault();
-    const aspectPx = (img.width * rect.width) / Math.max(1, img.height * rect.height);
-
-    sessionRef.current = {
-      mode,
-      imageId: img.id,
-      startClientX: event.clientX,
-      startClientY: event.clientY,
-      pageW: rect.width,
-      pageH: rect.height,
-      initial: img,
-      aspectPx,
-    };
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('wheel', scheduleWheelRecompute, {capture: true, passive: true});
+    window.addEventListener('resize', handleWindowResize);
   };
 
   return {previewRect, startDrag};

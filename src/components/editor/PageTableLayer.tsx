@@ -771,15 +771,191 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     return () => ro.disconnect();
   }, [table.rows, measureRows]);
 
-  const getZoomScale = useCallback(() => {
-    const layerEl = layerRef.current;
-    if (!layerEl) return 1;
-    const rect = layerEl.getBoundingClientRect();
-    return rect.width > 0 ? rect.width / A5_PAGE_WIDTH_PX : 1;
-  }, [layerRef]);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+      cleanupDragRef.current = null;
+    };
+  }, []);
+
+  const attachDragTracking = useCallback(
+    (
+      startClientX: number,
+      startClientY: number,
+      onRecompute: (clientX: number, clientY: number) => void,
+      onFinish: (clientX: number, clientY: number) => void,
+    ) => {
+      const layerEl = layerRef.current;
+      if (!layerEl) return;
+
+      cleanupDragRef.current?.();
+
+      const AUTO_SCROLL_EDGE_PX = 48;
+      const AUTO_SCROLL_MAX_SPEED_PX = 18;
+
+      let lastClientX = startClientX;
+      let lastClientY = startClientY;
+      let autoScrollRaf: number | null = null;
+      let wheelRaf: number | null = null;
+      let disposed = false;
+
+      const findScrollContainer = (el: HTMLElement | null): HTMLElement | null => {
+        let curr = el?.parentElement ?? null;
+        while (curr) {
+          const style = window.getComputedStyle(curr);
+          const overflowY = style.overflowY;
+          if (
+            (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+            curr.scrollHeight > curr.clientHeight
+          ) {
+            return curr;
+          }
+          curr = curr.parentElement;
+        }
+        return null;
+      };
+
+      const getAutoScrollStep = (scrollEl: HTMLElement, clientY: number): number => {
+        const maxScrollTop = scrollEl.scrollHeight - scrollEl.clientHeight;
+        if (maxScrollTop <= 0) return 0;
+
+        const rect = scrollEl.getBoundingClientRect();
+        if (clientY < rect.top + AUTO_SCROLL_EDGE_PX && scrollEl.scrollTop > 0) {
+          const ratio = Math.min(
+            1,
+            Math.max(0, (rect.top + AUTO_SCROLL_EDGE_PX - clientY) / AUTO_SCROLL_EDGE_PX),
+          );
+          return -Math.max(1, Math.ceil(ratio * AUTO_SCROLL_MAX_SPEED_PX));
+        }
+        if (clientY > rect.bottom - AUTO_SCROLL_EDGE_PX && scrollEl.scrollTop < maxScrollTop) {
+          const ratio = Math.min(
+            1,
+            Math.max(0, (clientY - (rect.bottom - AUTO_SCROLL_EDGE_PX)) / AUTO_SCROLL_EDGE_PX),
+          );
+          return Math.max(1, Math.ceil(ratio * AUTO_SCROLL_MAX_SPEED_PX));
+        }
+        return 0;
+      };
+
+      const runRecompute = () => {
+        if (disposed) return;
+        onRecompute(lastClientX, lastClientY);
+      };
+
+      const stopAutoScroll = () => {
+        if (autoScrollRaf !== null) {
+          cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
+      };
+
+      const tickAutoScroll = () => {
+        autoScrollRaf = null;
+        if (disposed) return;
+        const scrollEl = findScrollContainer(layerRef.current);
+        if (!scrollEl) return;
+        const step = getAutoScrollStep(scrollEl, lastClientY);
+        if (step === 0) return;
+
+        const prevTop = scrollEl.scrollTop;
+        scrollEl.scrollTop += step;
+        if (scrollEl.scrollTop !== prevTop) {
+          runRecompute();
+          autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+        }
+      };
+
+      const ensureAutoScroll = () => {
+        if (disposed || autoScrollRaf !== null) return;
+        const scrollEl = findScrollContainer(layerRef.current);
+        if (!scrollEl) return;
+        if (getAutoScrollStep(scrollEl, lastClientY) !== 0) {
+          autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+        }
+      };
+
+      const scheduleWheelRecompute = () => {
+        if (wheelRaf !== null) return;
+        wheelRaf = requestAnimationFrame(() => {
+          wheelRaf = null;
+          runRecompute();
+          ensureAutoScroll();
+        });
+      };
+
+      const handleMove = (ev: PointerEvent) => {
+        lastClientX = ev.clientX;
+        lastClientY = ev.clientY;
+        runRecompute();
+        ensureAutoScroll();
+      };
+
+      const handleScrollOrResize = () => {
+        runRecompute();
+        ensureAutoScroll();
+      };
+
+      let resizeObserver: ResizeObserver | null = null;
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => {
+          runRecompute();
+          ensureAutoScroll();
+        });
+        let curr: HTMLElement | null = layerEl;
+        for (let depth = 0; curr && depth < 6; depth += 1) {
+          resizeObserver.observe(curr);
+          curr = curr.parentElement;
+        }
+      }
+
+      const detach = () => {
+        if (disposed) return;
+        disposed = true;
+        stopAutoScroll();
+        if (wheelRaf !== null) {
+          cancelAnimationFrame(wheelRaf);
+          wheelRaf = null;
+        }
+        resizeObserver?.disconnect();
+        window.removeEventListener('pointermove', handleMove);
+        window.removeEventListener('pointerup', handleUp);
+        window.removeEventListener('pointercancel', handleUp);
+        window.removeEventListener('scroll', handleScrollOrResize, true);
+        window.removeEventListener('wheel', scheduleWheelRecompute, true);
+        window.removeEventListener('resize', handleScrollOrResize);
+        if (cleanupDragRef.current === detach) {
+          cleanupDragRef.current = null;
+        }
+      };
+
+      const handleUp = () => {
+        runRecompute();
+        const finalX = lastClientX;
+        const finalY = lastClientY;
+        detach();
+        onFinish(finalX, finalY);
+      };
+
+      cleanupDragRef.current = detach;
+      window.addEventListener('pointermove', handleMove);
+      window.addEventListener('pointerup', handleUp);
+      window.addEventListener('pointercancel', handleUp);
+      window.addEventListener('scroll', handleScrollOrResize, true);
+      window.addEventListener('wheel', scheduleWheelRecompute, {capture: true, passive: true});
+      window.addEventListener('resize', handleScrollOrResize);
+    },
+    [layerRef],
+  );
 
   const startMoveTable = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0) return;
+    const layerEl = layerRef.current;
+    if (!layerEl) return;
+    const startRect = layerEl.getBoundingClientRect();
+    if (startRect.width <= 0 || startRect.height <= 0) return;
+
     e.preventDefault();
     e.stopPropagation();
 
@@ -790,7 +966,13 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     const colWidths = [...table.colWidths];
     const tblW = colWidths.reduce((s, w) => s + w, 0);
     const tblH = totalTableHeight;
-    const scale = getZoomScale();
+
+    const startLogicalX =
+      ((startClientX - startRect.left) / startRect.width) * A5_PAGE_WIDTH_PX;
+    const startLogicalY =
+      ((startClientY - startRect.top) / startRect.height) * A5_CONTENT_HEIGHT_PX;
+    const grabOffsetX = startLogicalX - startX;
+    const grabOffsetY = startLogicalY - startY;
 
     const maxX = Math.max(
       TABLE_SIDE_PAD_PX,
@@ -805,47 +987,65 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     // Clicking the handle immediately selects the table frame so Delete works if user releases without dragging
     onSelectTable({pageId, tableId: table.id});
 
-    const handleMove = (ev: PointerEvent) => {
-      const rawDx = ev.clientX - startClientX;
-      const rawDy = ev.clientY - startClientY;
-      if (Math.hypot(rawDx, rawDy) > 3) didMove = true;
-      const dx = rawDx / scale;
-      const dy = rawDy / scale;
-      lastX = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(startX + dx)));
-      lastY = Math.max(0, Math.min(maxY, Math.round(startY + dy)));
-      setDragPreview({x: lastX, y: lastY, colWidths});
-    };
+    attachDragTracking(
+      startClientX,
+      startClientY,
+      (clientX, clientY) => {
+        const currentLayerEl = layerRef.current;
+        if (!currentLayerEl) return;
+        const rect = currentLayerEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
 
-    const handleUp = () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
-      setDragPreview(null);
+        const logicalX = ((clientX - rect.left) / rect.width) * A5_PAGE_WIDTH_PX;
+        const logicalY = ((clientY - rect.top) / rect.height) * A5_CONTENT_HEIGHT_PX;
+        const nextX = Math.max(
+          TABLE_SIDE_PAD_PX,
+          Math.min(maxX, Math.round(logicalX - grabOffsetX)),
+        );
+        const nextY = Math.max(
+          0,
+          Math.min(maxY, Math.round(logicalY - grabOffsetY)),
+        );
 
-      if (!didMove) return;
+        if (
+          Math.hypot(clientX - startClientX, clientY - startClientY) > 3 ||
+          Math.abs(nextX - startX) > 1 ||
+          Math.abs(nextY - startY) > 1
+        ) {
+          didMove = true;
+        }
 
-      const snappedMaxY = Math.max(
-        0,
-        Math.floor((A5_CONTENT_HEIGHT_PX - tblH) / A5_LINE_HEIGHT_PX) *
-          A5_LINE_HEIGHT_PX,
-      );
-      const snappedY = Math.max(
-        0,
-        Math.min(
-          snappedMaxY,
-          Math.round(lastY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
-        ),
-      );
-      onUpdateTableGeometry(pageId, table.id, {
-        x: lastX,
-        y: snappedY,
-        colWidths,
-      });
-    };
+        if (nextX !== lastX || nextY !== lastY) {
+          lastX = nextX;
+          lastY = nextY;
+          setDragPreview({x: lastX, y: lastY, colWidths});
+        }
+      },
+      () => {
+        setDragPreview(null);
+        if (!didMove) return;
 
-    window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
+        const snappedMaxY = Math.max(
+          0,
+          Math.floor((A5_CONTENT_HEIGHT_PX - tblH) / A5_LINE_HEIGHT_PX) *
+            A5_LINE_HEIGHT_PX,
+        );
+        const snappedY = Math.max(
+          0,
+          Math.min(
+            snappedMaxY,
+            Math.round(lastY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
+          ),
+        );
+        if (lastX === startX && snappedY === startY) return;
+
+        onUpdateTableGeometry(pageId, table.id, {
+          x: lastX,
+          y: snappedY,
+          colWidths,
+        });
+      },
+    );
   };
 
   const startResizeColumn = (
@@ -853,12 +1053,17 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     colIndex: number,
   ) => {
     if (e.button !== 0) return;
+    const layerEl = layerRef.current;
+    if (!layerEl) return;
+    const startRect = layerEl.getBoundingClientRect();
+    if (startRect.width <= 0 || startRect.height <= 0) return;
+
     e.preventDefault();
     e.stopPropagation();
 
-    const startClientX = e.clientX;
     const baseColWidths = [...table.colWidths];
-    const startW = baseColWidths[colIndex];
+    const tableX = table.x;
+    const tableY = clampedDisplayY;
     const otherColsW = baseColWidths.reduce(
       (sum, w, i) => (i === colIndex ? sum : sum + w),
       0,
@@ -867,39 +1072,51 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
       TABLE_MIN_COL_WIDTH_PX,
       Math.min(
         TABLE_MAX_WIDTH_PX - otherColsW,
-        A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - table.x - otherColsW,
+        A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - tableX - otherColsW,
       ),
     );
-    const scale = getZoomScale();
+    let colLeftLogicalX = tableX;
+    for (let i = 0; i < colIndex; i += 1) {
+      colLeftLogicalX += baseColWidths[i];
+    }
+    const colRightLogicalX = colLeftLogicalX + baseColWidths[colIndex];
+    const startLogicalX =
+      ((e.clientX - startRect.left) / startRect.width) * A5_PAGE_WIDTH_PX;
+    const grabOffsetX = startLogicalX - colRightLogicalX;
+
     let latestWidths = baseColWidths;
 
-    const handleMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startClientX) / scale;
-      const nextW = Math.max(
-        TABLE_MIN_COL_WIDTH_PX,
-        Math.min(maxColW, Math.round(startW + dx)),
-      );
-      latestWidths = baseColWidths.map((w, i) => (i === colIndex ? nextW : w));
-      setDragPreview({x: table.x, y: clampedDisplayY, colWidths: latestWidths});
-    };
+    attachDragTracking(
+      e.clientX,
+      e.clientY,
+      (clientX) => {
+        const currentLayerEl = layerRef.current;
+        if (!currentLayerEl) return;
+        const rect = currentLayerEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
 
-    const handleUp = () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
-      setDragPreview(null);
-      if (latestWidths.some((w, i) => w !== baseColWidths[i])) {
-        onUpdateTableGeometry(pageId, table.id, {
-          x: table.x,
-          y: clampedDisplayY,
-          colWidths: latestWidths,
-        });
-      }
-    };
+        const logicalX = ((clientX - rect.left) / rect.width) * A5_PAGE_WIDTH_PX;
+        const targetRight = logicalX - grabOffsetX;
+        const nextW = Math.max(
+          TABLE_MIN_COL_WIDTH_PX,
+          Math.min(maxColW, Math.round(targetRight - colLeftLogicalX)),
+        );
+        if (nextW === latestWidths[colIndex]) return;
 
-    window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
+        latestWidths = baseColWidths.map((w, i) => (i === colIndex ? nextW : w));
+        setDragPreview({x: tableX, y: tableY, colWidths: latestWidths});
+      },
+      () => {
+        setDragPreview(null);
+        if (latestWidths.some((w, i) => w !== baseColWidths[i])) {
+          onUpdateTableGeometry(pageId, table.id, {
+            x: tableX,
+            y: tableY,
+            colWidths: latestWidths,
+          });
+        }
+      },
+    );
   };
 
   const handleCellTab = (rowIndex: number, colIndex: number): boolean => {

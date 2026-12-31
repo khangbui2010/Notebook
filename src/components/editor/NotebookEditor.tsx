@@ -1,3 +1,5 @@
+import type {Mark, Node as ProseMirrorNode} from '@tiptap/pm/model';
+import {TextSelection} from '@tiptap/pm/state';
 import {EditorContent, useEditor, type Editor, type JSONContent} from '@tiptap/react';
 import {Bookmark} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
@@ -6,6 +8,7 @@ import {createNotebookExtensions} from '../../editor/extensions';
 import type {MathEditEventDetail} from '../../editor/extensions/math';
 import {
   deserializePresetMarks,
+  filterPresetMarks,
   presetMarksPluginKey,
   serializePresetMarks,
   type PresetMarkJson,
@@ -238,6 +241,57 @@ function hasTextAtPoint(clientX: number, clientY: number): boolean {
   );
 }
 
+const PROVISIONAL_BLANK_LINES_META = 'ntbProvisionalBlankLines';
+
+interface ProvisionalBlankLinesState {
+  preDoc: ProseMirrorNode;
+  insertedDoc: ProseMirrorNode;
+  insertedFrom: number;
+  targetPos: number;
+}
+
+interface PointerDownBlankCandidate {
+  targetLineIndex: number;
+  preMarks: PresetMarkJson[];
+}
+
+function measureContentMetricsInLinedArea(
+  linedAreaEl: HTMLElement,
+  proseMirrorEl: HTMLElement,
+): {scaleY: number; flowHeightPx: number; visualBottomPx: number; usedLines: number} {
+  const linedRect = linedAreaEl.getBoundingClientRect();
+  const scaleY = linedRect.height > 0 ? linedRect.height / A5_CONTENT_HEIGHT_PX : 1;
+
+  let flowHeightPx = 0;
+  let visualBottomPx = 0;
+
+  for (const child of Array.from(proseMirrorEl.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    const style = window.getComputedStyle(child);
+    const mt = Number.parseFloat(style.marginTop) || 0;
+    const mb = Number.parseFloat(style.marginBottom) || 0;
+    flowHeightPx += child.offsetHeight + mt + mb;
+    const childBottom = (child.getBoundingClientRect().bottom - linedRect.top) / scaleY;
+    if (childBottom > visualBottomPx) visualBottomPx = childBottom;
+  }
+
+  const usedLines = Math.max(
+    1,
+    Math.ceil((flowHeightPx - 1) / A5_LINE_HEIGHT_PX),
+  );
+
+  return {scaleY, flowHeightPx, visualBottomPx, usedLines};
+}
+
+function isInteractiveEditorTarget(target: HTMLElement | null): boolean {
+  if (!target) return false;
+  return Boolean(
+    target.closest(
+      '.ntb-redaction, .ntb-math-inline, .ntb-math-block, .ntb-code-block-outer, pre, button, input, select, textarea, a',
+    ),
+  );
+}
+
 export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   page,
   pageIndex,
@@ -294,8 +348,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
 
   const pageRef = useRef<HTMLElement | null>(null);
+  const linedAreaRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const pointerDownPosRef = useRef<{x: number; y: number} | null>(null);
+  const isPointerDownInEditorRef = useRef(false);
+  const selectedBelowImageOnDownRef = useRef(false);
+  const pointerDownBlankCandidateRef = useRef<PointerDownBlankCandidate | null>(null);
+  const provisionalRef = useRef<ProvisionalBlankLinesState | null>(null);
   const pendingImeUpdateRef = useRef(false);
   const isPastingRef = useRef(false);
   const isCheckingOverflowRef = useRef(false);
@@ -439,6 +498,43 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     [pageIndex],
   );
 
+  const revertProvisionalBlankLines = useCallback(
+    (ed: Editor, nextCursorPos?: number, clearPresetOnText = true) => {
+      const prov = provisionalRef.current;
+      if (!prov || ed.isDestroyed || ed.view.composing) return;
+      provisionalRef.current = null;
+
+      // Only revert if user never altered the provisional doc
+      if (!ed.state.doc.eq(prov.insertedDoc)) return;
+
+      const currentMarks =
+        ed.state.selection.empty && ed.state.storedMarks !== null
+          ? filterPresetMarks(ed.state.storedMarks)
+          : null;
+
+      const tr = ed.state.tr;
+      tr.replaceWith(0, tr.doc.content.size, prov.preDoc.content);
+
+      const maxPos = Math.max(1, tr.doc.content.size - 1);
+      const rawPos = nextCursorPos !== undefined ? nextCursorPos : maxPos;
+      const safePos = Math.max(1, Math.min(maxPos, rawPos));
+      tr.setSelection(TextSelection.create(tr.doc, safePos));
+
+      const landingEmpty = tr.selection.$from.parent.content.size === 0;
+      if (landingEmpty && currentMarks !== null) {
+        tr.setStoredMarks(currentMarks);
+        tr.setMeta(presetMarksPluginKey, {action: 'sync'});
+      } else if (!landingEmpty && clearPresetOnText) {
+        tr.setMeta(presetMarksPluginKey, {action: 'clear'});
+        latestPropsRef.current.presetMarksRef.current = null;
+      }
+
+      tr.setMeta(PROVISIONAL_BLANK_LINES_META, 'revert');
+      ed.view.dispatch(tr);
+    },
+    [],
+  );
+
   const editor = useEditor({
     extensions,
     content: page.content ?? createEmptyContent(),
@@ -474,10 +570,41 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       }
       currentProps.onSelectionTick();
     },
-    onUpdate: ({editor: ed}) => {
+    onBlur: ({editor: ed, event}) => {
+      const prov = provisionalRef.current;
+      if (!prov) return;
+
+      const related = event.relatedTarget as HTMLElement | null;
+      const isRibbonControl =
+        Boolean(related) &&
+        ((Boolean(related!.closest('header')) && !pageRef.current?.contains(related)) ||
+          Boolean(related!.closest('[role="dialog"]')));
+      if (isRibbonControl) return;
+
+      queueMicrotask(() => {
+        if (ed.isDestroyed || ed.view.composing || ed.isFocused) return;
+        if (provisionalRef.current !== prov) return;
+        revertProvisionalBlankLines(ed);
+      });
+    },
+    onUpdate: ({editor: ed, transaction}) => {
+      const provMeta = transaction.getMeta(PROVISIONAL_BLANK_LINES_META);
+      if (provMeta === 'insert' || provMeta === 'revert') {
+        return;
+      }
+
       if (ed.view.composing) {
         pendingImeUpdateRef.current = true;
         return;
+      }
+
+      const prov = provisionalRef.current;
+      if (prov) {
+        if (ed.state.doc.eq(prov.insertedDoc)) {
+          return;
+        }
+        // User actually typed / edited on the provisional blank line: commit so Ctrl+Z undoes lines + text together
+        provisionalRef.current = null;
       }
 
       const didOverflow = checkAndHandleOverflow(ed);
@@ -497,6 +624,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onTransaction: ({editor: ed, transaction}) => {
       if (ed.view.composing) return;
       const currentProps = latestPropsRef.current;
+      const provMeta = transaction.getMeta(PROVISIONAL_BLANK_LINES_META);
 
       if (transaction.storedMarksSet && ed.state.selection.empty) {
         currentProps.presetMarksRef.current =
@@ -504,6 +632,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
             ? serializePresetMarks(ed.state.storedMarks)
             : null;
       } else if (
+        !provMeta &&
+        !pointerDownBlankCandidateRef.current &&
         !transaction.docChanged &&
         transaction.selectionSet &&
         !transaction.storedMarksSet &&
@@ -512,6 +642,25 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       ) {
         // Clicking into existing text clears the cross-page preset override
         currentProps.presetMarksRef.current = null;
+      }
+
+      // If cursor moved away from provisional blank lines via keyboard/focus (not mid mouse-drag), revert them cleanly
+      const prov = provisionalRef.current;
+      if (
+        prov &&
+        !provMeta &&
+        !isPointerDownInEditorRef.current &&
+        !transaction.docChanged &&
+        transaction.selectionSet &&
+        (!ed.state.selection.empty || ed.state.selection.from !== prov.targetPos)
+      ) {
+        const nextPos = ed.state.selection.from;
+        queueMicrotask(() => {
+          if (ed.isDestroyed || ed.view.composing || isPointerDownInEditorRef.current) return;
+          if (provisionalRef.current !== prov) return;
+          if (ed.state.selection.empty && ed.state.selection.from === prov.targetPos) return;
+          revertProvisionalBlankLines(ed, nextPos);
+        });
       }
 
       if (
@@ -558,6 +707,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         if (editor.isDestroyed) return;
         if (pendingImeUpdateRef.current) {
           pendingImeUpdateRef.current = false;
+          const prov = provisionalRef.current;
+          if (prov) {
+            if (editor.state.doc.eq(prov.insertedDoc)) {
+              latestPropsRef.current.onSelectionTick();
+              return;
+            }
+            provisionalRef.current = null;
+          }
           const didOverflow = checkAndHandleOverflow(editor);
           if (!didOverflow) {
             const currentProps = latestPropsRef.current;
@@ -571,7 +728,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         latestPropsRef.current.onSelectionTick();
       }, 0);
     };
+    const handleWindowPointerUp = () => {
+      isPointerDownInEditorRef.current = false;
+      window.setTimeout(() => {
+        if (!isPointerDownInEditorRef.current) {
+          pointerDownBlankCandidateRef.current = null;
+        }
+      }, 0);
+    };
     dom.addEventListener('compositionend', handleCompositionEnd);
+    window.addEventListener('pointerup', handleWindowPointerUp);
+    window.addEventListener('pointercancel', handleWindowPointerUp);
     const handleEditMathEvent = (event: Event) => {
       const custom = event as CustomEvent<MathEditEventDetail>;
       if (!custom.detail) return;
@@ -582,6 +749,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     dom.addEventListener('ntb-edit-math', handleEditMathEvent);
     return () => {
       dom.removeEventListener('compositionend', handleCompositionEnd);
+      window.removeEventListener('pointerup', handleWindowPointerUp);
+      window.removeEventListener('pointercancel', handleWindowPointerUp);
       dom.removeEventListener('ntb-edit-math', handleEditMathEvent);
     };
   }, [editor, checkAndHandleOverflow]);
@@ -594,6 +763,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
     lastPageIdRef.current = page.id;
     lastSyncNonceRef.current = syncNonce;
+    provisionalRef.current = null;
+    pointerDownBlankCandidateRef.current = null;
 
     if (editor.view.composing) return;
     const prevSel = editor.state.selection;
@@ -680,6 +851,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   const handlePointerDown = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
       pointerDownPosRef.current = {x: event.clientX, y: event.clientY};
+      isPointerDownInEditorRef.current = true;
+      selectedBelowImageOnDownRef.current = false;
+      pointerDownBlankCandidateRef.current = null;
 
       // Allow selecting a below-text image by clicking an empty spot inside its bounds
       const pageEl = pageRef.current;
@@ -700,9 +874,57 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
                 ry <= img.y + img.height,
             );
           if (belowHit && !hasTextAtPoint(event.clientX, event.clientY)) {
+            selectedBelowImageOnDownRef.current = true;
+            isPointerDownInEditorRef.current = false;
             onSelectImage(page.id, belowHit.id);
             event.preventDefault();
             return;
+          }
+        }
+      }
+
+      // Snapshot active ribbon formatting before ProseMirror snaps a blank-line click into existing text
+      if (
+        event.button === 0 &&
+        editor &&
+        !editor.isDestroyed &&
+        !editor.view.composing &&
+        linedAreaRef.current &&
+        !isInteractiveEditorTarget(event.target as HTMLElement | null)
+      ) {
+        const linedEl = linedAreaRef.current;
+        const linedRect = linedEl.getBoundingClientRect();
+        if (linedRect.height > 0) {
+          const scaleY = linedRect.height / A5_CONTENT_HEIGHT_PX;
+          const clickY = (event.clientY - linedRect.top) / scaleY;
+          const targetLineIndex = Math.max(
+            0,
+            Math.min(A5_LINES_PER_PAGE - 1, Math.floor(clickY / A5_LINE_HEIGHT_PX)),
+          );
+
+          // Measure against preDoc when a provisional blank-line block is currently showing
+          const prov = provisionalRef.current;
+          const {flowHeightPx, visualBottomPx} = measureContentMetricsInLinedArea(
+            linedEl,
+            editor.view.dom as HTMLElement,
+          );
+          const safeThreshold = prov
+            ? 0 // Re-evaluated precisely after reverting provisional lines in handleEditorClick
+            : Math.max(flowHeightPx, visualBottomPx);
+
+          if (clickY >= safeThreshold && !hasTextAtPoint(event.clientX, event.clientY)) {
+            const savedPreset = latestPropsRef.current.presetMarksRef.current;
+            const activeMarks: readonly Mark[] =
+              savedPreset !== null
+                ? deserializePresetMarks(savedPreset, editor.schema)
+                : editor.state.selection.empty && editor.state.storedMarks !== null
+                  ? filterPresetMarks(editor.state.storedMarks)
+                  : filterPresetMarks(editor.state.selection.$from.marks());
+
+            pointerDownBlankCandidateRef.current = {
+              targetLineIndex,
+              preMarks: serializePresetMarks(activeMarks),
+            };
           }
         }
       }
@@ -718,6 +940,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       }
     },
     [
+      editor,
       page.id,
       pageImages,
       selectedImageId,
@@ -735,6 +958,15 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       const start = pointerDownPosRef.current;
       pointerDownPosRef.current = null;
+      const blankCandidate = pointerDownBlankCandidateRef.current;
+      pointerDownBlankCandidateRef.current = null;
+      isPointerDownInEditorRef.current = false;
+
+      if (selectedBelowImageOnDownRef.current) {
+        selectedBelowImageOnDownRef.current = false;
+        return;
+      }
+
       if (start) {
         const dist = Math.hypot(event.clientX - start.x, event.clientY - start.y);
         if (dist > 5) return;
@@ -745,12 +977,106 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       const target = event.target as HTMLElement | null;
       const redactionEl = target?.closest('.ntb-redaction') as HTMLElement | null;
-      if (!redactionEl) return;
+      if (redactionEl) {
+        const id = redactionEl.getAttribute('data-redaction-id');
+        if (id) onToggleRedactionId(id);
+        return;
+      }
 
-      const id = redactionEl.getAttribute('data-redaction-id');
-      if (id) onToggleRedactionId(id);
+      if (
+        !editor ||
+        editor.isDestroyed ||
+        editor.view.composing ||
+        !linedAreaRef.current ||
+        isInteractiveEditorTarget(target)
+      ) {
+        return;
+      }
+
+      // If previous provisional blank lines are active, revert them cleanly before measuring the new click
+      const existingProv = provisionalRef.current;
+      if (existingProv) {
+        // Compute clicked position in the current DOM first so clicks into existing text land accurately
+        const clickCoords = editor.view.posAtCoords({
+          left: event.clientX,
+          top: event.clientY,
+        });
+        revertProvisionalBlankLines(editor, clickCoords?.pos, true);
+      }
+
+      const linedEl = linedAreaRef.current;
+      const proseMirrorEl = editor.view.dom as HTMLElement;
+      const {scaleY, flowHeightPx, visualBottomPx, usedLines} =
+        measureContentMetricsInLinedArea(linedEl, proseMirrorEl);
+      const linedRect = linedEl.getBoundingClientRect();
+      const clickY = (event.clientY - linedRect.top) / scaleY;
+      const safeThreshold = Math.max(flowHeightPx, visualBottomPx);
+
+      if (clickY < safeThreshold || hasTextAtPoint(event.clientX, event.clientY)) {
+        return;
+      }
+
+      const targetLineIndex = Math.max(
+        0,
+        Math.min(A5_LINES_PER_PAGE - 1, Math.floor(clickY / A5_LINE_HEIGHT_PX)),
+      );
+      const maxInsertable = Math.max(0, A5_LINES_PER_PAGE - usedLines);
+      let insertCount = Math.min(maxInsertable, targetLineIndex - usedLines + 1);
+
+      // Final height guard so inserting blank lines never overflows past line 30 (810px)
+      while (
+        insertCount > 0 &&
+        flowHeightPx + insertCount * A5_LINE_HEIGHT_PX > A5_CONTENT_HEIGHT_PX + 1
+      ) {
+        insertCount -= 1;
+      }
+
+      if (insertCount <= 0) return;
+
+      const paragraphType = editor.schema.nodes.paragraph;
+      if (!paragraphType) return;
+
+      const preDoc = editor.state.doc;
+      const insertPos = preDoc.content.size;
+      const blankNodes: ProseMirrorNode[] = [];
+      for (let i = 0; i < insertCount; i += 1) {
+        blankNodes.push(paragraphType.create({indent: 0}));
+      }
+
+      const activeMarks: readonly Mark[] = blankCandidate
+        ? deserializePresetMarks(blankCandidate.preMarks, editor.schema)
+        : latestPropsRef.current.presetMarksRef.current !== null
+          ? deserializePresetMarks(
+              latestPropsRef.current.presetMarksRef.current,
+              editor.schema,
+            )
+          : editor.state.selection.empty && editor.state.storedMarks !== null
+            ? filterPresetMarks(editor.state.storedMarks)
+            : filterPresetMarks(editor.state.selection.$from.marks());
+
+      const tr = editor.state.tr;
+      tr.insert(insertPos, blankNodes);
+      const targetPos = Math.max(1, tr.doc.content.size - 1);
+      tr.setSelection(TextSelection.create(tr.doc, targetPos));
+      tr.setStoredMarks(activeMarks);
+      tr.setMeta(presetMarksPluginKey, {action: 'sync'});
+      tr.setMeta(PROVISIONAL_BLANK_LINES_META, 'insert');
+
+      latestPropsRef.current.presetMarksRef.current =
+        activeMarks.length > 0 ? serializePresetMarks(activeMarks) : null;
+
+      provisionalRef.current = {
+        preDoc,
+        insertedDoc: tr.doc,
+        insertedFrom: insertPos,
+        targetPos,
+      };
+
+      editor.view.dispatch(tr);
+      editor.view.focus();
+      latestPropsRef.current.onSelectionTick();
     },
-    [editor, onActivate, pageIndex, onToggleRedactionId],
+    [editor, onActivate, pageIndex, onToggleRedactionId, revertProvisionalBlankLines],
   );
 
   // Drag & drop image files onto the A5 page
@@ -961,6 +1287,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       {/* Fixed 30-line writing surface (810px) */}
       <div
+        ref={linedAreaRef}
         className="notebook-lined-area shrink-0"
         onMouseDown={handlePointerDown}
         onClick={handleEditorClick}
