@@ -31,6 +31,7 @@ import {
   createWeightDefId,
   getItemWeight,
   getNetworkWeightDefs,
+  layoutNodesForce,
   layoutNodesInCircle,
   nextNodeLabel,
   parseNetworkFromText,
@@ -45,8 +46,12 @@ import {
   type GraphHoverPoint,
   type NetworkLabelDragContext,
 } from '../editor/GraphSvg';
+import {
+  MathFormulaField,
+  MathSnippetBar,
+  useMathVirtualKeyboard,
+} from '../common/MathFormulaField';
 import {NetworkInspectorPanel, NetworkTablePanel} from './GraphNetworkPanels';
-import {MathFunctionInput} from './MathFunctionInput';
 
 export type GraphEditorDraft = Pick<
   NotebookPageGraph,
@@ -87,65 +92,6 @@ const FUNCTION_PRESETS: Array<{label: string; expr: string; latex: string}> = [
   {label: 'ln(x)', expr: 'ln(x)', latex: '\\ln\\left(x\\right)'},
 ];
 
-const GRAPH_KEYBOARD_LAYOUT = {
-  label: 'Hàm số',
-  tooltip: 'Bàn phím nhập hàm số',
-  rows: [
-    [
-      {latex: 'x', label: '<i>x</i>'},
-      {latex: '\\frac{#@}{#?}', label: '<sup>a</sup>⁄<sub>b</sub>'},
-      {latex: '#@^{2}', label: 'x²'},
-      {latex: '#@^{#?}', label: 'xⁿ'},
-      {latex: '\\sqrt{#@}', label: '√'},
-      {latex: '\\left|#@\\right|', label: '|x|'},
-      {latex: '(', label: '('},
-      {latex: ')', label: ')'},
-      '7',
-      '8',
-      '9',
-      {latex: '\\div', label: '÷'},
-    ],
-    [
-      {latex: '\\sin\\left(#@\\right)', label: 'sin'},
-      {latex: '\\cos\\left(#@\\right)', label: 'cos'},
-      {latex: '\\tan\\left(#@\\right)', label: 'tan'},
-      {latex: '\\cot\\left(#@\\right)', label: 'cot'},
-      {latex: '\\log\\left(#@\\right)', label: 'log'},
-      {latex: '\\ln\\left(#@\\right)', label: 'ln'},
-      {latex: '\\pi', label: 'π'},
-      {latex: 'e', label: '<i>e</i>'},
-      '4',
-      '5',
-      '6',
-      {latex: '\\times', label: '×'},
-    ],
-    [
-      {latex: '\\sqrt[3]{#@}', label: '∛'},
-      {latex: '\\arcsin\\left(#@\\right)', label: 'asin'},
-      {latex: '\\arccos\\left(#@\\right)', label: 'acos'},
-      {latex: '\\arctan\\left(#@\\right)', label: 'atan'},
-      {latex: '\\exp\\left(#@\\right)', label: 'exp'},
-      {latex: '\\log_{#?}\\left(#@\\right)', label: 'log<sub>a</sub>'},
-      {class: 'action', label: '←', command: ['performWithFeedback', 'moveToPreviousChar']},
-      {class: 'action', label: '→', command: ['performWithFeedback', 'moveToNextChar']},
-      '1',
-      '2',
-      '3',
-      '-',
-    ],
-    [
-      {class: 'separator w5'},
-      {class: 'separator w5'},
-      {class: 'separator w5'},
-      {class: 'separator w5'},
-      {class: 'action', label: '⌫', command: ['performWithFeedback', 'deleteBackward'], width: 2 as const},
-      '0',
-      '.',
-      '+',
-    ],
-  ],
-};
-
 type NetworkTool = 'select' | 'addNode' | 'addEdge' | 'delete';
 type NetworkTab = 'visual' | 'text' | 'table';
 
@@ -153,6 +99,7 @@ interface InlineNetworkEdit {
   kind: 'node' | 'edge';
   id: string;
   value: string;
+  labelValue?: string;
   xRatio: number;
   yRatio: number;
 }
@@ -185,7 +132,9 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
 
   // Function plot state
   const [hoverPoint, setHoverPoint] = useState<GraphHoverPoint | null>(null);
-  const [vkVisible, setVkVisible] = useState(false);
+  const {vkVisible, toggleVirtualKeyboard} = useMathVirtualKeyboard(
+    open && mode === 'function',
+  );
   const [boundsText, setBoundsText] = useState({
     xMin: '-8',
     xMax: '8',
@@ -317,35 +266,6 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     setInlineEdit((cur) => (cur?.kind === 'edge' && cur.id === edgeId ? null : cur));
   }, []);
 
-  // Configure MathLive virtual keyboard layout for function plotting while modal is open
-  useEffect(() => {
-    if (!open || mode !== 'function') {
-      if (typeof window !== 'undefined' && window.mathVirtualKeyboard?.visible) {
-        window.mathVirtualKeyboard.hide();
-      }
-      setVkVisible(false);
-      return;
-    }
-
-    const vk = window.mathVirtualKeyboard;
-    if (!vk) return;
-    const prevLayouts = vk.layouts;
-    vk.layouts = [GRAPH_KEYBOARD_LAYOUT, 'numeric', 'symbols', 'alphabetic'];
-    setVkVisible(Boolean(vk.visible));
-
-    const handleToggle = () => {
-      setVkVisible(Boolean(vk.visible));
-    };
-    vk.addEventListener('virtual-keyboard-toggle', handleToggle);
-
-    return () => {
-      vk.removeEventListener('virtual-keyboard-toggle', handleToggle);
-      vk.layouts = prevLayouts;
-      if (vk.visible) vk.hide();
-      setVkVisible(false);
-    };
-  }, [open, mode]);
-
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -413,6 +333,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
             latex: rawLatex,
             convertedExpr: '',
             compiled: {evaluate: null, error: null},
+            unplottableMessage: null as string | null,
           };
         }
         const conv = latexToMathExpression(trimmedLatex);
@@ -422,6 +343,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
             latex: rawLatex,
             convertedExpr: '',
             compiled: {evaluate: null, error: conv.error},
+            unplottableMessage: null as string | null,
           };
         }
         if (!conv.expr) {
@@ -430,17 +352,41 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
             latex: rawLatex,
             convertedExpr: '',
             compiled: {evaluate: null, error: null},
+            unplottableMessage: null as string | null,
           };
         }
         const compiled = compileMathExpression(conv.expr);
+        let unplottableMessage: string | null = null;
+        if (compiled.evaluate && !compiled.error) {
+          const sampleCount = 120;
+          const span = Math.max(1e-6, plot.xMax - plot.xMin);
+          let hasFinite = false;
+          for (let i = 0; i <= sampleCount; i += 1) {
+            const x = plot.xMin + (i / sampleCount) * span;
+            try {
+              const y = compiled.evaluate(x);
+              if (Number.isFinite(y)) {
+                hasFinite = true;
+                break;
+              }
+            } catch {
+              // ignore sample errors
+            }
+          }
+          if (!hasFinite) {
+            unplottableMessage =
+              'Không vẽ được trong khoảng x hiện tại (không có giá trị thực).';
+          }
+        }
         return {
           ...f,
           latex: rawLatex,
           convertedExpr: conv.expr,
           compiled,
+          unplottableMessage,
         };
       }),
-    [plot.functions],
+    [plot.functions, plot.xMin, plot.xMax],
   );
 
   // Sync plot bounds helper
@@ -564,6 +510,20 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     });
   };
 
+  const handleSetEdgeLabel = (edgeId: string, label: string) => {
+    isEditingTextRef.current = false;
+    setNetwork((prev) => ({
+      ...prev,
+      edges: prev.edges.map((ed) => {
+        if (ed.id !== edgeId) return ed;
+        if (label) return {...ed, label: label.slice(0, 32)};
+        const copy = {...ed};
+        delete copy.label;
+        return copy;
+      }),
+    }));
+  };
+
   const handleAddWeightDef = () => {
     isEditingTextRef.current = false;
     setNetwork((prev) => {
@@ -651,8 +611,9 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
       return;
     }
 
-    // Edge inline edit: space or "/" separated values mapping to weightDefs
+    // Edge inline edit: optional label + space or "/" separated values mapping to weightDefs
     isEditingTextRef.current = false;
+    const cleanLabel = (inlineEdit.labelValue ?? '').trim().slice(0, 32);
     const tokens = raw ? raw.split(/[\s/]+/).filter(Boolean).slice(0, 12) : [];
     setNetwork((prev) => {
       const nextDefs = getNetworkWeightDefs(prev).map((d) => ({...d}));
@@ -675,6 +636,8 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
         edges: prev.edges.map((ed) => {
           if (ed.id !== inlineEdit.id) return ed;
           const updated: GraphEdge = {...ed};
+          if (cleanLabel) updated.label = cleanLabel;
+          else delete updated.label;
           if (Object.keys(nextWeights).length > 0) updated.weights = nextWeights;
           else delete updated.weights;
           return syncLegacyEdgeWeight(updated, nextDefs);
@@ -820,6 +783,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
       kind: 'edge',
       id: edge.id,
       value: initialText,
+      labelValue: edge.label ?? '',
       xRatio: anchor.xRatio,
       yRatio: anchor.yRatio,
     });
@@ -983,20 +947,44 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     }, 30);
   };
 
-  const handleToggleVirtualKeyboard = () => {
-    const vk = window.mathVirtualKeyboard;
-    if (!vk) return;
-    if (vk.visible) {
-      vk.hide();
-      return;
-    }
+  const getActiveMathfield = () => {
     const preferredId = activeFieldIdRef.current ?? plot.functions[0]?.id;
-    const targetMf =
+    return (
       (preferredId ? mathfieldRefs.current.get(preferredId) : null) ??
       Array.from(mathfieldRefs.current.values())[0] ??
+      null
+    );
+  };
+
+  const handleToggleVirtualKeyboard = () => {
+    toggleVirtualKeyboard(getActiveMathfield());
+  };
+
+  const handleInsertPlotSnippet = (snippet: string) => {
+    const targetId =
+      activeFieldIdRef.current ??
+      plot.functions[0]?.id ??
       null;
-    targetMf?.focus();
-    vk.show();
+    const targetMf = targetId ? (mathfieldRefs.current.get(targetId) ?? null) : getActiveMathfield();
+    if (!targetMf || !targetId) return;
+    targetMf.executeCommand(['insert', snippet]);
+    targetMf.focus();
+    const nextLatex = targetMf.value;
+    const conv = nextLatex.trim()
+      ? latexToMathExpression(nextLatex)
+      : {expr: '', error: null};
+    setPlot((prev) => ({
+      ...prev,
+      functions: prev.functions.map((f) =>
+        f.id === targetId
+          ? {
+              ...f,
+              latex: nextLatex,
+              expr: conv.error ? '' : (conv.expr ?? ''),
+            }
+          : f,
+      ),
+    }));
   };
 
   const handleApplyBound = (key: 'xMin' | 'xMax' | 'yMin' | 'yMax', raw: string) => {
@@ -1104,7 +1092,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
         <div
           className={`grid min-h-0 flex-1 gap-4 overflow-y-auto p-4 ${
             mode === 'network'
-              ? 'lg:grid-cols-[310px_1fr_240px]'
+              ? 'lg:grid-cols-[340px_1fr_240px]'
               : 'lg:grid-cols-[370px_1fr]'
           }`}
         >
@@ -1270,6 +1258,19 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                           isEditingTextRef.current = false;
                           setNetwork((prev) => ({
                             ...prev,
+                            nodes: layoutNodesForce(prev.nodes, prev.edges),
+                          }));
+                        }}
+                        className="inline-flex h-7 flex-1 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                      >
+                        Tự xếp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          isEditingTextRef.current = false;
+                          setNetwork((prev) => ({
+                            ...prev,
                             nodes: layoutNodesInCircle(prev.nodes),
                           }));
                         }}
@@ -1321,10 +1322,13 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       }}
                       rows={11}
                       spellCheck={false}
-                      placeholder={'A B 4 10\nB C - 7\nA A 2\nA: 5 1\nD:'}
+                      placeholder={'4 3\n1 2 4\n2 3 7\n1 1 2\n1: 5'}
                       className="min-h-[210px] flex-1 resize-y rounded-md border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                     />
                     <div className="space-y-1 rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 py-2 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
+                      <div>
+                        Hỗ trợ dòng đầu <code className="text-[var(--text-secondary)]">n m</code> rồi <code className="text-[var(--text-secondary)]">m</code> dòng cạnh (đánh số từ 0 hoặc 1).
+                      </div>
                       <div>
                         Cạnh: <code className="text-[var(--text-secondary)]">u v w1 w2 ...</code> (dùng <code>-</code> để bỏ trống ô giữa)
                       </div>
@@ -1332,22 +1336,37 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                         Đỉnh: <code className="text-[var(--text-secondary)]">u: w1 w2 ...</code> (hoặc <code>u:</code> cho đỉnh cô lập)
                       </div>
                       <div>
-                        Tự động đồng bộ và giữ nguyên vị trí đỉnh, màu sắc, ID.
+                        Tự đồng bộ hai chiều, giữ vị trí, màu sắc, nhãn cạnh và ID kể cả cạnh bội.
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        isEditingTextRef.current = false;
-                        setNetwork((prev) => ({
-                          ...prev,
-                          nodes: layoutNodesInCircle(prev.nodes),
-                        }));
-                      }}
-                      className="inline-flex h-7 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
-                    >
-                      Xếp vòng tròn
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          isEditingTextRef.current = false;
+                          setNetwork((prev) => ({
+                            ...prev,
+                            nodes: layoutNodesForce(prev.nodes, prev.edges),
+                          }));
+                        }}
+                        className="inline-flex h-7 flex-1 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                      >
+                        Tự xếp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          isEditingTextRef.current = false;
+                          setNetwork((prev) => ({
+                            ...prev,
+                            nodes: layoutNodesInCircle(prev.nodes),
+                          }));
+                        }}
+                        className="inline-flex h-7 flex-1 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                      >
+                        Xếp vòng tròn
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1367,6 +1386,8 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                     }}
                     onSetNodeWeight={handleSetNodeWeight}
                     onSetEdgeWeight={handleSetEdgeWeight}
+                    onSetEdgeLabel={handleSetEdgeLabel}
+                    onToggleWeightDef={handleToggleWeightDef}
                     onAddWeightDef={handleAddWeightDef}
                   />
                 )}
@@ -1404,10 +1425,15 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                     </div>
                   </div>
 
+                  <MathSnippetBar onInsert={handleInsertPlotSnippet} scope="common" compact />
+
                   <div className="max-h-56 space-y-2 overflow-y-auto pr-0.5">
                     {compiledSeries.map((series) => {
                       const hasInput = Boolean(series.latex.trim());
-                      const hasError = hasInput && Boolean(series.compiled.error);
+                      const errorMessage = hasInput
+                        ? (series.compiled.error ?? series.unplottableMessage)
+                        : null;
+                      const hasError = Boolean(errorMessage);
                       return (
                         <div
                           key={series.id}
@@ -1434,8 +1460,9 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                             >
                               y =
                             </span>
-                            <MathFunctionInput
+                            <MathFormulaField
                               value={series.latex}
+                              compact
                               hasError={hasError}
                               placeholder="x^2, \sin(x)..."
                               ariaLabel="Vế phải hàm số sau y ="
@@ -1503,7 +1530,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                               className="mt-1.5 text-[11px] leading-snug text-[#b91c1c] dark:text-red-300"
                               role="alert"
                             >
-                              {series.compiled.error}
+                              {errorMessage}
                             </p>
                           )}
                         </div>
@@ -1692,9 +1719,43 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       commitInlineEdit();
                     }}
                     onPointerDown={(e) => e.stopPropagation()}
-                    className="absolute z-10 -translate-x-1/2 -translate-y-1/2 rounded-md border border-[var(--accent)] bg-[var(--chrome-bg)] p-1 shadow-lg"
+                    onBlur={(e) => {
+                      if (inlineSkipBlurRef.current) {
+                        inlineSkipBlurRef.current = false;
+                        return;
+                      }
+                      const nextTarget = e.relatedTarget as Node | null;
+                      if (nextTarget && e.currentTarget.contains(nextTarget)) {
+                        return;
+                      }
+                      commitInlineEdit();
+                    }}
+                    className="absolute z-10 flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 rounded-md border border-[var(--accent)] bg-[var(--chrome-bg)] p-1 shadow-lg"
                     style={{left: `${leftPct}%`, top: `${topPct}%`}}
                   >
+                    {inlineEdit.kind === 'edge' && (
+                      <input
+                        type="text"
+                        value={inlineEdit.labelValue ?? ''}
+                        maxLength={32}
+                        placeholder="nhãn"
+                        aria-label="Nhãn cạnh"
+                        onChange={(e) =>
+                          setInlineEdit((prev) =>
+                            prev ? {...prev, labelValue: e.target.value} : null,
+                          )
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            inlineSkipBlurRef.current = true;
+                            setInlineEdit(null);
+                          }
+                        }}
+                        className="h-6 w-20 rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-1.5 text-center text-xs text-[var(--text-primary)] outline-none"
+                      />
+                    )}
                     <input
                       ref={inlineInputRef}
                       type="text"
@@ -1703,6 +1764,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       placeholder={
                         inlineEdit.kind === 'node' ? 'Nhãn đỉnh' : 'w1 w2 ...'
                       }
+                      aria-label={inlineEdit.kind === 'node' ? 'Nhãn đỉnh' : 'Trọng số cạnh'}
                       onChange={(e) =>
                         setInlineEdit((prev) =>
                           prev ? {...prev, value: e.target.value} : null,
@@ -1716,15 +1778,9 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                           setInlineEdit(null);
                         }
                       }}
-                      onBlur={() => {
-                        if (inlineSkipBlurRef.current) {
-                          inlineSkipBlurRef.current = false;
-                          return;
-                        }
-                        commitInlineEdit();
-                      }}
                       className="h-6 w-28 rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-1.5 text-center font-mono text-xs text-[var(--text-primary)] outline-none"
                     />
+                    <button type="submit" className="hidden" aria-hidden="true" />
                   </form>
                 );
               })()}

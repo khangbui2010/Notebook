@@ -1,5 +1,7 @@
 import {
   ArrowLeftRight,
+  Eye,
+  EyeOff,
   Plus,
   RotateCcw,
   Trash2,
@@ -252,6 +254,28 @@ export const NetworkInspectorPanel: React.FC<NetworkInspectorPanelProps> = ({
         )}
       </div>
 
+      <label className="flex flex-col gap-1">
+        <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+          Nhãn cạnh (tùy chọn)
+        </span>
+        <input
+          type="text"
+          value={edge.label ?? ''}
+          maxLength={32}
+          placeholder="Ví dụ: e1, đường A"
+          onChange={(e) =>
+            onUpdateEdge(edge.id, (ed) => {
+              const nextVal = e.target.value;
+              if (nextVal) return {...ed, label: nextVal};
+              const copy = {...ed};
+              delete copy.label;
+              return copy;
+            })
+          }
+          className="h-7 rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+        />
+      </label>
+
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-medium text-[var(--text-secondary)]">Màu cạnh</span>
@@ -383,6 +407,8 @@ interface NetworkTablePanelProps {
   onSelectEdge: (edgeId: string) => void;
   onSetNodeWeight: (nodeId: string, defId: string, value: string) => void;
   onSetEdgeWeight: (edgeId: string, defId: string, value: string) => void;
+  onSetEdgeLabel: (edgeId: string, label: string) => void;
+  onToggleWeightDef: (defId: string) => void;
   onAddWeightDef: () => void;
 }
 
@@ -395,6 +421,8 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
   onSelectEdge,
   onSetNodeWeight,
   onSetEdgeWeight,
+  onSetEdgeLabel,
+  onToggleWeightDef,
   onAddWeightDef,
 }) => {
   const nodeMap = new Map(network.nodes.map((n) => [n.id, n]));
@@ -403,7 +431,7 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
     <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pr-0.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-          Chỉnh nhanh nhiều trọng số
+          Chỉnh nhanh nhãn & nhiều trọng số
         </span>
         <button
           type="button"
@@ -430,14 +458,29 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
                   <th className="sticky top-0 bg-[var(--surface-card)] px-2 py-1 font-medium">
                     Cạnh
                   </th>
+                  <th className="sticky top-0 bg-[var(--surface-card)] px-1 py-1 font-medium">
+                    Nhãn
+                  </th>
                   {weightDefs.map((def) => (
                     <th
                       key={def.id}
-                      className={`sticky top-0 bg-[var(--surface-card)] px-1 py-1 font-mono font-medium ${
-                        def.visible ? '' : 'line-through opacity-60'
-                      }`}
+                      className="sticky top-0 bg-[var(--surface-card)] px-1 py-1 font-mono font-medium"
                     >
-                      {def.name || 'w'}
+                      <button
+                        type="button"
+                        onClick={() => onToggleWeightDef(def.id)}
+                        className={`inline-flex items-center gap-0.5 hover:text-[var(--text-primary)] ${
+                          def.visible ? '' : 'line-through opacity-60'
+                        }`}
+                        title={def.visible ? `Ẩn cột ${def.name || 'w'}` : `Hiện cột ${def.name || 'w'}`}
+                      >
+                        {def.visible ? (
+                          <Eye className="h-2.5 w-2.5 shrink-0" />
+                        ) : (
+                          <EyeOff className="h-2.5 w-2.5 shrink-0" />
+                        )}
+                        <span>{def.name || 'w'}</span>
+                      </button>
                     </th>
                   ))}
                 </tr>
@@ -467,6 +510,20 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
                           {network.directed ? '→' : '–'}
                           {v}
                         </span>
+                      </td>
+                      <td className="px-1 py-0.5">
+                        <input
+                          type="text"
+                          value={edge.label ?? ''}
+                          maxLength={32}
+                          placeholder="—"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectEdge(edge.id);
+                          }}
+                          onChange={(e) => onSetEdgeLabel(edge.id, e.target.value)}
+                          className="h-6 w-full min-w-[44px] rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
                       </td>
                       {weightDefs.map((def) => (
                         <td key={def.id} className="px-1 py-0.5">

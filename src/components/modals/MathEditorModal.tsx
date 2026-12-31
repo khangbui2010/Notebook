@@ -1,12 +1,12 @@
-import {Trash2, X} from 'lucide-react';
-import 'mathlive';
-import {MathfieldElement} from 'mathlive';
+import {Keyboard, Trash2, X} from 'lucide-react';
+import type {MathfieldElement} from 'mathlive';
 import React, {useEffect, useRef, useState} from 'react';
 import {renderLatexIntoElement} from '../../editor/extensions/math';
-
-// Disable CDN fetches: MathLive uses locally bundled `@font-face` rules from `mathlive/fonts.css`
-MathfieldElement.fontsDirectory = null;
-MathfieldElement.soundsDirectory = null;
+import {
+  MathFormulaField,
+  MathSnippetBar,
+  useMathVirtualKeyboard,
+} from '../common/MathFormulaField';
 
 interface MathEditorModalProps {
   open: boolean;
@@ -17,21 +17,6 @@ interface MathEditorModalProps {
   onDelete?: () => void;
   onClose: () => void;
 }
-
-const QUICK_SNIPPETS: Array<{label: string; latex: string; title: string}> = [
-  {label: 'a/b', latex: '\\frac{a}{b}', title: 'Phân số'},
-  {label: '√x', latex: '\\sqrt{x}', title: 'Căn bậc hai'},
-  {label: 'xⁿ', latex: 'x^{n}', title: 'Lũy thừa'},
-  {label: 'xₙ', latex: 'x_{n}', title: 'Chỉ số dưới'},
-  {label: '∑', latex: '\\sum_{i=1}^{n} x_i', title: 'Tổng sigma'},
-  {label: '∫', latex: '\\int_{a}^{b} f(x)\\,dx', title: 'Tích phân'},
-  {label: 'lim', latex: '\\lim_{x \\to 0} \\frac{\\sin x}{x}', title: 'Giới hạn'},
-  {label: '±', latex: '\\pm', title: 'Cộng trừ'},
-  {label: '≤ ≥', latex: '\\le', title: 'Nhỏ hơn hoặc bằng'},
-  {label: '≠', latex: '\\neq', title: 'Khác'},
-  {label: 'π', latex: '\\pi', title: 'Số Pi'},
-  {label: '{ hệ', latex: '\\begin{cases} x + y = 1 \\\\ x - y = 0 \\end{cases}', title: 'Hệ phương trình'},
-];
 
 export const MathEditorModal: React.FC<MathEditorModalProps> = ({
   open,
@@ -46,11 +31,12 @@ export const MathEditorModal: React.FC<MathEditorModalProps> = ({
   const [mode, setMode] = useState<'inline' | 'block'>(initialMode);
   const [inputMode, setInputMode] = useState<'visual' | 'latex'>('visual');
 
-  const mathfieldHostRef = useRef<HTMLDivElement>(null);
   const mathfieldRef = useRef<MathfieldElement | null>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const latexTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const isInternalSyncRef = useRef(false);
+  const {vkVisible, toggleVirtualKeyboard} = useMathVirtualKeyboard(
+    open && inputMode === 'visual',
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -58,55 +44,6 @@ export const MathEditorModal: React.FC<MathEditorModalProps> = ({
     setMode(initialMode);
     setInputMode('visual');
   }, [open, initialLatex, initialMode]);
-
-  // Mount MathLive <math-field> imperatively so TypeScript JSX & React 19 events work cleanly
-  useEffect(() => {
-    if (!open || inputMode !== 'visual') return;
-    const host = mathfieldHostRef.current;
-    if (!host) return;
-
-    const mf = new MathfieldElement();
-    mf.setAttribute('aria-label', 'Trình soạn công thức toán trực quan');
-    mf.className = 'ntb-mathlive-field';
-    mf.smartFence = true;
-    mf.smartSuperscript = true;
-    mf.mathVirtualKeyboardPolicy = 'manual';
-    mf.value = latex;
-
-    const handleInput = () => {
-      isInternalSyncRef.current = true;
-      setLatex(mf.value);
-      window.setTimeout(() => {
-        isInternalSyncRef.current = false;
-      }, 0);
-    };
-
-    mf.addEventListener('input', handleInput);
-    host.innerHTML = '';
-    host.appendChild(mf);
-    mathfieldRef.current = mf;
-
-    window.setTimeout(() => {
-      mf.focus();
-    }, 30);
-
-    return () => {
-      mf.removeEventListener('input', handleInput);
-      host.innerHTML = '';
-      mathfieldRef.current = null;
-    };
-    // Intentionally initialize only on modal open / tab toggle
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, inputMode]);
-
-  // Keep MathLive in sync when user clicks quick snippet buttons
-  useEffect(() => {
-    if (!open || inputMode !== 'visual' || isInternalSyncRef.current) return;
-    const mf = mathfieldRef.current;
-    if (mf && mf.value !== latex) {
-      mf.value = latex;
-    }
-  }, [latex, open, inputMode]);
 
   // Live KaTeX preview (exact same renderer used on the notebook page)
   useEffect(() => {
@@ -119,6 +56,10 @@ export const MathEditorModal: React.FC<MathEditorModalProps> = ({
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (window.mathVirtualKeyboard?.visible) {
+          window.mathVirtualKeyboard.hide();
+          return;
+        }
         onClose();
       }
     };
@@ -151,11 +92,18 @@ export const MathEditorModal: React.FC<MathEditorModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitCurrent = () => {
     const cleaned = latex.trim();
     if (!cleaned) return;
+    if (window.mathVirtualKeyboard?.visible) {
+      window.mathVirtualKeyboard.hide();
+    }
     onSave(cleaned, mode);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitCurrent();
   };
 
   return (
@@ -220,56 +168,70 @@ export const MathEditorModal: React.FC<MathEditorModalProps> = ({
               </button>
             </div>
 
-            <div
-              className="inline-flex rounded-md border border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] p-0.5"
-              role="group"
-              aria-label="Chế độ soạn thảo"
-            >
-              <button
-                type="button"
-                onClick={() => setInputMode('visual')}
-                className={`rounded-[4px] px-3 py-1 text-xs font-medium transition-colors ${
-                  inputMode === 'visual'
-                    ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
+            <div className="flex items-center gap-2">
+              {inputMode === 'visual' && (
+                <button
+                  type="button"
+                  onClick={() => toggleVirtualKeyboard(mathfieldRef.current)}
+                  className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors ${
+                    vkVisible
+                      ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                      : 'border-[var(--chrome-border)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
+                  }`}
+                  title="Hiện / ẩn bàn phím toán ảo"
+                  aria-pressed={vkVisible}
+                >
+                  <Keyboard className="h-3.5 w-3.5" />
+                  <span>Bàn phím</span>
+                </button>
+              )}
+
+              <div
+                className="inline-flex rounded-md border border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] p-0.5"
+                role="group"
+                aria-label="Chế độ soạn thảo"
               >
-                Soạn trực quan
-              </button>
-              <button
-                type="button"
-                onClick={() => setInputMode('latex')}
-                className={`rounded-[4px] px-3 py-1 text-xs font-medium transition-colors ${
-                  inputMode === 'latex'
-                    ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                Mã LaTeX
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setInputMode('visual')}
+                  className={`rounded-[4px] px-3 py-1 text-xs font-medium transition-colors ${
+                    inputMode === 'visual'
+                      ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Soạn trực quan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInputMode('latex')}
+                  className={`rounded-[4px] px-3 py-1 text-xs font-medium transition-colors ${
+                    inputMode === 'latex'
+                      ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Mã LaTeX
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* Quick snippets */}
-          <div className="flex flex-wrap gap-1.5">
-            {QUICK_SNIPPETS.map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                onClick={() => insertSnippet(item.latex)}
-                title={item.title}
-                className="rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
+          {/* Shared quick snippets bar */}
+          <MathSnippetBar onInsert={insertSnippet} scope="all" />
 
           {/* Visual MathLive field or Raw LaTeX textarea */}
           {inputMode === 'visual' ? (
-            <div className="rounded-lg border border-[var(--chrome-border)] bg-[var(--surface-input)] p-3 focus-within:border-[var(--accent)] focus-within:ring-2 focus-within:ring-[var(--accent)]/20">
-              <div ref={mathfieldHostRef} />
-            </div>
+            <MathFormulaField
+              value={latex}
+              onChange={setLatex}
+              autoFocus
+              ariaLabel="Trình soạn công thức toán trực quan"
+              onRegisterRef={(mf) => {
+                mathfieldRef.current = mf;
+              }}
+              onSubmitShortcut={submitCurrent}
+            />
           ) : (
             <textarea
               ref={latexTextareaRef}

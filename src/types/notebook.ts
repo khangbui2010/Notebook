@@ -122,6 +122,7 @@ export interface GraphEdge {
   id: string;
   from: string;
   to: string;
+  label?: string;
   weight?: string; // legacy single-weight field kept for older readers
   color?: string;
   weights?: Record<string, string>;
@@ -758,6 +759,10 @@ export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
       let eid = typeof e.id === 'string' && safeIdRe.test(e.id) ? e.id : `e-${edges.length + 1}`;
       while (edgeIdSet.has(eid)) eid = `e-${edges.length + 1}-${Math.random().toString(36).slice(2, 5)}`;
       edgeIdSet.add(eid);
+      const label =
+        typeof e.label === 'string'
+          ? e.label.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32)
+          : '';
       const legacyWeight =
         typeof e.weight === 'string'
           ? e.weight.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32)
@@ -776,6 +781,7 @@ export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
         id: eid,
         from,
         to,
+        ...(label ? {label} : {}),
         ...(legacyWeight ? {weight: legacyWeight} : {}),
         ...(color ? {color} : {}),
         ...(weights ? {weights} : {}),

@@ -7,7 +7,9 @@ import type {
   NotebookPageGraph,
 } from '../../types/notebook';
 import {
+  formatEdgeDisplayLabel,
   formatVisibleWeights,
+  formatWeightTooltip,
   getNetworkWeightDefs,
 } from '../../utils/graphNetwork';
 import {latexToMathExpression} from '../../utils/latexToMath';
@@ -243,7 +245,8 @@ const GraphNetworkSvg: React.FC<{
               ? `url(#${customColorMarkerIds.get(edgeColor)})`
               : `url(#${markerId})`
           : undefined;
-        const labelText = formatVisibleWeights(edge, weightDefs);
+        const labelText = formatEdgeDisplayLabel(edge, weightDefs);
+        const labelTooltip = formatWeightTooltip(edge, weightDefs, edge.label);
         const fontSize = Math.max(9.5, Math.min(11, Math.min(width, height) * 0.036));
         const pillH = Math.max(14, fontSize + 5);
         const offX = (edge.labelOffsetX ?? 0) * scaleX;
@@ -335,6 +338,7 @@ const GraphNetworkSvg: React.FC<{
                     const pw = measurePillWidth(labelText, fontSize);
                     return (
                       <>
+                        {labelTooltip && <title>{labelTooltip}</title>}
                         <rect
                           x={-pw / 2}
                           y={-pillH / 2}
@@ -465,6 +469,7 @@ const GraphNetworkSvg: React.FC<{
                   const pw = measurePillWidth(labelText, fontSize);
                   return (
                     <>
+                      {labelTooltip && <title>{labelTooltip}</title>}
                       <rect
                         x={-pw / 2}
                         y={-pillH / 2}
@@ -517,6 +522,7 @@ const GraphNetworkSvg: React.FC<{
           : (nodeColor ?? colors.nodeStroke);
 
         const nodeWeightText = formatVisibleWeights(node, weightDefs);
+        const nodeTooltip = formatWeightTooltip(node, weightDefs);
         const fontSize = Math.max(9.5, Math.min(11, Math.min(width, height) * 0.036));
         const pillH = Math.max(14, fontSize + 5);
         const nOffX = (node.labelOffsetX ?? 0) * scaleX;
@@ -590,6 +596,7 @@ const GraphNetworkSvg: React.FC<{
                   const pw = measurePillWidth(nodeWeightText, fontSize);
                   return (
                     <>
+                      {nodeTooltip && <title>{nodeTooltip}</title>}
                       <rect
                         x={-pw / 2}
                         y={-pillH / 2}
@@ -676,9 +683,80 @@ const GraphPlotSvg: React.FC<{
   }, [yMin, yMax, yStep]);
 
   const compiledPaths = useMemo(() => {
-    const sampleCount = Math.max(240, Math.min(720, Math.round(width * 1.4)));
+    const sampleCount = Math.max(320, Math.min(900, Math.round(width * 1.6)));
     const dx = xRange / sampleCount;
-    const maxJumpPx = height * 1.1;
+    const hardJumpPx = height * 0.9;
+    const probeJumpPx = height * 0.25;
+    const minSyBound = -height * 0.9;
+    const maxSyBound = height * 1.9;
+
+    const evalSafe = (fn: (x: number) => number, x: number): number => {
+      try {
+        const v = fn(x);
+        return Number.isFinite(v) ? v : Number.NaN;
+      } catch {
+        return Number.NaN;
+      }
+    };
+
+    const hasDiscontinuityBetween = (
+      fn: (x: number) => number,
+      x0: number,
+      y0: number,
+      sy0: number,
+      x1: number,
+      y1: number,
+      sy1: number,
+    ): boolean => {
+      const jumpPx = Math.abs(sy1 - sy0);
+      if (jumpPx > hardJumpPx) return true;
+
+      // Crossed completely from above top edge to below bottom edge or vice versa
+      if ((sy0 < 0 && sy1 > height) || (sy0 > height && sy1 < 0)) {
+        return true;
+      }
+
+      const oppositeSigns = y0 * y1 < 0;
+      const shouldProbe = jumpPx > probeJumpPx || (oppositeSigns && jumpPx > 4);
+      if (!shouldProbe) return false;
+
+      const endpointMaxAbs = Math.max(Math.abs(y0), Math.abs(y1), 1e-9);
+      const ts = [0.25, 0.5, 0.75];
+      let prevSampleY = y0;
+      let maxAbsMid = endpointMaxAbs;
+      let prevAbsSlope = 0;
+
+      for (const t of ts) {
+        const mx = x0 + t * (x1 - x0);
+        const my = evalSafe(fn, mx);
+        if (!Number.isFinite(my)) return true;
+
+        const absMy = Math.abs(my);
+        if (absMy > maxAbsMid) maxAbsMid = absMy;
+
+        // Pole blow-up inside the interval (e.g. 1/x, tan(x), cot(x), 1/(x-a)^2)
+        if (absMy > endpointMaxAbs * 1.25 && (oppositeSigns || jumpPx > height * 0.35)) {
+          return true;
+        }
+        if (absMy > endpointMaxAbs * 3.0) {
+          return true;
+        }
+
+        const absSlope = Math.abs(my - prevSampleY) / Math.max(1e-12, (x1 - x0) * 0.25);
+        if (prevAbsSlope > 0 && absSlope > prevAbsSlope * 10 && jumpPx > probeJumpPx) {
+          return true;
+        }
+        prevSampleY = my;
+        prevAbsSlope = absSlope;
+      }
+
+      // Steep sign reversal where midpoint stays far larger than endpoints
+      if (oppositeSigns && maxAbsMid > endpointMaxAbs * 1.5) {
+        return true;
+      }
+
+      return false;
+    };
 
     return data.functions
       .filter((f) => f.visible && (f.latex?.trim() || f.expr.trim()))
@@ -689,38 +767,48 @@ const GraphPlotSvg: React.FC<{
         const compiled = source ? compileMathExpression(source) : {evaluate: null, error: null};
         if (!compiled.evaluate) return {id: series.id, color: series.color, d: ''};
 
+        const fn = compiled.evaluate;
         const segments: string[] = [];
+        let prevX: number | null = null;
+        let prevY: number | null = null;
         let prevSy: number | null = null;
         let open = false;
 
         for (let i = 0; i <= sampleCount; i += 1) {
           const x = xMin + i * dx;
-          let y = Number.NaN;
-          try {
-            y = compiled.evaluate(x);
-          } catch {
-            y = Number.NaN;
-          }
+          const y = evalSafe(fn, x);
           if (!Number.isFinite(y)) {
             open = false;
+            prevX = null;
+            prevY = null;
             prevSy = null;
             continue;
           }
           const sx = toSx(x);
           const sy = toSy(y);
 
-          if (sy < -height * 2 || sy > height * 3) {
+          if (sy < minSyBound || sy > maxSyBound) {
             open = false;
+            prevX = null;
+            prevY = null;
             prevSy = null;
             continue;
           }
 
-          if (!open || (prevSy !== null && Math.abs(sy - prevSy) > maxJumpPx)) {
+          if (
+            !open ||
+            prevX === null ||
+            prevY === null ||
+            prevSy === null ||
+            hasDiscontinuityBetween(fn, prevX, prevY, prevSy, x, y, sy)
+          ) {
             segments.push(`M ${sx.toFixed(1)} ${sy.toFixed(1)}`);
             open = true;
           } else {
             segments.push(`L ${sx.toFixed(1)} ${sy.toFixed(1)}`);
           }
+          prevX = x;
+          prevY = y;
           prevSy = sy;
         }
         return {id: series.id, color: series.color, d: segments.join(' ')};
