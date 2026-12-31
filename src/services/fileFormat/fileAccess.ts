@@ -1,8 +1,14 @@
-import {NTB_FILE_EXTENSION, NTB_MIME_TYPE, type NotebookDocument} from '../../types/notebook';
+import {
+  NTB_FILE_EXTENSION,
+  NTB_MIME_TYPE,
+  type NotebookDocument,
+  type StoredAssetBlob,
+} from '../../types/notebook';
 import {packNotebookToNtb, sanitizeNtbFileName, unpackNotebookFromNtb} from './ntbCodec';
 
 export interface OpenedNotebookResult {
   document: NotebookDocument;
+  assets: Map<string, StoredAssetBlob>;
   fileName: string;
   fileHandle: FileSystemFileHandle | null;
 }
@@ -49,7 +55,6 @@ function openFileViaInput(): Promise<OpenedNotebookResult | null> {
     input.style.display = 'none';
 
     let settled = false;
-
     const cleanup = () => {
       if (input.parentNode) input.parentNode.removeChild(input);
     };
@@ -64,9 +69,10 @@ function openFileViaInput(): Promise<OpenedNotebookResult | null> {
         return;
       }
       try {
-        const document = await unpackNotebookFromNtb(file, file.name);
+        const unpacked = await unpackNotebookFromNtb(file, file.name);
         resolve({
-          document,
+          document: unpacked.document,
+          assets: unpacked.assets,
           fileName: file.name,
           fileHandle: null,
         });
@@ -91,9 +97,10 @@ export async function openNtbFromHandle(
   handle: FileSystemFileHandle,
 ): Promise<OpenedNotebookResult> {
   const file = await handle.getFile();
-  const document = await unpackNotebookFromNtb(file, file.name);
+  const unpacked = await unpackNotebookFromNtb(file, file.name);
   return {
-    document,
+    document: unpacked.document,
+    assets: unpacked.assets,
     fileName: file.name,
     fileHandle: handle,
   };
@@ -119,7 +126,6 @@ export async function openNtbFile(): Promise<OpenedNotebookResult | null> {
       return await openNtbFromHandle(handle);
     } catch (error) {
       if (isAbortError(error)) return null;
-      // If browser blocks picker (e.g. iframe policy), fall back gracefully to file input
       return await openFileViaInput();
     }
   }
@@ -134,11 +140,12 @@ async function writeBlobToHandle(handle: FileSystemFileHandle, blob: Blob): Prom
 
 export async function saveNtbFile(
   document: NotebookDocument,
+  assetStore: Map<string, StoredAssetBlob>,
   existingHandle: FileSystemFileHandle | null,
   existingFileName: string | null,
   forceSaveAs = false,
 ): Promise<SaveNotebookResult> {
-  const blob = await packNotebookToNtb(document);
+  const blob = await packNotebookToNtb(document, assetStore);
   const suggestedName = existingFileName || sanitizeNtbFileName(document.meta.name);
 
   if (existingHandle && !forceSaveAs) {
@@ -159,7 +166,6 @@ export async function saveNtbFile(
           usedFallbackDownload: false,
         };
       }
-      // Handle became invalid/readonly -> fall through to save picker / download
     }
   }
 
@@ -193,7 +199,6 @@ export async function saveNtbFile(
           usedFallbackDownload: false,
         };
       }
-      // Picker unavailable inside sandboxed context -> fallback to download
       triggerDownload(blob, suggestedName);
       return {
         saved: true,
@@ -213,10 +218,6 @@ export async function saveNtbFile(
   };
 }
 
-/**
- * Registers the PWA Launch Handler API consumer so double-clicking a `.ntb` file
- * in Windows Explorer opens it directly inside the installed app.
- */
 export function registerFileLaunchConsumer(
   onFileOpen: (result: OpenedNotebookResult) => void,
   onError: (message: string) => void,

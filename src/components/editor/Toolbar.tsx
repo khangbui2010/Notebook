@@ -9,6 +9,7 @@ import {
   FilePlus2,
   FolderOpen,
   Highlighter,
+  ImagePlus,
   IndentDecrease,
   IndentIncrease,
   Italic,
@@ -18,7 +19,7 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from 'lucide-react';
-import React from 'react';
+import React, {useRef} from 'react';
 import {
   DEFAULT_FONT_FAMILY,
   DEFAULT_FONT_SIZE,
@@ -58,6 +59,7 @@ interface ToolbarProps {
   onToggleRedMargin: () => void;
   onToggleAllRedactions: () => void;
   onToggleRedactionMark: () => void;
+  onPickImageFiles: (files: File[]) => void;
   onInstall: () => void;
   onShowInstallGuide: () => void;
   onApplyUpdate: () => void;
@@ -92,10 +94,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onToggleRedMargin,
   onToggleAllRedactions,
   onToggleRedactionMark,
+  onPickImageFiles,
   onInstall,
   onShowInstallGuide,
   onApplyUpdate,
 }) => {
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const textStyleAttrs = editor?.getAttributes('textStyle') ?? {};
   const highlightAttrs = editor?.getAttributes('highlight') ?? {};
 
@@ -450,6 +454,32 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-hidden="true"
           />
           <span>{isRedaction ? 'Bỏ che' : 'Che'}</span>
+        </button>
+
+        {/* "Ảnh" button to insert free-floating JPG/PNG/WebP image */}
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const files = e.target.files ? Array.from(e.target.files) : [];
+            e.target.value = '';
+            if (files.length > 0) {
+              onPickImageFiles(files);
+            }
+          }}
+        />
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => imageInputRef.current?.click()}
+          className="ml-0.5 inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[var(--chrome-border)] bg-white/80 px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+          title="Chèn ảnh JPG, PNG hoặc WebP (cũng có thể kéo thả hoặc dán Ctrl+V)"
+        >
+          <ImagePlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.8} />
+          <span>Ảnh</span>
         </button>
 
         {redactionCount > 0 && (

@@ -7,13 +7,20 @@ import {
   doesViewOverflow,
   splitDocIntoA5Pages,
 } from '../../editor/pagination/overflowEngine';
+import {extractImageFilesFromDataTransfer} from '../../services/images/imageProcessor';
 import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
   createEmptyContent,
   type NotebookPage,
+  type NotebookPageImage,
 } from '../../types/notebook';
+import {
+  PageImageVisuals,
+  SelectedImageOverlay,
+  useImageTransformController,
+} from './PageImageLayer';
 
 export interface PendingFocusTarget {
   pageId: string;
@@ -31,7 +38,22 @@ interface NotebookEditorProps {
   coverColor: string;
   showRedMargin: boolean;
   revealedIds: Set<string>;
+  selectedImageId: string | null;
   pendingFocus: PendingFocusTarget | null;
+  getAssetUrl: (assetId: string) => string | null;
+  onSelectImage: (pageId: string, imageId: string | null) => void;
+  onInsertImageFiles: (
+    pageId: string,
+    files: File[],
+    dropRatio?: {x: number; y: number},
+  ) => void;
+  onUpdateImageGeometry: (
+    pageId: string,
+    imageId: string,
+    next: Pick<NotebookPageImage, 'x' | 'y' | 'width' | 'height'>,
+  ) => void;
+  onToggleImageLayer: (pageId: string, imageId: string) => void;
+  onDeleteImage: (pageId: string, imageId: string) => void;
   onConsumeFocus: () => void;
   onActivate: (pageIndex: number, editor: Editor) => void;
   onPageContentChange: (
@@ -124,6 +146,49 @@ function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
 
 let cachedMetrics: BaselineMetrics | null = null;
 
+function hasTextAtPoint(clientX: number, clientY: number): boolean {
+  const docAny = document as Document & {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    caretPositionFromPoint?: (x: number, y: number) => {offsetNode: Node; offset: number} | null;
+  };
+  let node: Node | null = null;
+  let offset = 0;
+
+  if (typeof docAny.caretRangeFromPoint === 'function') {
+    const range = docAny.caretRangeFromPoint(clientX, clientY);
+    if (!range) return false;
+    node = range.startContainer;
+    offset = range.startOffset;
+  } else if (typeof docAny.caretPositionFromPoint === 'function') {
+    const pos = docAny.caretPositionFromPoint(clientX, clientY);
+    if (!pos) return false;
+    node = pos.offsetNode;
+    offset = pos.offset;
+  } else {
+    return false;
+  }
+
+  if (node.nodeType !== Node.TEXT_NODE || !node.textContent || !node.textContent.trim()) {
+    return false;
+  }
+
+  // Check exact bounding box of the character near the click
+  const len = node.textContent.length;
+  const start = Math.max(0, Math.min(len - 1, offset));
+  const end = Math.min(len, start + 1);
+  if (end <= start) return false;
+  const charRange = document.createRange();
+  charRange.setStart(node, start);
+  charRange.setEnd(node, end);
+  const rect = charRange.getBoundingClientRect();
+  return (
+    clientX >= rect.left - 2 &&
+    clientX <= rect.right + 2 &&
+    clientY >= rect.top - 2 &&
+    clientY <= rect.bottom + 2
+  );
+}
+
 export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   page,
   pageIndex,
@@ -135,7 +200,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   coverColor,
   showRedMargin,
   revealedIds,
+  selectedImageId,
   pendingFocus,
+  getAssetUrl,
+  onSelectImage,
+  onInsertImageFiles,
+  onUpdateImageGeometry,
+  onToggleImageLayer,
+  onDeleteImage,
   onConsumeFocus,
   onActivate,
   onPageContentChange,
@@ -153,13 +225,26 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   });
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(notebookName);
+  const [isDragOver, setIsDragOver] = useState(false);
 
+  const pageRef = useRef<HTMLElement | null>(null);
+  const dragDepthRef = useRef(0);
   const pointerDownPosRef = useRef<{x: number; y: number} | null>(null);
   const pendingImeUpdateRef = useRef(false);
   const isPastingRef = useRef(false);
   const isCheckingOverflowRef = useRef(false);
   const lastSyncNonceRef = useRef(syncNonce);
   const lastPageIdRef = useRef(page.id);
+
+  const pageImages = page.images ?? [];
+  const selectedImage = useMemo(
+    () => pageImages.find((img) => img.id === selectedImageId) ?? null,
+    [pageImages, selectedImageId],
+  );
+
+  const {previewRect, startDrag} = useImageTransformController(pageRef, (imageId, next) => {
+    onUpdateImageGeometry(page.id, imageId, next);
+  });
 
   const latestPropsRef = useRef({
     page,
@@ -169,6 +254,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onPageContentChange,
     onPageOverflow,
     onSelectionTick,
+    onInsertImageFiles,
+    onSelectImage,
   });
   latestPropsRef.current = {
     page,
@@ -178,6 +265,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onPageContentChange,
     onPageOverflow,
     onSelectionTick,
+    onInsertImageFiles,
+    onSelectImage,
   };
 
   const cover = getCoverOption(coverColor);
@@ -187,7 +276,6 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     setTitleDraft(notebookName);
   }, [notebookName]);
 
-  // Re-measure exact font baseline after bundled web fonts finish loading
   useEffect(() => {
     let cancelled = false;
     const measure = () => {
@@ -232,9 +320,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       const wasPaste = isPastingRef.current;
       isPastingRef.current = false;
 
-      // Move cursor to the next page if user typed/entered past the first chunk boundary
       const moveCursorToNext = wasPaste || selFrom >= firstChunkSize - 1;
-
       currentProps.onPageOverflow(currentProps.page.id, chunks, moveCursorToNext, wasPaste);
       return true;
     } finally {
@@ -252,13 +338,30 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         'aria-label': `Trang ${pageIndex + 1}`,
       },
       handleDOMEvents: {
-        paste: () => {
+        paste: (_view: unknown, event: Event) => {
+          const clipEvent = event as ClipboardEvent;
+          const imgFiles = extractImageFilesFromDataTransfer(clipEvent.clipboardData);
+          if (imgFiles.length > 0) {
+            clipEvent.preventDefault();
+            const currentProps = latestPropsRef.current;
+            currentProps.onInsertImageFiles(currentProps.page.id, imgFiles);
+            return true;
+          }
           isPastingRef.current = true;
+          return false;
+        },
+        drop: (_view: unknown, event: Event) => {
+          const dragEvent = event as DragEvent;
+          const imgFiles = extractImageFilesFromDataTransfer(dragEvent.dataTransfer);
+          if (imgFiles.length > 0) {
+            dragEvent.preventDefault();
+            // Let parent article's onDrop handle exact page coordinates
+            return true;
+          }
           return false;
         },
       },
     }),
-    // Keep object stable across renders while typing (only update aria-label if pageIndex shifts)
     [pageIndex],
   );
 
@@ -270,9 +373,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onFocus: ({editor: ed}) => {
       const currentProps = latestPropsRef.current;
       currentProps.onActivate(currentProps.pageIndex, ed);
+      currentProps.onSelectImage(currentProps.page.id, null);
     },
     onUpdate: ({editor: ed}) => {
-      // Unikey / Vietnamese IME safety: defer state updates & overflow checks during composition
       if (ed.view.composing) {
         pendingImeUpdateRef.current = true;
         return;
@@ -300,14 +403,19 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     },
   });
 
-  // Notify parent when this editor mounts as active page
+  // Blur TipTap when user selects a floating image so Delete/Backspace removes the image (not text)
+  useEffect(() => {
+    if (selectedImageId && editor && editor.isFocused) {
+      editor.commands.blur();
+    }
+  }, [selectedImageId, editor]);
+
   useEffect(() => {
     if (editor && isActive) {
       onActivate(pageIndex, editor);
     }
   }, [editor, isActive, pageIndex, onActivate]);
 
-  // Flush deferred IME composition updates cleanly right after Unikey finishes composing
   useEffect(() => {
     if (!editor) return;
     const dom = editor.view.dom;
@@ -333,8 +441,6 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     return () => dom.removeEventListener('compositionend', handleCompositionEnd);
   }, [editor, checkAndHandleOverflow]);
 
-  // Sync external document updates (Undo/Redo, overflow split trim, open file, page swap)
-  // NEVER runs during normal typing so Unikey composition is never disturbed.
   useEffect(() => {
     if (!editor) return;
     const pageChanged = lastPageIdRef.current !== page.id;
@@ -349,19 +455,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     editor.commands.setContent(page.content ?? createEmptyContent(), {
       emitUpdate: false,
     });
-    // Restore approximate cursor on same page (e.g. after font size overflow pushed tail off)
     if (!pageChanged && syncChanged) {
       const maxPos = editor.state.doc.content.size;
       const safePos = Math.max(1, Math.min(maxPos - 1, prevSel.from));
       try {
         editor.commands.setTextSelection(safePos);
       } catch {
-        // Ignore if doc structure changed drastically
+        // Ignore if doc changed drastically
       }
     }
   }, [editor, page.id, page.content, syncNonce]);
 
-  // Handle requested focus handoff (e.g. when cursor crossed onto next page or user added a page)
   useEffect(() => {
     if (!editor || !pendingFocus || pendingFocus.pageId !== page.id) return;
     const target = pendingFocus.position;
@@ -379,7 +483,6 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     });
   }, [editor, pendingFocus, page.id, onConsumeFocus]);
 
-  // Scoped CSS rules for revealed "băng che" spans — zero DOM mutations inside ProseMirror!
   const redactionRevealCss = useMemo(() => {
     if (revealedIds.size === 0) return '';
     return Array.from(revealedIds)
@@ -399,15 +502,46 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       .join('\n');
   }, [revealedIds]);
 
-  const handlePointerDown = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
-    pointerDownPosRef.current = {x: event.clientX, y: event.clientY};
-  }, []);
+  const handlePointerDown = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      pointerDownPosRef.current = {x: event.clientX, y: event.clientY};
+
+      // Allow selecting a below-text image by clicking an empty spot inside its bounds
+      const pageEl = pageRef.current;
+      if (pageEl && pageImages.some((i) => i.layer === 'below')) {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed) {
+          const rect = pageEl.getBoundingClientRect();
+          const rx = (event.clientX - rect.left) / rect.width;
+          const ry = (event.clientY - rect.top) / rect.height;
+          const belowHit = [...pageImages]
+            .reverse()
+            .find(
+              (img) =>
+                img.layer === 'below' &&
+                rx >= img.x &&
+                rx <= img.x + img.width &&
+                ry >= img.y &&
+                ry <= img.y + img.height,
+            );
+          if (belowHit && !hasTextAtPoint(event.clientX, event.clientY)) {
+            onSelectImage(page.id, belowHit.id);
+            event.preventDefault();
+            return;
+          }
+        }
+      }
+
+      if (selectedImageId) {
+        onSelectImage(page.id, null);
+      }
+    },
+    [page.id, pageImages, selectedImageId, onSelectImage],
+  );
 
   const handleEditorClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
-      if (editor) {
-        onActivate(pageIndex, editor);
-      }
+      if (editor) onActivate(pageIndex, editor);
 
       const start = pointerDownPosRef.current;
       pointerDownPosRef.current = null;
@@ -428,6 +562,52 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     },
     [editor, onActivate, pageIndex, onToggleRedactionId],
   );
+
+  // Drag & drop image files onto the A5 page
+  const hasFilePayload = (dt: DataTransfer | null) =>
+    Boolean(dt && Array.from(dt.types).includes('Files'));
+
+  const handleDragEnter = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasFilePayload(event.dataTransfer)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  };
+
+  const handleDragOver = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasFilePayload(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (event: React.DragEvent<HTMLElement>) => {
+    if (!hasFilePayload(event.dataTransfer)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragOver(false);
+  };
+
+  const handleDrop = (event: React.DragEvent<HTMLElement>) => {
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+    const imgFiles = extractImageFilesFromDataTransfer(event.dataTransfer);
+    if (imgFiles.length === 0) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const pageEl = pageRef.current;
+    let dropRatio: {x: number; y: number} | undefined;
+    if (pageEl) {
+      const rect = pageEl.getBoundingClientRect();
+      dropRatio = {
+        x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+      };
+    }
+
+    if (editor) onActivate(pageIndex, editor);
+    onInsertImageFiles(page.id, imgFiles, dropRatio);
+  };
 
   const commitTitle = () => {
     setIsEditingTitle(false);
@@ -464,19 +644,35 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
   return (
     <article
+      ref={pageRef}
       className={`notebook-sheet ${spreadClass} ${showRedMargin ? '' : 'no-margin'} ${
         isActive && spreadPosition !== 'single' ? 'is-active-page' : ''
-      }`}
+      } ${isDragOver ? 'is-image-drag-over' : ''}`}
       style={sheetStyle}
       onMouseDown={() => {
         if (editor) onActivate(pageIndex, editor);
       }}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
     >
       {redactionRevealCss && <style>{redactionRevealCss}</style>}
 
+      {/* Below-text floating images layer (z-index: 1) */}
+      <PageImageVisuals
+        images={pageImages}
+        layer="below"
+        selectedImageId={selectedImageId}
+        previewRect={previewRect}
+        getAssetUrl={getAssetUrl}
+        onSelectImage={(imgId) => onSelectImage(page.id, imgId)}
+        onStartMove={(e, img) => startDrag('move', e, img)}
+      />
+
       {/* Thin top binding strip tinted with notebook cover color */}
       <div
-        className={`h-1.5 w-full shrink-0 ${
+        className={`relative z-[3] h-1.5 w-full shrink-0 ${
           spreadPosition === 'left'
             ? 'rounded-tl-[3px]'
             : spreadPosition === 'right'
@@ -490,14 +686,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       {/* Toggleable red vertical margin line */}
       {showRedMargin && <div className="notebook-margin-line" aria-hidden="true" />}
 
-      {/* Bookmark ribbon button hanging from the top-right edge of each A5 page */}
+      {/* Bookmark ribbon button hanging from top-right edge of each A5 page */}
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
           onToggleBookmark(page.id);
         }}
-        className={`absolute -top-0.5 right-5 z-10 flex h-8 w-6 items-start justify-center pt-1 transition-transform hover:translate-y-0.5 ${
+        className={`absolute -top-0.5 right-5 z-[10] flex h-8 w-6 items-start justify-center pt-1 transition-transform hover:translate-y-0.5 ${
           page.bookmarked ? 'text-[#b91c1c]' : 'text-[#9ca3af] hover:text-[#b91c1c]/80'
         }`}
         title={page.bookmarked ? 'Bỏ đánh dấu trang này' : 'Đánh dấu trang này'}
@@ -513,7 +709,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       {/* Fixed height page header band */}
       <header
-        className="relative flex h-[64px] shrink-0 items-end justify-between gap-3 pb-2.5 pt-4"
+        className="relative z-[2] flex h-[64px] shrink-0 items-end justify-between gap-3 pb-2.5 pt-4"
         style={{
           paddingLeft: showRedMargin ? '78px' : '36px',
           paddingRight: '52px',
@@ -572,7 +768,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       </header>
 
       {/* Breathing gap above line 1 */}
-      <div className="h-[18px] shrink-0" aria-hidden="true" />
+      <div className="relative z-[2] h-[18px] shrink-0" aria-hidden="true" />
 
       {/* Fixed 17-line A5 writing surface */}
       <div
@@ -583,9 +779,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         <EditorContent editor={editor} />
       </div>
 
-      {/* Fixed page footer band with page number */}
+      {/* Fixed page footer band */}
       <footer
-        className="mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[#787f87] tabular-nums"
+        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[#787f87] tabular-nums"
         style={{fontFamily: 'var(--ui-font)'}}
       >
         <span className="truncate opacity-75">A5</span>
@@ -593,6 +789,38 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           Trang {pageIndex + 1} / {totalPages}
         </span>
       </footer>
+
+      {/* Above-text floating images layer (z-index: 4) */}
+      <PageImageVisuals
+        images={pageImages}
+        layer="above"
+        selectedImageId={selectedImageId}
+        previewRect={previewRect}
+        getAssetUrl={getAssetUrl}
+        onSelectImage={(imgId) => onSelectImage(page.id, imgId)}
+        onStartMove={(e, img) => startDrag('move', e, img)}
+      />
+
+      {/* Interactive selection box, corner handles, and layer/delete controls (always on top) */}
+      {selectedImage && (
+        <SelectedImageOverlay
+          image={selectedImage}
+          pageRef={pageRef}
+          previewRect={previewRect}
+          onStartDrag={startDrag}
+          onToggleLayer={(imgId) => onToggleImageLayer(page.id, imgId)}
+          onDelete={(imgId) => onDeleteImage(page.id, imgId)}
+        />
+      )}
+
+      {/* Subtle drop cue while dragging an image file over this A5 page */}
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-2 z-[20] flex items-center justify-center rounded border-2 border-dashed border-[#1e3a5f]/70 bg-[#1e3a5f]/[0.06]">
+          <span className="rounded-md bg-[var(--chrome-bg)] px-3.5 py-2 text-xs font-medium text-[#1e3a5f] shadow-sm">
+            Thả ảnh JPG, PNG hoặc WebP vào trang này
+          </span>
+        </div>
+      )}
     </article>
   );
 };

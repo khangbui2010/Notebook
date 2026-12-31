@@ -25,14 +25,26 @@ import {
   saveNtbFile,
   type OpenedNotebookResult,
 } from './services/fileFormat/fileAccess';
-import {getStoredDrafts, saveActiveDraft} from './services/storage/indexedDb';
 import {
+  createInitialImagePlacement,
+  extractImageFilesFromDataTransfer,
+  processImageFile,
+} from './services/images/imageProcessor';
+import {
+  getStoredDrafts,
+  loadAssetsFromDb,
+  saveActiveDraft,
+} from './services/storage/indexedDb';
+import {
+  collectReferencedAssetIds,
   createBlankPage,
   createNewNotebook,
   isPageEmpty,
   type NotebookDocument,
   type NotebookLayoutMode,
   type NotebookPage,
+  type NotebookPageImage,
+  type StoredAssetBlob,
   type StoredDraftRecord,
 } from './types/notebook';
 
@@ -70,6 +82,11 @@ export default function App() {
   const [activeEditor, setActiveEditor] = useState<Editor | null>(null);
   const [syncNonce, setSyncNonce] = useState(0);
   const [pendingFocus, setPendingFocus] = useState<PendingFocusTarget | null>(null);
+  const [selectedImage, setSelectedImage] = useState<{
+    pageId: string;
+    imageId: string;
+  } | null>(null);
+  const [, setAssetUrlVersion] = useState(0);
 
   const [fileHandle, setFileHandle] = useState<FileSystemFileHandle | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
@@ -92,6 +109,9 @@ export default function App() {
   const fileHandleRef = useRef<FileSystemFileHandle | null>(null);
   const fileNameRef = useRef<string | null>(null);
   const isDirtyRef = useRef(false);
+  const selectedImageRef = useRef<{pageId: string; imageId: string} | null>(null);
+  const assetStoreRef = useRef<Map<string, StoredAssetBlob>>(new Map());
+  const assetUrlsRef = useRef<Map<string, string>>(new Map());
   const autosaveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const initialLaunchFileRef = useRef<OpenedNotebookResult | null>(null);
@@ -116,6 +136,41 @@ export default function App() {
     isDirtyRef.current = isDirty;
   }, [isDirty]);
 
+  useEffect(() => {
+    selectedImageRef.current = selectedImage;
+  }, [selectedImage]);
+
+  const revokeAllAssetUrls = useCallback(() => {
+    for (const url of assetUrlsRef.current.values()) {
+      URL.revokeObjectURL(url);
+    }
+    assetUrlsRef.current.clear();
+  }, []);
+
+  // Clean up object URLs on unmount
+  useEffect(() => {
+    return () => revokeAllAssetUrls();
+  }, [revokeAllAssetUrls]);
+
+  const getAssetUrl = useCallback((assetId: string): string | null => {
+    const existing = assetUrlsRef.current.get(assetId);
+    if (existing) return existing;
+    const stored = assetStoreRef.current.get(assetId);
+    if (!stored) return null;
+    const url = URL.createObjectURL(stored.blob);
+    assetUrlsRef.current.set(assetId, url);
+    return url;
+  }, []);
+
+  const replaceAssetStore = useCallback(
+    (nextAssets: Map<string, StoredAssetBlob>) => {
+      revokeAllAssetUrls();
+      assetStoreRef.current = new Map(nextAssets);
+      setAssetUrlVersion((v) => v + 1);
+    },
+    [revokeAllAssetUrls],
+  );
+
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -136,7 +191,13 @@ export default function App() {
     (doc: NotebookDocument, dirtyFlag: boolean, forceRotate = false) => {
       if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = window.setTimeout(() => {
-        void saveActiveDraft(doc, fileNameRef.current, dirtyFlag, forceRotate).then(() => {
+        void saveActiveDraft(
+          doc,
+          fileNameRef.current,
+          dirtyFlag,
+          forceRotate,
+          assetStoreRef.current,
+        ).then(() => {
           void refreshDrafts();
         });
       }, 900);
@@ -154,10 +215,10 @@ export default function App() {
     };
   }, []);
 
-  // Open a notebook into the app cleanly
   const loadNotebook = useCallback(
     async (
       doc: NotebookDocument,
+      nextAssets: Map<string, StoredAssetBlob>,
       nextHandle: FileSystemFileHandle | null,
       nextFileName: string | null,
       markDirty: boolean,
@@ -168,15 +229,18 @@ export default function App() {
           fileNameRef.current,
           isDirtyRef.current,
           true,
+          assetStoreRef.current,
         );
       }
 
+      replaceAssetStore(nextAssets);
       history.resetHistory();
       setNotebook(doc);
       notebookRef.current = doc;
       setCurrentPageIndex(0);
       currentPageIndexRef.current = 0;
       setActiveEditor(null);
+      setSelectedImage(null);
       setFileHandle(nextHandle);
       fileHandleRef.current = nextHandle;
       setFileName(nextFileName);
@@ -189,17 +253,22 @@ export default function App() {
         setPendingFocus({pageId: doc.pages[0].id, position: 'start'});
       }
 
-      await saveActiveDraft(doc, nextFileName, markDirty, false);
+      await saveActiveDraft(doc, nextFileName, markDirty, false, assetStoreRef.current);
       await refreshDrafts();
     },
-    [history, refreshDrafts],
+    [history, refreshDrafts, replaceAssetStore],
   );
 
-  // If a .ntb file launched the app via Windows double-click (launchQueue)
   useEffect(() => {
     registerFileLaunchConsumer(
       (result) => {
-        void loadNotebook(result.document, result.fileHandle, result.fileName, false);
+        void loadNotebook(
+          result.document,
+          result.assets,
+          result.fileHandle,
+          result.fileName,
+          false,
+        );
         showToast(`Đã mở tệp ${result.fileName}`);
       },
       (errMsg) => showToast(errMsg),
@@ -207,11 +276,16 @@ export default function App() {
     if (initialLaunchFileRef.current) {
       const pending = initialLaunchFileRef.current;
       initialLaunchFileRef.current = null;
-      void loadNotebook(pending.document, pending.fileHandle, pending.fileName, false);
+      void loadNotebook(
+        pending.document,
+        pending.assets,
+        pending.fileHandle,
+        pending.fileName,
+        false,
+      );
     }
   }, [loadNotebook, showToast]);
 
-  // Warn before closing tab/window while edits are unsaved to .ntb
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (!isDirtyRef.current) return;
@@ -222,7 +296,6 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, []);
 
-  // Sync window title
   useEffect(() => {
     if (notebook) {
       document.title = `${isDirty ? '* ' : ''}${notebook.meta.name} — Vở Ghi Chép`;
@@ -246,7 +319,201 @@ export default function App() {
     setPendingFocus(null);
   }, []);
 
-  // Regular typing change inside a single page (never re-renders editor content via setContent)
+  const handleSelectImage = useCallback((pageId: string, imageId: string | null) => {
+    if (!imageId) {
+      setSelectedImage((prev) => (prev && prev.pageId === pageId ? null : prev));
+      return;
+    }
+    setSelectedImage({pageId, imageId});
+  }, []);
+
+  // Insert one or more images (toolbar button, drag-and-drop, or Ctrl+V paste)
+  const handleInsertImageFiles = useCallback(
+    async (pageId: string, files: File[], dropRatio?: {x: number; y: number}) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const addedPlacements: NotebookPageImage[] = [];
+      let dedupedCount = 0;
+
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        try {
+          const processed = await processImageFile(file);
+          if (assetStoreRef.current.has(processed.id)) {
+            dedupedCount += 1;
+          } else {
+            assetStoreRef.current.set(processed.id, processed);
+          }
+
+          const offsetRatio = dropRatio
+            ? {
+                x: Math.min(0.92, dropRatio.x + i * 0.03),
+                y: Math.min(0.92, dropRatio.y + i * 0.03),
+              }
+            : files.length > 1
+              ? {x: 0.48 + i * 0.03, y: 0.36 + i * 0.03}
+              : undefined;
+
+          addedPlacements.push(createInitialImagePlacement(processed, offsetRatio));
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Không thể chèn tệp ảnh đã chọn.',
+          );
+        }
+      }
+
+      if (addedPlacements.length === 0) return;
+
+      const latest = notebookRef.current;
+      if (!latest) return;
+      const latestIdx = latest.pages.findIndex((p) => p.id === pageId);
+      if (latestIdx === -1) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = latest.pages.slice();
+      const targetPage = nextPages[latestIdx];
+      nextPages[latestIdx] = {
+        ...targetPage,
+        images: [...(targetPage.images ?? []), ...addedPlacements],
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...latest,
+        meta: {...latest.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setAssetUrlVersion((v) => v + 1);
+      setSelectedImage({
+        pageId,
+        imageId: addedPlacements[addedPlacements.length - 1].id,
+      });
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+
+      if (dedupedCount > 0 && addedPlacements.length === 1) {
+        showToast('Đã chèn ảnh (tự dùng lại bản đã lưu để không trùng).');
+      }
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleUpdateImageGeometry = useCallback(
+    (
+      pageId: string,
+      imageId: string,
+      next: Pick<NotebookPageImage, 'x' | 'y' | 'width' | 'height'>,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const imgs = current.pages[idx].images ?? [];
+      if (!imgs.some((img) => img.id === imageId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        images: imgs.map((img) => (img.id === imageId ? {...img, ...next} : img)),
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleToggleImageLayer = useCallback(
+    (pageId: string, imageId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const imgs = current.pages[idx].images ?? [];
+      if (!imgs.some((img) => img.id === imageId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        images: imgs.map((img) =>
+          img.id === imageId
+            ? {...img, layer: img.layer === 'above' ? 'below' : 'above'}
+            : img,
+        ),
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleDeleteImage = useCallback(
+    (pageId: string, imageId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const imgs = current.pages[idx].images ?? [];
+      if (!imgs.some((img) => img.id === imageId)) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        images: imgs.filter((img) => img.id !== imageId),
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedImage((prev) =>
+        prev && prev.pageId === pageId && prev.imageId === imageId ? null : prev,
+      );
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      // Keep binary blob in `assetStoreRef` during session so Ctrl+Z restores it immediately;
+      // saving to .ntb & IndexedDB GC automatically excludes unreferenced blobs.
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
   const handlePageContentChange = useCallback(
     (pageId: string, content: JSONContent, coalesceKey?: string) => {
       const current = notebookRef.current;
@@ -274,7 +541,6 @@ export default function App() {
     [captureSnapshot, history, scheduleAutosave],
   );
 
-  // Automatic A5 overflow split (typing past line 17, pasting long text, or increasing font size)
   const handlePageOverflow = useCallback(
     (
       pageId: string,
@@ -287,7 +553,6 @@ export default function App() {
       const idx = current.pages.findIndex((p) => p.id === pageId);
       if (idx === -1) return;
 
-      // Record full pre-split snapshot so ONE Ctrl+Z cleanly undoes the entire split/paste
       const snap = captureSnapshot();
       if (snap) history.recordBeforeChange(snap);
 
@@ -299,12 +564,11 @@ export default function App() {
       let targetPageId = pageId;
       let focusPos: PendingFocusTarget['position'] = 'end';
 
-      // Smooth typing at end of page N when page N+1 already exists and is blank -> flow straight into it
       if (
         !isPaste &&
         overflowChunks.length === 1 &&
         idx + 1 < nextPages.length &&
-        isPageEmpty(nextPages[idx + 1].content)
+        isPageEmpty(nextPages[idx + 1].content, nextPages[idx + 1].images)
       ) {
         nextPages[idx + 1] = {
           ...nextPages[idx + 1],
@@ -314,7 +578,6 @@ export default function App() {
         targetPageId = nextPages[idx + 1].id;
         focusPos = isPageEmpty(overflowChunks[0]) ? 'start' : 'end';
       } else {
-        // Insert new A5 pages immediately after current page (never overwrites subsequent pages!)
         const insertedPages: NotebookPage[] = overflowChunks.map((chunk) => ({
           ...createBlankPage(),
           content: chunk,
@@ -360,7 +623,6 @@ export default function App() {
     [captureSnapshot, history, scheduleAutosave, showToast],
   );
 
-  // Notebook-level Undo / Redo (works across page switches, splits, adds, deletes!)
   const applyHistorySnapshot = useCallback(
     (snapshot: NotebookHistorySnapshot) => {
       const current = notebookRef.current;
@@ -381,6 +643,7 @@ export default function App() {
       setNotebook(nextDoc);
       setCurrentPageIndex(safeIdx);
       currentPageIndexRef.current = safeIdx;
+      setSelectedImage(null);
       setIsDirty(true);
       isDirtyRef.current = true;
       setSyncNonce((n) => n + 1);
@@ -422,6 +685,7 @@ export default function App() {
       try {
         const result = await saveNtbFile(
           toSave,
+          assetStoreRef.current,
           fileHandleRef.current,
           fileNameRef.current,
           forceSaveAs,
@@ -437,7 +701,7 @@ export default function App() {
         setIsDirty(false);
         isDirtyRef.current = false;
 
-        await saveActiveDraft(toSave, result.fileName, false, true);
+        await saveActiveDraft(toSave, result.fileName, false, true, assetStoreRef.current);
         await refreshDrafts();
 
         showToast(
@@ -460,7 +724,13 @@ export default function App() {
     try {
       const result = await openNtbFile();
       if (!result) return;
-      await loadNotebook(result.document, result.fileHandle, result.fileName, false);
+      await loadNotebook(
+        result.document,
+        result.assets,
+        result.fileHandle,
+        result.fileName,
+        false,
+      );
       showToast(
         `Đã mở "${result.document.meta.name}" (${result.document.pages.length} trang)`,
       );
@@ -476,9 +746,11 @@ export default function App() {
         return;
       }
       if (action === 'home') {
+        replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
         setActiveEditor(null);
+        setSelectedImage(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -493,16 +765,18 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [history, performOpenFile, refreshDrafts],
+    [history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
   const executePendingAction = useCallback(
     (action: PendingAction) => {
       setPendingAction(null);
       if (action === 'home') {
+        replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
         setActiveEditor(null);
+        setSelectedImage(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -517,10 +791,9 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [history, performOpenFile, refreshDrafts],
+    [history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
-  // Page navigation helpers
   const layoutMode: NotebookLayoutMode = notebook?.meta.pageSettings.layoutMode ?? 'single';
 
   const jumpToPage = useCallback((index: number, focus = false) => {
@@ -529,6 +802,7 @@ export default function App() {
     const clamped = Math.max(0, Math.min(doc.pages.length - 1, index));
     setCurrentPageIndex(clamped);
     currentPageIndexRef.current = clamped;
+    setSelectedImage(null);
     if (focus) {
       setPendingFocus({pageId: doc.pages[clamped].id, position: 'start'});
     }
@@ -578,6 +852,7 @@ export default function App() {
     setNotebook(nextDoc);
     setCurrentPageIndex(insertAt);
     currentPageIndexRef.current = insertAt;
+    setSelectedImage(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setPendingFocus({pageId: newPage.id, position: 'start'});
@@ -605,6 +880,7 @@ export default function App() {
     setNotebook(nextDoc);
     setCurrentPageIndex(nextIdx);
     currentPageIndexRef.current = nextIdx;
+    setSelectedImage(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setSyncNonce((n) => n + 1);
@@ -624,8 +900,7 @@ export default function App() {
       if (snap) history.recordBeforeChange(snap);
 
       const nextPages = current.pages.slice();
-      const nextState = !nextPages[idx].bookmarked;
-      nextPages[idx] = {...nextPages[idx], bookmarked: nextState};
+      nextPages[idx] = {...nextPages[idx], bookmarked: !nextPages[idx].bookmarked};
 
       const nextDoc: NotebookDocument = {
         ...current,
@@ -641,11 +916,15 @@ export default function App() {
     [captureSnapshot, history, scheduleAutosave],
   );
 
-  // Global keyboard shortcuts: Ctrl+S, Ctrl+O, Ctrl+Z, Ctrl+Y, PageUp, PageDown
+  // Global keyboard shortcuts: Ctrl+S, Ctrl+O, Ctrl+Z, Ctrl+Y, PageUp, PageDown, Delete (selected image)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (showNewModal || showDeletePageModal || pendingAction !== null) return;
+
+      const target = event.target as HTMLElement | null;
+      const isInputFocused =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
 
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
@@ -664,22 +943,37 @@ export default function App() {
       }
 
       if (notebookRef.current && mod && key === 'z') {
-        const target = event.target as HTMLElement | null;
-        if (target?.tagName === 'INPUT') return;
+        if (isInputFocused) return;
         event.preventDefault();
-        if (event.shiftKey) {
-          handleRedo();
-        } else {
-          handleUndo();
-        }
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
         return;
       }
 
       if (notebookRef.current && mod && key === 'y') {
-        const target = event.target as HTMLElement | null;
-        if (target?.tagName === 'INPUT') return;
+        if (isInputFocused) return;
         event.preventDefault();
         handleRedo();
+        return;
+      }
+
+      if (
+        notebookRef.current &&
+        selectedImageRef.current &&
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        !isInputFocused &&
+        !target?.isContentEditable
+      ) {
+        event.preventDefault();
+        handleDeleteImage(
+          selectedImageRef.current.pageId,
+          selectedImageRef.current.imageId,
+        );
+        return;
+      }
+
+      if (notebookRef.current && event.key === 'Escape' && selectedImageRef.current) {
+        setSelectedImage(null);
         return;
       }
 
@@ -700,6 +994,7 @@ export default function App() {
     handleSave,
     handleUndo,
     handleRedo,
+    handleDeleteImage,
     handlePrevPage,
     handleNextPage,
     requestAction,
@@ -708,29 +1003,52 @@ export default function App() {
     pendingAction,
   ]);
 
+  // Allow Ctrl+V pasting an image onto the current page even when TipTap is blurred
+  useEffect(() => {
+    const handleGlobalPaste = (event: ClipboardEvent) => {
+      const current = notebookRef.current;
+      if (!current || showNewModal || showDeletePageModal || pendingAction !== null) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable) {
+        return;
+      }
+      const imgFiles = extractImageFilesFromDataTransfer(event.clipboardData);
+      if (imgFiles.length === 0) return;
+      event.preventDefault();
+      const targetPage = current.pages[currentPageIndexRef.current];
+      if (targetPage) {
+        void handleInsertImageFiles(targetPage.id, imgFiles);
+      }
+    };
+    window.addEventListener('paste', handleGlobalPaste);
+    return () => window.removeEventListener('paste', handleGlobalPaste);
+  }, [handleInsertImageFiles, showNewModal, showDeletePageModal, pendingAction]);
+
   const handleCreateNotebook = useCallback(
     (name: string, coverColor: string) => {
       setShowNewModal(false);
       const doc = createNewNotebook(name, coverColor);
-      void loadNotebook(doc, null, null, true);
+      void loadNotebook(doc, new Map(), null, null, true);
     },
     [loadNotebook],
   );
 
   const handleResumeDraft = useCallback(
-    (draft: StoredDraftRecord) => {
-      void loadNotebook(
+    async (draft: StoredDraftRecord) => {
+      const neededIds = collectReferencedAssetIds(draft.document.pages);
+      const loadedAssets = await loadAssetsFromDb(neededIds);
+      await loadNotebook(
         draft.document,
+        loadedAssets,
         null,
         draft.fileName,
         draft.key === 'backup' ? true : draft.isDirtyFromFile,
-      ).then(() => {
-        showToast(
-          draft.key === 'backup'
-            ? 'Đã khôi phục từ bản dự phòng'
-            : `Đã mở lại "${draft.document.meta.name}"`,
-        );
-      });
+      );
+      showToast(
+        draft.key === 'backup'
+          ? 'Đã khôi phục từ bản dự phòng'
+          : `Đã mở lại "${draft.document.meta.name}"`,
+      );
     },
     [loadNotebook, showToast],
   );
@@ -792,7 +1110,6 @@ export default function App() {
     [updateMeta],
   );
 
-  // Determine the 1 or 2 visible pages to mount (keeps 300+ page notebooks silky smooth!)
   const visibleEntries = useMemo(() => {
     if (!notebook) return [];
     const safeIdx = Math.max(0, Math.min(notebook.pages.length - 1, currentPageIndex));
@@ -875,7 +1192,7 @@ export default function App() {
           onApplyUpdate={applyUpdate}
           onOpenNewModal={() => setShowNewModal(true)}
           onOpenFile={() => void performOpenFile()}
-          onResumeDraft={handleResumeDraft}
+          onResumeDraft={(draft) => void handleResumeDraft(draft)}
         />
       ) : (
         <div className="flex h-full flex-col bg-[var(--desk-bg)]">
@@ -904,6 +1221,12 @@ export default function App() {
             onToggleRedMargin={handleToggleRedMargin}
             onToggleAllRedactions={handleToggleAllRedactions}
             onToggleRedactionMark={handleToggleRedactionMark}
+            onPickImageFiles={(files) => {
+              const targetPage = notebook.pages[currentPageIndexRef.current];
+              if (targetPage) {
+                void handleInsertImageFiles(targetPage.id, files);
+              }
+            }}
             onInstall={() => {
               void install();
             }}
@@ -925,7 +1248,20 @@ export default function App() {
                 coverColor={notebook.meta.coverColor}
                 showRedMargin={notebook.meta.pageSettings.showRedMargin}
                 revealedIds={revealedIds}
+                selectedImageId={
+                  selectedImage && selectedImage.pageId === item.page.id
+                    ? selectedImage.imageId
+                    : null
+                }
                 pendingFocus={pendingFocus}
+                getAssetUrl={getAssetUrl}
+                onSelectImage={handleSelectImage}
+                onInsertImageFiles={(pageId, files, dropRatio) => {
+                  void handleInsertImageFiles(pageId, files, dropRatio);
+                }}
+                onUpdateImageGeometry={handleUpdateImageGeometry}
+                onToggleImageLayer={handleToggleImageLayer}
+                onDeleteImage={handleDeleteImage}
                 onConsumeFocus={handleConsumeFocus}
                 onActivate={handleActivatePage}
                 onPageContentChange={handlePageContentChange}
@@ -937,7 +1273,6 @@ export default function App() {
               />
             ))}
 
-            {/* Quiet end-sheet placeholder when 2-page spread has an odd total page count */}
             {layoutMode === 'spread' && visibleEntries.length === 1 && (
               <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[#f8f4ea] text-center">
                 <p className="text-sm text-[var(--text-secondary)]">Trang cuối của vở</p>
@@ -971,7 +1306,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Modals */}
       <NewNotebookModal
         open={showNewModal}
         onClose={() => setShowNewModal(false)}
@@ -981,7 +1315,7 @@ export default function App() {
       <DeletePageModal
         open={showDeletePageModal}
         pageNumber={currentPageIndex + 1}
-        hasContent={!isPageEmpty(currentPageObj?.content)}
+        hasContent={!isPageEmpty(currentPageObj?.content, currentPageObj?.images)}
         onConfirm={handleConfirmDeletePage}
         onCancel={() => setShowDeletePageModal(false)}
       />
@@ -1008,7 +1342,6 @@ export default function App() {
         onClose={() => setShowInstallGuide(false)}
       />
 
-      {/* Quiet Vietnamese feedback toast */}
       {toastMessage && (
         <div
           className="fixed bottom-14 right-5 z-50 rounded-lg border border-[#1e3a5f]/20 bg-[#1f242b] px-4 py-2.5 text-sm text-white shadow-lg"

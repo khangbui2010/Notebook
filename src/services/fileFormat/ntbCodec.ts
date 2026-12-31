@@ -1,18 +1,25 @@
 import type {JSONContent} from '@tiptap/react';
 import JSZip from 'jszip';
 import {NOTEBOOK_FONTS} from '../../editor/fonts';
+import {detectImageMimeFromBytes, type AllowedImageMime} from '../images/imageProcessor';
 import {
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
+  collectReferencedAssetIds,
   createBlankPage,
   createEmptyContent,
+  createImageInstanceId,
   createPageId,
   DEFAULT_PAGE_SETTINGS,
   NTB_FORMAT_VERSION,
+  type NotebookAssetEntry,
   type NotebookDocument,
+  type NotebookImageLayer,
   type NotebookMeta,
   type NotebookPage,
+  type NotebookPageImage,
   type NotebookPageIndexEntry,
+  type StoredAssetBlob,
 } from '../../types/notebook';
 
 const MANIFEST_ENTRY = 'manifest.json';
@@ -21,17 +28,20 @@ const PAGES_FOLDER = 'pages';
 const ASSETS_FOLDER = 'assets';
 
 // Security limits when opening untrusted .ntb ZIP archives
-const MAX_ARCHIVE_COMPRESSED_BYTES = 25 * 1024 * 1024; // 25 MB
-const MAX_TOTAL_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_ARCHIVE_COMPRESSED_BYTES = 100 * 1024 * 1024; // 100 MB (allows photo notebooks)
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MB total budget
 const MAX_JSON_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MB per JSON file
-const MAX_ZIP_ENTRIES = 2000;
+const MAX_IMAGE_ENTRY_BYTES = 15 * 1024 * 1024; // 15 MB per image file
+const MAX_ZIP_ENTRIES = 2500;
 const MAX_PAGES = 1000;
+const MAX_IMAGES_PER_PAGE = 50;
 const MAX_JSON_DEPTH = 20;
 const MAX_NODES_PER_PAGE = 6000;
 const MAX_TEXT_LENGTH_PER_NODE = 50_000;
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_PAGE_PATH_RE = /^pages\/[a-zA-Z0-9._-]{1,80}\.json$/;
+const SAFE_ASSET_PATH_RE = /^assets\/[a-zA-Z0-9._-]{1,96}\.(?:webp|png|jpe?g)$/i;
 const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const SAFE_RGB_COLOR_RE =
   /^rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/;
@@ -48,8 +58,19 @@ const ALLOWED_FONT_VALUES = new Set(
   ]),
 );
 
+const ALLOWED_IMAGE_MIMES = new Set<AllowedImageMime>([
+  'image/webp',
+  'image/png',
+  'image/jpeg',
+]);
+
 interface ManifestFileShape extends NotebookMeta {
   pages?: NotebookPageIndexEntry[];
+}
+
+export interface UnpackedNotebookResult {
+  document: NotebookDocument;
+  assets: Map<string, StoredAssetBlob>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -86,13 +107,11 @@ function sanitizeFontFamily(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed.length > 120) return null;
-  // Block any CSS injection characters
   if (/[;{}()<>\\/*]|url|expression|javascript/i.test(trimmed)) return null;
 
   const lower = trimmed.toLowerCase();
   if (ALLOWED_FONT_VALUES.has(lower)) return trimmed;
 
-  // Match against our bundled Vietnamese font names safely
   for (const font of NOTEBOOK_FONTS) {
     const base = font.id.replace(/-/g, ' ');
     if (lower.includes(base)) {
@@ -158,7 +177,6 @@ function sanitizeMarks(rawMarks: unknown): NonNullable<JSONContent['marks']> | u
         break;
       }
       default:
-        // Unknown / unsafe mark types are strictly dropped
         break;
     }
   }
@@ -166,11 +184,6 @@ function sanitizeMarks(rawMarks: unknown): NonNullable<JSONContent['marks']> | u
   return result.length > 0 ? result : undefined;
 }
 
-/**
- * Strictly sanitizes untrusted TipTap JSON against an explicit allowlist of
- * safe nodes, marks, and attributes. Strips any unknown nodes, scripts, raw HTML,
- * or unexpected attributes.
- */
 export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
   let nodeCount = 0;
 
@@ -228,7 +241,6 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
         };
       }
       default:
-        // Reject unknown node types (script, iframe, raw HTML, etc.)
         return null;
     }
   };
@@ -238,6 +250,38 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
   }
 
   return walkNode(rawContent, 0) ?? createEmptyContent();
+}
+
+function sanitizePageImages(
+  rawImages: unknown,
+  validAssetIds: Set<string>,
+): NotebookPageImage[] {
+  if (!Array.isArray(rawImages)) return [];
+  const results: NotebookPageImage[] = [];
+
+  for (const item of rawImages) {
+    if (results.length >= MAX_IMAGES_PER_PAGE) break;
+    if (!isRecord(item)) continue;
+
+    const rawAssetId = typeof item.assetId === 'string' ? item.assetId : '';
+    if (!SAFE_ID_RE.test(rawAssetId) || !validAssetIds.has(rawAssetId)) continue;
+
+    const rawId = typeof item.id === 'string' ? item.id : '';
+    const id = SAFE_ID_RE.test(rawId) ? rawId : createImageInstanceId();
+
+    const num = (v: unknown, fb: number) =>
+      typeof v === 'number' && Number.isFinite(v) ? v : fb;
+
+    const width = Math.max(0.04, Math.min(1, num(item.width, 0.45)));
+    const height = Math.max(0.03, Math.min(1, num(item.height, 0.25)));
+    const x = Math.max(0, Math.min(1 - width, num(item.x, 0.15)));
+    const y = Math.max(0, Math.min(1 - height, num(item.y, 0.15)));
+    const layer: NotebookImageLayer = item.layer === 'below' ? 'below' : 'above';
+
+    results.push({id, assetId: rawAssetId, x, y, width, height, layer});
+  }
+
+  return results;
 }
 
 interface JSZipInternalStream {
@@ -252,29 +296,24 @@ interface JSZipStreamableObject extends JSZip.JSZipObject {
   internalStream?: (type: 'uint8array') => JSZipInternalStream;
 }
 
-/**
- * Reads a ZIP entry as UTF-8 text while enforcing strict per-entry and cumulative
- * uncompressed byte limits to defeat zip bombs even if archive headers lie.
- */
-async function readEntryTextWithLimit(
+async function readEntryBytesWithLimit(
   entry: JSZip.JSZipObject,
   maxEntryBytes: number,
   budget: {remainingBytes: number},
-): Promise<string> {
+  tooLargeMessage: string,
+): Promise<Uint8Array> {
   const streamable = entry as JSZipStreamableObject;
 
   if (typeof streamable.internalStream !== 'function') {
     const data = await entry.async('uint8array');
     if (data.byteLength > maxEntryBytes) {
-      throw new Error('Một trang trong tệp .ntb vượt quá dung lượng cho phép (2 MB).');
+      throw new Error(tooLargeMessage);
     }
     budget.remainingBytes -= data.byteLength;
     if (budget.remainingBytes < 0) {
-      throw new Error(
-        'Tổng dung lượng giải nén của tệp .ntb vượt quá giới hạn an toàn (50 MB).',
-      );
+      throw new Error('Tổng dung lượng giải nén của tệp .ntb vượt quá giới hạn an toàn (150 MB).');
     }
-    return new TextDecoder('utf-8', {fatal: false}).decode(data);
+    return data;
   }
 
   const internalStream = streamable.internalStream('uint8array');
@@ -291,16 +330,14 @@ async function readEntryTextWithLimit(
         if (total > maxEntryBytes) {
           aborted = true;
           internalStream.pause?.();
-          reject(new Error('Một trang trong tệp .ntb vượt quá dung lượng cho phép (2 MB).'));
+          reject(new Error(tooLargeMessage));
           return;
         }
         if (budget.remainingBytes < 0) {
           aborted = true;
           internalStream.pause?.();
           reject(
-            new Error(
-              'Tổng dung lượng giải nén của tệp .ntb vượt quá giới hạn an toàn (50 MB).',
-            ),
+            new Error('Tổng dung lượng giải nén của tệp .ntb vượt quá giới hạn an toàn (150 MB).'),
           );
           return;
         }
@@ -321,23 +358,68 @@ async function readEntryTextWithLimit(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return combined;
+}
 
-  return new TextDecoder('utf-8', {fatal: false}).decode(combined);
+async function readEntryTextWithLimit(
+  entry: JSZip.JSZipObject,
+  maxEntryBytes: number,
+  budget: {remainingBytes: number},
+): Promise<string> {
+  const bytes = await readEntryBytesWithLimit(
+    entry,
+    maxEntryBytes,
+    budget,
+    'Một trang trong tệp .ntb vượt quá dung lượng cho phép (2 MB).',
+  );
+  return new TextDecoder('utf-8', {fatal: false}).decode(bytes);
 }
 
 /**
  * Serializes a NotebookDocument into a `.ntb` v2 ZIP archive:
- * - manifest.json            (metadata, cover color, version, page index, settings)
- * - pages/page-<id>.json     (one separate JSON file per A5 page)
- * - assets/                  (reserved folder for future embedded images)
+ * - manifest.json            (metadata, cover color, version, page index, referenced assets)
+ * - pages/page-<id>.json     (TipTap JSON + page image placements, ZERO base64)
+ * - assets/<hash>.<ext>      (raw binary image files, deduplicated & garbage-collected)
  */
-export async function packNotebookToNtb(doc: NotebookDocument): Promise<Blob> {
+export async function packNotebookToNtb(
+  doc: NotebookDocument,
+  assetStore: Map<string, StoredAssetBlob>,
+): Promise<Blob> {
   const zip = new JSZip();
+
+  // Only include binary assets that are actually referenced by at least one page.
+  // Duplicate image instances on the same or multiple pages share one assetId.
+  const referencedIds = collectReferencedAssetIds(doc.pages);
+  const manifestAssets: NotebookAssetEntry[] = [];
+  const assetsFolder = zip.folder(ASSETS_FOLDER);
+
+  for (const assetId of referencedIds) {
+    const asset = assetStore.get(assetId);
+    if (!asset || !SAFE_ASSET_PATH_RE.test(asset.path)) continue;
+    const fileNameOnly = asset.path.slice(`${ASSETS_FOLDER}/`.length);
+    assetsFolder?.file(fileNameOnly, asset.blob, {binary: true});
+    manifestAssets.push({
+      id: asset.id,
+      path: asset.path,
+      mimeType: asset.mimeType,
+      width: asset.width,
+      height: asset.height,
+      byteSize: asset.byteSize,
+      createdAt: asset.createdAt,
+    });
+  }
 
   const pagesIndex: NotebookPageIndexEntry[] = doc.pages.map((page) => {
     const safeId = SAFE_ID_RE.test(page.id) ? page.id : createPageId();
     const file = `${PAGES_FOLDER}/page-${safeId}.json`;
-    zip.file(file, JSON.stringify(page.content));
+    const activeImages = (page.images ?? []).filter((img) => referencedIds.has(img.assetId));
+
+    // Keep TipTap `type: 'doc'` + `content` intact at root level for backwards compatibility,
+    // attaching `images` cleanly only when present (no base64 anywhere).
+    const payload =
+      activeImages.length > 0 ? {...page.content, images: activeImages} : page.content;
+    zip.file(file, JSON.stringify(payload));
+
     return {
       id: safeId,
       file,
@@ -355,17 +437,17 @@ export async function packNotebookToNtb(doc: NotebookDocument): Promise<Blob> {
       linesPerPage: A5_LINES_PER_PAGE,
       lineSpacing: A5_LINE_HEIGHT_PX,
     },
+    assets: manifestAssets,
     pages: pagesIndex,
   };
 
   zip.file(MANIFEST_ENTRY, JSON.stringify(manifest, null, 2));
-  zip.folder(ASSETS_FOLDER);
 
   return zip.generateAsync({
     type: 'blob',
     mimeType: 'application/x-ntb-notebook',
     compression: 'DEFLATE',
-    compressionOptions: {level: 6},
+    compressionOptions: {level: 5},
   });
 }
 
@@ -375,15 +457,16 @@ function getInputByteLength(input: Blob | ArrayBuffer | Uint8Array): number {
 }
 
 /**
- * Opens, validates, strictly bounds decompression size, and sanitizes a `.ntb`
- * archive (supports v2 per-page JSON and migrates legacy v1 single content.json).
+ * Opens, validates, strictly bounds decompression size, verifies binary image
+ * magic bytes, and sanitizes a `.ntb` archive (fully compatible with old `.ntb`
+ * files that contain no images).
  */
 export async function unpackNotebookFromNtb(
   input: Blob | ArrayBuffer | Uint8Array,
   fallbackName?: string,
-): Promise<NotebookDocument> {
+): Promise<UnpackedNotebookResult> {
   if (getInputByteLength(input) > MAX_ARCHIVE_COMPRESSED_BYTES) {
-    throw new Error('Tệp .ntb quá lớn (tối đa 25 MB).');
+    throw new Error('Tệp .ntb quá lớn (tối đa 100 MB).');
   }
 
   let zip: JSZip;
@@ -452,6 +535,71 @@ export async function unpackNotebookFromNtb(
       ? rawMeta.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120)
       : cleanFallback.slice(0, 120);
 
+  // Load & validate binary image assets from `assets/` (if any exist)
+  const assetMap = new Map<string, StoredAssetBlob>();
+  const validManifestAssets: NotebookAssetEntry[] = [];
+
+  if (Array.isArray(rawMeta.assets)) {
+    for (const rawAsset of rawMeta.assets) {
+      if (!isRecord(rawAsset)) continue;
+      const assetId = typeof rawAsset.id === 'string' ? rawAsset.id : '';
+      const assetPath = typeof rawAsset.path === 'string' ? rawAsset.path : '';
+      const declaredMime = typeof rawAsset.mimeType === 'string' ? rawAsset.mimeType : '';
+
+      if (!SAFE_ID_RE.test(assetId) || !SAFE_ASSET_PATH_RE.test(assetPath)) continue;
+      if (!ALLOWED_IMAGE_MIMES.has(declaredMime as AllowedImageMime)) continue;
+      if (assetMap.has(assetId)) continue;
+
+      const assetZipEntry = zip.file(assetPath);
+      if (!assetZipEntry || assetZipEntry.dir) continue;
+
+      const bytes = await readEntryBytesWithLimit(
+        assetZipEntry,
+        MAX_IMAGE_ENTRY_BYTES,
+        budget,
+        'Một ảnh trong tệp .ntb vượt quá dung lượng cho phép (15 MB).',
+      );
+      const detectedMime = detectImageMimeFromBytes(bytes);
+      // Verify actual binary magic bytes match JPG, PNG, or WebP
+      if (!detectedMime) continue;
+
+      const blob = new Blob([bytes.slice().buffer], {type: detectedMime});
+      const width =
+        typeof rawAsset.width === 'number' && Number.isFinite(rawAsset.width) && rawAsset.width > 0
+          ? Math.round(rawAsset.width)
+          : 0;
+      const height =
+        typeof rawAsset.height === 'number' && Number.isFinite(rawAsset.height) && rawAsset.height > 0
+          ? Math.round(rawAsset.height)
+          : 0;
+      const createdAt =
+        typeof rawAsset.createdAt === 'string' ? rawAsset.createdAt.slice(0, 40) : now;
+
+      const stored: StoredAssetBlob = {
+        id: assetId,
+        path: assetPath,
+        mimeType: detectedMime,
+        width,
+        height,
+        byteSize: blob.size,
+        createdAt,
+        blob,
+      };
+      assetMap.set(assetId, stored);
+      validManifestAssets.push({
+        id: stored.id,
+        path: stored.path,
+        mimeType: stored.mimeType,
+        width: stored.width,
+        height: stored.height,
+        byteSize: stored.byteSize,
+        createdAt: stored.createdAt,
+      });
+    }
+  }
+
+  const validAssetIds = new Set(assetMap.keys());
+
   const meta: NotebookMeta = {
     id:
       typeof rawMeta.id === 'string' && SAFE_ID_RE.test(rawMeta.id)
@@ -486,10 +634,9 @@ export async function unpackNotebookFromNtb(
       layoutMode: rawSettings.layoutMode === 'spread' ? 'spread' : 'single',
       theme: 'light',
     },
-    assets: [],
+    assets: validManifestAssets,
   };
 
-  // Load v2 per-page JSON files
   if (Array.isArray(rawMeta.pages) && rawMeta.pages.length > 0) {
     if (rawMeta.pages.length > MAX_PAGES) {
       throw new Error(`Số trang trong tệp .ntb vượt quá giới hạn (${MAX_PAGES} trang).`);
@@ -531,20 +678,28 @@ export async function unpackNotebookFromNtb(
       }
       seenIds.add(pageId);
 
+      const pageImages = isRecord(parsedPage)
+        ? sanitizePageImages(parsedPage.images, validAssetIds)
+        : [];
+
       pages.push({
         id: pageId,
         bookmarked: Boolean(rawEntry.bookmarked),
         content: sanitizeNotebookContent(parsedPage),
+        images: pageImages,
       });
     }
 
     return {
-      meta,
-      pages: pages.length > 0 ? pages : [createBlankPage()],
+      document: {
+        meta,
+        pages: pages.length > 0 ? pages : [createBlankPage()],
+      },
+      assets: assetMap,
     };
   }
 
-  // Fallback migration for legacy v1 .ntb archives containing single content.json
+  // Legacy v1 .ntb migration (single content.json, no images)
   const legacyEntry = zip.file(LEGACY_CONTENT_ENTRY);
   if (!legacyEntry || legacyEntry.dir) {
     throw new Error('Tệp .ntb không có dữ liệu trang nào (thiếu pages/ hoặc content.json).');
@@ -562,14 +717,18 @@ export async function unpackNotebookFromNtb(
   }
 
   return {
-    meta,
-    pages: [
-      {
-        id: createPageId(),
-        bookmarked: false,
-        content: sanitizeNotebookContent(rawLegacyContent),
-      },
-    ],
+    document: {
+      meta,
+      pages: [
+        {
+          id: createPageId(),
+          bookmarked: false,
+          content: sanitizeNotebookContent(rawLegacyContent),
+          images: [],
+        },
+      ],
+    },
+    assets: assetMap,
   };
 }
 
