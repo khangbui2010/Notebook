@@ -344,7 +344,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         }}
       />
 
-      {/* Row 1: Top bar — "Kệ vở", notebook name, save status, Save button */}
+      {/* Row 1: Top bar — "Trang chủ", notebook name, save status, Save button */}
       <div className="flex h-11 items-center justify-between gap-3 bg-[var(--chrome-bar-bg)] px-3 sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <button
@@ -352,10 +352,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             onMouseDown={preventFocusLoss}
             onClick={onBackHome}
             className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title="Quay lại kệ vở (màn hình bắt đầu)"
+            title="Quay lại Trang chủ"
           >
             <ChevronLeft className="h-4 w-4" strokeWidth={1.8} />
-            <span>Kệ vở</span>
+            <span>Trang chủ</span>
           </button>
 
           <span className="h-4 w-px shrink-0 bg-[var(--chrome-border)]" aria-hidden="true" />

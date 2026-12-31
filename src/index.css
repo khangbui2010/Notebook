@@ -38,6 +38,7 @@
 @import "mathlive/static.css";
 
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 /*
  * Semantic theme tokens (light mode now; future dark mode only needs to
@@ -1608,3 +1609,203 @@ html.dark .ntb-float-math-block {
   }
 }
 
+/* ================================================================
+ * Home Page: Tactile wooden bookshelf & lightweight SVG/CSS demos
+ * ================================================================ */
+:root {
+  --shelf-top: #c7a073;
+  --shelf-front: #9e7447;
+  --shelf-edge: #7c5832;
+  --shelf-shadow: rgba(45, 31, 15, 0.28);
+  --shelf-grain: rgba(94, 62, 30, 0.14);
+}
+
+html.dark {
+  --shelf-top: #4d3c2d;
+  --shelf-front: #36291e;
+  --shelf-edge: #241b13;
+  --shelf-shadow: rgba(0, 0, 0, 0.52);
+  --shelf-grain: rgba(255, 224, 185, 0.05);
+}
+
+.ntb-wood-plank {
+  position: relative;
+  height: 18px;
+  border-radius: 3px;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent 38px,
+      var(--shelf-grain) 38px,
+      var(--shelf-grain) 40px
+    ),
+    linear-gradient(180deg, var(--shelf-top) 0%, var(--shelf-front) 58%, var(--shelf-edge) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 8px 16px -6px var(--shelf-shadow);
+}
+
+.ntb-wood-plank::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: -7px;
+  height: 7px;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.08) 100%);
+  pointer-events: none;
+}
+
+.ntb-demo-paper {
+  background-color: var(--paper-bg);
+  background-image: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 27px,
+    var(--paper-rule) 27px,
+    var(--paper-rule) 28px
+  );
+  background-position: 0 22px;
+  border: 1px solid var(--paper-border);
+  box-shadow: var(--paper-shadow);
+}
+
+/* Code demo palette matching VS Code Light+ / Dark+ */
+.ntb-demo-code {
+  --dc-bg: #fdfbf6;
+  --dc-gutter: #94a3b8;
+  --dc-text: #1f242b;
+  --dc-kw: #0000ff;
+  --dc-type: #267f99;
+  --dc-fn: #795e26;
+  --dc-num: #098658;
+  --dc-cm: #008000;
+  --dc-pre: #af00db;
+  background: var(--dc-bg);
+  color: var(--dc-text);
+}
+
+html.dark .ntb-demo-code {
+  --dc-bg: #1b1f27;
+  --dc-gutter: #64748b;
+  --dc-text: #d4d4d4;
+  --dc-kw: #569cd6;
+  --dc-type: #4ec9b0;
+  --dc-fn: #dcdcaa;
+  --dc-num: #b5cea8;
+  --dc-cm: #6a9955;
+  --dc-pre: #c586c0;
+}
+
+/* Keyframes (paused unless [data-active="true"], disabled on reduced motion) */
+@keyframes ntb-demo-highlight {
+  0%, 15% { transform: scaleX(0); opacity: 0.4; }
+  40%, 82% { transform: scaleX(1); opacity: 1; }
+  100% { transform: scaleX(0); opacity: 0.25; }
+}
+
+@keyframes ntb-demo-page-tilt {
+  0%, 28%, 100% { transform: perspective(700px) rotateY(0deg); }
+  55%, 72% { transform: perspective(700px) rotateY(-24deg); }
+}
+
+@keyframes ntb-demo-tape-peel {
+  0%, 20% { transform: translateY(0) scaleY(1); opacity: 1; }
+  42%, 72% { transform: translateY(-6px) scaleY(0.18); opacity: 0.16; }
+  92%, 100% { transform: translateY(0) scaleY(1); opacity: 1; }
+}
+
+@keyframes ntb-demo-drag-photo {
+  0%, 16% { transform: translate(0, 0) rotate(-1.5deg); }
+  46%, 68% { transform: translate(22px, -10px) rotate(0.5deg); }
+  92%, 100% { transform: translate(0, 0) rotate(-1.5deg); }
+}
+
+@keyframes ntb-demo-drag-table {
+  0%, 16% { transform: translate(0, 0); }
+  46%, 68% { transform: translate(-14px, 6px); }
+  92%, 100% { transform: translate(0, 0); }
+}
+
+@keyframes ntb-demo-draw-curve {
+  0% { stroke-dashoffset: 360; opacity: 0.4; }
+  42%, 84% { stroke-dashoffset: 0; opacity: 1; }
+  100% { stroke-dashoffset: 0; opacity: 0.4; }
+}
+
+@keyframes ntb-demo-node-pulse {
+  0%, 100% { opacity: 0.92; transform: scale(1); }
+  40%, 60% { opacity: 1; transform: scale(1.08); }
+}
+
+@keyframes ntb-demo-edge-flow {
+  0%, 100% { opacity: 0.35; }
+  35%, 65% { opacity: 1; }
+}
+
+[data-demo-active="true"] .ntb-anim-hl {
+  transform-origin: left center;
+  animation: ntb-demo-highlight 4.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-page {
+  transform-origin: left center;
+  animation: ntb-demo-page-tilt 5.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-tape {
+  transform-origin: top center;
+  animation: ntb-demo-tape-peel 4.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-tape-2 {
+  transform-origin: top center;
+  animation: ntb-demo-tape-peel 4.8s cubic-bezier(0.16, 1, 0.3, 1) 1.6s infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-photo {
+  animation: ntb-demo-drag-photo 5.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-table {
+  animation: ntb-demo-drag-table 5.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-curve {
+  stroke-dasharray: 360;
+  animation: ntb-demo-draw-curve 5s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-curve-2 {
+  stroke-dasharray: 360;
+  animation: ntb-demo-draw-curve 5s cubic-bezier(0.22, 1, 0.36, 1) 0.9s infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-node {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ntb-demo-node-pulse 3.6s ease-in-out infinite;
+}
+
+[data-demo-active="true"] .ntb-anim-edge {
+  animation: ntb-demo-edge-flow 3.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-demo-active] .ntb-anim-hl,
+  [data-demo-active] .ntb-anim-page,
+  [data-demo-active] .ntb-anim-tape,
+  [data-demo-active] .ntb-anim-tape-2,
+  [data-demo-active] .ntb-anim-photo,
+  [data-demo-active] .ntb-anim-table,
+  [data-demo-active] .ntb-anim-curve,
+  [data-demo-active] .ntb-anim-curve-2,
+  [data-demo-active] .ntb-anim-node,
+  [data-demo-active] .ntb-anim-edge {
+    animation: none !important;
+    transform: none !important;
+    stroke-dashoffset: 0 !important;
+  }
+}

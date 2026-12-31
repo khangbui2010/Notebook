@@ -5,6 +5,7 @@ interface NotebookCoverProps {
   name: string;
   coverColor: string;
   size?: 'sm' | 'md' | 'lg';
+  showRibbon?: boolean;
   className?: string;
 }
 
@@ -12,6 +13,7 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
   name,
   coverColor,
   size = 'md',
+  showRibbon = true,
   className = '',
 }) => {
   const palette = getCoverOption(coverColor);
@@ -65,13 +67,15 @@ export const NotebookCover: React.FC<NotebookCoverProps> = ({
       </div>
 
       {/* Top bookmark ribbon */}
-      <svg
-        viewBox="0 0 24 38"
-        className={`absolute -top-0.5 right-[14%] ${size === 'sm' ? 'w-3' : size === 'lg' ? 'w-7' : 'w-5'}`}
-        aria-hidden="true"
-      >
-        <path d="M0 0H24V38L12 28L0 38V0Z" fill={palette.ribbon} />
-      </svg>
+      {showRibbon && (
+        <svg
+          viewBox="0 0 24 38"
+          className={`absolute -top-0.5 right-[14%] ${size === 'sm' ? 'w-3' : size === 'lg' ? 'w-7' : 'w-5'}`}
+          aria-hidden="true"
+        >
+          <path d="M0 0H24V38L12 28L0 38V0Z" fill={palette.ribbon} />
+        </svg>
+      )}
 
       {/* Cream label sticker on front cover */}
       <div

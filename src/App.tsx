@@ -3522,6 +3522,113 @@ export default function App() {
     }
   }, [trashModal, refreshDrafts, showToast]);
 
+  const handleRenameNotebookFromHome = useCallback(
+    async (group: StoredNotebookDraftGroup, nextName: string) => {
+      const target = group.active ?? group.backup;
+      const trimmed = nextName.trim();
+      if (!target || !trimmed) return;
+      try {
+        const updatedDoc: NotebookDocument = {
+          ...target.document,
+          meta: {
+            ...target.document.meta,
+            name: trimmed.slice(0, 80),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+        const neededIds = collectReferencedAssetIds(updatedDoc.pages);
+        const assets = await loadAssetsFromDb(neededIds);
+        const nextDirty = target.isDirtyFromFile || Boolean(target.fileName);
+        await saveActiveDraft(updatedDoc, target.fileName, nextDirty, false, assets);
+        await refreshDrafts();
+        showToast(`Đã đổi tên thành “${updatedDoc.meta.name}”`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Không thể đổi tên vở.');
+      }
+    },
+    [refreshDrafts, showToast],
+  );
+
+  const handleChangeNotebookColorFromHome = useCallback(
+    async (group: StoredNotebookDraftGroup, nextColor: string) => {
+      const target = group.active ?? group.backup;
+      if (!target) return;
+      try {
+        const updatedDoc: NotebookDocument = {
+          ...target.document,
+          meta: {
+            ...target.document.meta,
+            coverColor: nextColor,
+            updatedAt: new Date().toISOString(),
+          },
+        };
+        const neededIds = collectReferencedAssetIds(updatedDoc.pages);
+        const assets = await loadAssetsFromDb(neededIds);
+        const nextDirty = target.isDirtyFromFile || Boolean(target.fileName);
+        await saveActiveDraft(updatedDoc, target.fileName, nextDirty, false, assets);
+        await refreshDrafts();
+        showToast(`Đã đổi màu bìa cho “${updatedDoc.meta.name}”`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Không thể đổi màu bìa.');
+      }
+    },
+    [refreshDrafts, showToast],
+  );
+
+  const handleSaveNotebookToFileFromHome = useCallback(
+    async (group: StoredNotebookDraftGroup) => {
+      const target = group.active ?? group.backup;
+      if (!target) return;
+      try {
+        const neededIds = collectReferencedAssetIds(target.document.pages);
+        const [assets, storedHandle] = await Promise.all([
+          loadAssetsFromDb(neededIds),
+          loadFileHandleForNotebook(target.notebookId),
+        ]);
+        const isOnlyBackup = !group.active && Boolean(group.backup);
+        const result = await saveNtbFile(
+          target.document,
+          assets,
+          storedHandle?.handle ?? null,
+          storedHandle?.fileName || target.fileName,
+          {
+            lastKnownModified: storedHandle?.lastKnownModified ?? null,
+            requireBackupConfirm: isOnlyBackup,
+          },
+        );
+        if (result.cancelled) return;
+        if (result.conflict) {
+          showToast('Tệp trên máy đã thay đổi hoặc là bản dự phòng. Hãy mở vở để xác nhận lưu.');
+          return;
+        }
+        if (!result.saved) {
+          showToast(result.errorMessage ?? 'Không thể lưu vở ra tệp.');
+          return;
+        }
+        if (result.fileHandle) {
+          await saveFileHandleForNotebook(
+            target.notebookId,
+            result.fileHandle,
+            result.fileName,
+            result.lastModified,
+          );
+        }
+        if (!result.usedFallbackDownload && target.kind === 'active') {
+          await saveActiveDraft(target.document, result.fileName, false, false, assets);
+          await refreshDrafts();
+        }
+        showToast(
+          result.usedFallbackDownload
+            ? `Đã tải xuống tệp “${result.fileName}”`
+            : `Đã lưu “${target.document.meta.name}” vào tệp “${result.fileName}”`,
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Không thể lưu vở ra tệp.');
+      }
+    },
+    [refreshDrafts, showToast],
+  );
+
   const handleRestoreFromTrash = useCallback(
     async (record: StoredTrashRecord) => {
       try {
@@ -4372,6 +4479,9 @@ export default function App() {
           onOpenNewModal={() => setShowNewModal(true)}
           onOpenFile={() => void performOpenFile()}
           onResumeDraft={(draft) => void handleResumeDraft(draft)}
+          onRenameNotebook={handleRenameNotebookFromHome}
+          onChangeNotebookColor={handleChangeNotebookColorFromHome}
+          onSaveNotebookToFile={handleSaveNotebookToFileFromHome}
           onRequestDeleteNotebook={handleRequestDeleteNotebook}
           onRestoreFromTrash={(record) => void handleRestoreFromTrash(record)}
           onRequestPermanentDelete={handleRequestPermanentDelete}
