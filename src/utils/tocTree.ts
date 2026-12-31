@@ -195,6 +195,33 @@ export function flattenVisibleTocTree(
   return result;
 }
 
+export interface TocSiblingMoveState {
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  prevSiblingId: string | null;
+  nextSiblingId: string | null;
+}
+
+export function getTocSiblingMoveState(
+  items: TocItem[],
+): Map<string, TocSiblingMoveState> {
+  const childrenMap = buildChildrenMap(items);
+  const stateMap = new Map<string, TocSiblingMoveState>();
+  for (const siblings of childrenMap.values()) {
+    for (let i = 0; i < siblings.length; i += 1) {
+      const prev = i > 0 ? siblings[i - 1] : null;
+      const next = i < siblings.length - 1 ? siblings[i + 1] : null;
+      stateMap.set(siblings[i].id, {
+        canMoveUp: prev !== null,
+        canMoveDown: next !== null,
+        prevSiblingId: prev?.id ?? null,
+        nextSiblingId: next?.id ?? null,
+      });
+    }
+  }
+  return stateMap;
+}
+
 export function moveTocItem(
   items: TocItem[],
   draggedId: string,
@@ -210,15 +237,19 @@ export function moveTocItem(
   }
 
   const dragged = items[draggedIdx];
-  const withoutDragged = items.filter((i) => i.id !== draggedId);
+  const subtreeIds = collectSubtreeIds(items, draggedId);
+  const subtreeItems = items.filter((i) => subtreeIds.has(i.id));
+  const withoutDragged = items.filter((i) => !subtreeIds.has(i.id));
 
   // Move to root top-level
   if (targetId === null) {
-    const moved: TocItem = {...dragged, parentId: null};
+    const movedBlock: TocItem[] = subtreeItems.map((entry) =>
+      entry.id === dragged.id ? {...entry, parentId: null} : entry,
+    );
     if (position === 'before') {
-      return [moved, ...withoutDragged];
+      return [...movedBlock, ...withoutDragged];
     }
-    return [...withoutDragged, moved];
+    return [...withoutDragged, ...movedBlock];
   }
 
   const targetIdx = withoutDragged.findIndex((i) => i.id === targetId);
@@ -226,24 +257,36 @@ export function moveTocItem(
   const target = withoutDragged[targetIdx];
 
   if (position === 'inside') {
-    const moved: TocItem = {...dragged, parentId: target.id};
-    // Insert right after the target's existing direct/last item for tidy ordering
+    const movedBlock: TocItem[] = subtreeItems.map((entry) =>
+      entry.id === dragged.id ? {...entry, parentId: target.id} : entry,
+    );
+    const targetSubtreeIds = collectSubtreeIds(withoutDragged, target.id);
     let insertAt = targetIdx + 1;
-    while (
-      insertAt < withoutDragged.length &&
-      withoutDragged[insertAt].parentId === target.id
-    ) {
-      insertAt += 1;
+    for (let i = targetIdx + 1; i < withoutDragged.length; i += 1) {
+      if (targetSubtreeIds.has(withoutDragged[i].id)) {
+        insertAt = i + 1;
+      }
     }
     const next = withoutDragged.slice();
-    next.splice(insertAt, 0, moved);
+    next.splice(insertAt, 0, ...movedBlock);
     return next;
   }
 
-  const moved: TocItem = {...dragged, parentId: target.parentId};
-  const insertAt = position === 'before' ? targetIdx : targetIdx + 1;
+  const movedBlock: TocItem[] = subtreeItems.map((entry) =>
+    entry.id === dragged.id ? {...entry, parentId: target.parentId} : entry,
+  );
+  let insertAt = targetIdx;
+  if (position === 'after') {
+    const targetSubtreeIds = collectSubtreeIds(withoutDragged, target.id);
+    insertAt = targetIdx + 1;
+    for (let i = targetIdx + 1; i < withoutDragged.length; i += 1) {
+      if (targetSubtreeIds.has(withoutDragged[i].id)) {
+        insertAt = i + 1;
+      }
+    }
+  }
   const next = withoutDragged.slice();
-  next.splice(insertAt, 0, moved);
+  next.splice(insertAt, 0, ...movedBlock);
   return next;
 }
 

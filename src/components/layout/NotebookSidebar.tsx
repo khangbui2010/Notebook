@@ -1,5 +1,7 @@
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Bookmark,
   BookOpen,
   Check,
@@ -13,7 +15,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import type {SearchMatch} from '../../editor/search/notebookSearch';
 import type {NotebookPage, TocItem} from '../../types/notebook';
 import {
@@ -23,6 +26,7 @@ import {
   extractCollapsedIdsFromStorage,
   flattenVisibleTocTree,
   getAncestorIds,
+  getTocSiblingMoveState,
   isDescendantOrSelf,
   resolveTocLocation,
   saveCollapsedIdsToStorage,
@@ -35,6 +39,176 @@ type DropPosition = 'before' | 'after' | 'inside';
 interface PendingInlineCreate {
   parentId: string | null;
 }
+
+type TocContextMenuState =
+  | {kind: 'root'; x: number; y: number}
+  | {kind: 'item'; itemId: string; x: number; y: number};
+
+interface TocContextMenuProps {
+  menu: TocContextMenuState;
+  item: TocItem | null;
+  onClose: () => void;
+  onAddRoot: () => void;
+  onAddChild: (itemId: string) => void;
+  onAttachPosition: (itemId: string) => void;
+  onRename: (itemId: string) => void;
+  onDelete: (item: TocItem) => void;
+}
+
+const MENU_VIEWPORT_MARGIN = 8;
+
+const TocContextMenu: React.FC<TocContextMenuProps> = ({
+  menu,
+  item,
+  onClose,
+  onAddRoot,
+  onAddChild,
+  onAttachPosition,
+  onRename,
+  onDelete,
+}) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{left: number; top: number}>(() => ({
+    left: menu.x,
+    top: menu.y,
+  }));
+  const [ready, setReady] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const maxLeft = Math.max(MENU_VIEWPORT_MARGIN, vw - rect.width - MENU_VIEWPORT_MARGIN);
+    const maxTop = Math.max(MENU_VIEWPORT_MARGIN, vh - rect.height - MENU_VIEWPORT_MARGIN);
+    const left = Math.min(Math.max(MENU_VIEWPORT_MARGIN, menu.x), maxLeft);
+    const top = Math.min(Math.max(MENU_VIEWPORT_MARGIN, menu.y), maxTop);
+    setCoords({left, top});
+    setReady(true);
+  }, [menu.x, menu.y, menu.kind, item?.id]);
+
+  useEffect(() => {
+    const handlePointerDown = (e: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    const handleDismiss = () => onClose();
+
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleDismiss);
+    window.addEventListener('scroll', handleDismiss, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleDismiss);
+      window.removeEventListener('scroll', handleDismiss, true);
+    };
+  }, [onClose]);
+
+  if (menu.kind === 'item' && !item) return null;
+  if (typeof document === 'undefined') return null;
+
+  const itemClass =
+    'flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)] focus:bg-[var(--chrome-hover)] focus:outline-none';
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={menu.kind === 'root' ? 'Thao tác mục lục gốc' : `Thao tác mục ${item?.title ?? ''}`}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      style={{
+        left: `${coords.left}px`,
+        top: `${coords.top}px`,
+        visibility: ready ? 'visible' : 'hidden',
+      }}
+      className="fixed z-[80] min-w-[230px] max-w-[calc(100vw-16px)] rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] p-1 shadow-xl"
+    >
+      {menu.kind === 'root' ? (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onClose();
+            onAddRoot();
+          }}
+          className={itemClass}
+        >
+          <Plus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={2.1} />
+          <span>Thêm mục lớn</span>
+        </button>
+      ) : (
+        item && (
+          <>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                onAddChild(item.id);
+              }}
+              className={itemClass}
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={2} />
+              <span>Thêm mục con</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                onAttachPosition(item.id);
+              }}
+              className={itemClass}
+            >
+              <Link2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.9} />
+              <span>Gắn vào dòng hiện tại (đổi vị trí)</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                onRename(item.id);
+              }}
+              className={itemClass}
+            >
+              <Pencil className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.9} />
+              <span>Đổi tên</span>
+            </button>
+            <div className="my-1 border-t border-[var(--chrome-border)]" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose();
+                onDelete(item);
+              }}
+              className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--surface-danger-ink)] transition-colors hover:bg-[var(--surface-danger-bg)] focus:bg-[var(--surface-danger-bg)] focus:outline-none"
+            >
+              <Trash2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+              <span>Xóa</span>
+            </button>
+          </>
+        )
+      )}
+    </div>,
+    document.body,
+  );
+};
 
 interface NotebookSidebarProps {
   open: boolean;
@@ -378,6 +552,7 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
     const [pendingCreate, setPendingCreate] = useState<PendingInlineCreate | null>(null);
     const [renamingId, setRenamingId] = useState<string | null>(null);
     const [attachOpenId, setAttachOpenId] = useState<string | null>(null);
+    const [contextMenu, setContextMenu] = useState<TocContextMenuState | null>(null);
     const [draggedId, setDraggedId] = useState<string | null>(null);
     const [dropTarget, setDropTarget] = useState<{
       id: string | null;
@@ -389,13 +564,24 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
 
     const listContainerRef = useRef<HTMLDivElement>(null);
 
+    const closeContextMenu = useCallback(() => {
+      setContextMenu(null);
+    }, []);
+
     // Reload collapsed branches whenever active notebook changes
     useEffect(() => {
       setCollapsedIds(extractCollapsedIdsFromStorage(notebookId));
       setPendingCreate(null);
       setRenamingId(null);
       setAttachOpenId(null);
+      setContextMenu(null);
     }, [notebookId]);
+
+    useEffect(() => {
+      if (!open || activeTab !== 'toc') {
+        setContextMenu(null);
+      }
+    }, [open, activeTab]);
 
     useEffect(() => {
       if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -447,6 +633,14 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
       () => flattenVisibleTocTree(tocItems, collapsedIds),
       [tocItems, collapsedIds],
     );
+    const siblingMoveMap = useMemo(
+      () => getTocSiblingMoveState(tocItems),
+      [tocItems],
+    );
+    const contextMenuTargetItem = useMemo(() => {
+      if (!contextMenu || contextMenu.kind !== 'item') return null;
+      return tocItems.find((entry) => entry.id === contextMenu.itemId) ?? null;
+    }, [contextMenu, tocItems]);
 
     // Lightweight metadata-only projection for Bookmarks tab (never mounts other editors)
     const bookmarks = useMemo(() => {
@@ -552,6 +746,7 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
     );
 
     const handleRowDragStart = useCallback((e: React.DragEvent, id: string) => {
+      setContextMenu(null);
       setDraggedId(id);
       setDropTarget(null);
       e.dataTransfer.effectAllowed = 'move';
@@ -690,6 +885,11 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
               <div
                 onDragOver={handleRootDragOver}
                 onDrop={handleRootDrop}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setContextMenu({kind: 'root', x: e.clientX, y: e.clientY});
+                }}
                 className={`group mb-1 flex items-center gap-1.5 rounded-md border px-2 py-1.5 transition-colors ${
                   dropTarget && dropTarget.id === null
                     ? 'border-[var(--accent)] bg-[var(--chrome-active)]'
@@ -756,6 +956,12 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
                     const isUnassigned = location.status === 'unassigned';
                     const isMissing = location.status === 'missing';
                     const isDragging = draggedId === item.id;
+                    const moveState = siblingMoveMap.get(item.id) ?? {
+                      canMoveUp: false,
+                      canMoveDown: false,
+                      prevSiblingId: null,
+                      nextSiblingId: null,
+                    };
                     const currentDropPos =
                       dropTarget && dropTarget.id === item.id ? dropTarget.position : null;
 
@@ -795,6 +1001,16 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
                             onDragOver={(e) => handleRowDragOver(e, item.id)}
                             onDrop={(e) => handleRowDrop(e, item.id)}
                             onDragEnd={handleDragEnd}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setContextMenu({
+                                kind: 'item',
+                                itemId: item.id,
+                                x: e.clientX,
+                                y: e.clientY,
+                              });
+                            }}
                             className={`group relative flex items-center rounded-r-md pr-1 transition-colors ${rowTone} ${dropClass} ${
                               isSearchHit
                                 ? 'ring-1 ring-inset ring-amber-500/80 bg-amber-500/15'
@@ -854,58 +1070,51 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
                               </span>
                             </button>
 
-                            {/* Hover actions (shown on hover or keyboard focus) */}
+                            {/* Hover actions: only ↑ ↓ reorder buttons */}
                             <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                               <button
                                 type="button"
+                                disabled={!moveState.canMoveUp}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleStartCreateChild(item.id);
+                                  if (!moveState.prevSiblingId) return;
+                                  onMoveTocItem(item.id, moveState.prevSiblingId, 'before');
                                 }}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--accent)]"
-                                title="Thêm mục con"
-                                aria-label={`Thêm mục con cho ${item.title}`}
+                                className={`inline-flex h-5 w-5 items-center justify-center rounded ${
+                                  moveState.canMoveUp
+                                    ? 'text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--accent)]'
+                                    : 'cursor-not-allowed text-[var(--text-muted)] opacity-35'
+                                }`}
+                                title={
+                                  moveState.canMoveUp
+                                    ? 'Di chuyển lên'
+                                    : 'Không thể di chuyển lên'
+                                }
+                                aria-label={`Di chuyển ${item.title} lên`}
                               >
-                                <Plus className="h-3 w-3" strokeWidth={2.1} />
+                                <ArrowUp className="h-3 w-3" strokeWidth={2.1} />
                               </button>
                               <button
                                 type="button"
+                                disabled={!moveState.canMoveDown}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setAttachOpenId((prev) =>
-                                    prev === item.id ? null : item.id,
-                                  );
+                                  if (!moveState.nextSiblingId) return;
+                                  onMoveTocItem(item.id, moveState.nextSiblingId, 'after');
                                 }}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--accent)]"
-                                title="Gắn / đổi vị trí"
-                                aria-label={`Gắn vị trí cho ${item.title}`}
+                                className={`inline-flex h-5 w-5 items-center justify-center rounded ${
+                                  moveState.canMoveDown
+                                    ? 'text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--accent)]'
+                                    : 'cursor-not-allowed text-[var(--text-muted)] opacity-35'
+                                }`}
+                                title={
+                                  moveState.canMoveDown
+                                    ? 'Di chuyển xuống'
+                                    : 'Không thể di chuyển xuống'
+                                }
+                                aria-label={`Di chuyển ${item.title} xuống`}
                               >
-                                <Link2 className="h-3 w-3" strokeWidth={1.9} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setAttachOpenId(null);
-                                  setRenamingId(item.id);
-                                }}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
-                                title="Đổi tên"
-                                aria-label={`Đổi tên ${item.title}`}
-                              >
-                                <Pencil className="h-3 w-3" strokeWidth={1.9} />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleRequestDelete(item);
-                                }}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--surface-danger-ink)] hover:bg-[var(--surface-danger-bg)]"
-                                title="Xóa mục"
-                                aria-label={`Xóa ${item.title}`}
-                              >
-                                <Trash2 className="h-3 w-3" strokeWidth={1.9} />
+                                <ArrowDown className="h-3 w-3" strokeWidth={2.1} />
                               </button>
                             </div>
 
@@ -1005,6 +1214,25 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
       </aside>
     );
 
+    const contextMenuPortal = contextMenu && (
+      <TocContextMenu
+        menu={contextMenu}
+        item={contextMenuTargetItem}
+        onClose={closeContextMenu}
+        onAddRoot={() => handleStartCreateChild(null)}
+        onAddChild={(itemId) => handleStartCreateChild(itemId)}
+        onAttachPosition={(itemId) => {
+          setRenamingId(null);
+          setAttachOpenId(itemId);
+        }}
+        onRename={(itemId) => {
+          setAttachOpenId(null);
+          setRenamingId(itemId);
+        }}
+        onDelete={handleRequestDelete}
+      />
+    );
+
     if (!open) {
       return toggleButton;
     }
@@ -1019,6 +1247,7 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
           />
           <div className="absolute inset-y-0 left-0 z-30 flex">{panelContent}</div>
           {toggleButton}
+          {contextMenuPortal}
         </>
       );
     }
@@ -1027,6 +1256,7 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
       <>
         {panelContent}
         {toggleButton}
+        {contextMenuPortal}
       </>
     );
   },
