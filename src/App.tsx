@@ -18,7 +18,7 @@ import type {
 import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
 import {NotebookSidebar} from './components/layout/NotebookSidebar';
-import {PageViewport} from './components/layout/PageViewport';
+import {PageViewport, type PendingScrollRestore} from './components/layout/PageViewport';
 import {BookmarkModal} from './components/modals/BookmarkModal';
 import {DeletePageModal} from './components/modals/DeletePageModal';
 import {DeleteTocModal} from './components/modals/DeleteTocModal';
@@ -46,7 +46,7 @@ import {StartScreen} from './components/screens/StartScreen';
 import {createNotebookExtensions} from './editor/extensions';
 import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
-import type {PresetMarkJson} from './editor/extensions/presetMarks';
+import {serializePresetMarks, type PresetMarkJson} from './editor/extensions/presetMarks';
 import {splitDocIntoA5Pages} from './editor/pagination/overflowEngine';
 import {findAllMatchesInNotebook} from './editor/search/notebookSearch';
 import {
@@ -109,6 +109,8 @@ import {
   type NotebookPageGraph,
   type NotebookPageImage,
   type NotebookPageMathFloat,
+  type NotebookRibbonTab,
+  type NotebookSidebarTab,
   type StoredAssetBlob,
   type StoredDraftRecord,
   type StoredNotebookDraftGroup,
@@ -126,8 +128,10 @@ import {
 } from './utils/tocTree';
 import {
   clearNotebookViewState,
+  getLastOpenNotebookId,
   loadNotebookViewState,
   saveNotebookViewState,
+  setLastOpenNotebookId,
 } from './utils/viewState';
 
 type PendingAction = 'home' | 'new' | 'open' | null;
@@ -229,6 +233,11 @@ export default function App() {
       return false;
     }
   });
+  const [sidebarTab, setSidebarTab] = useState<NotebookSidebarTab>('toc');
+  const [ribbonTab, setRibbonTab] = useState<NotebookRibbonTab>('home');
+  const [checkingStartupNotebook, setCheckingStartupNotebook] = useState<boolean>(() =>
+    Boolean(getLastOpenNotebookId()),
+  );
   const [bookmarkModal, setBookmarkModal] = useState<{
     open: boolean;
     mode: 'create' | 'edit';
@@ -307,14 +316,31 @@ export default function App() {
   const [fitToScreen, setFitToScreen] = useState(true);
   const [fitZoom, setFitZoom] = useState(1);
   const [manualZoom, setManualZoom] = useState(1);
+  const [pendingScrollRestore, setPendingScrollRestore] =
+    useState<PendingScrollRestore | null>(null);
 
   const effectiveZoom = fitToScreen ? fitZoom : manualZoom;
 
   const notebookRef = useRef<NotebookDocument | null>(null);
+  const activeEditorRef = useRef<Editor | null>(null);
+  const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const currentPageIndexRef = useRef(0);
   const viewLayoutModeRef = useRef<NotebookLayoutMode>('single');
+  const fitToScreenRef = useRef(true);
+  const manualZoomRef = useRef(1);
+  const ribbonTabRef = useRef<NotebookRibbonTab>('home');
+  const sidebarOpenRef = useRef(sidebarOpen);
+  const sidebarTabRef = useRef<NotebookSidebarTab>('toc');
   const lastKnownCursorPosRef = useRef<number>(1);
+  const lastKnownScrollRef = useRef<{scrollLeft: number; scrollTop: number}>({
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
+  const pendingScrollRestoreRef = useRef<PendingScrollRestore | null>(null);
+  const scrollRestoreNonceRef = useRef(0);
   const viewStateSaveTimerRef = useRef<number | null>(null);
+  const fileLaunchClaimedRef = useRef(false);
+  const startupAutoOpenDoneRef = useRef(false);
   const fileHandleRef = useRef<FileSystemFileHandle | null>(null);
   const fileNameRef = useRef<string | null>(null);
   const lastKnownFileModifiedRef = useRef<number | null>(null);
@@ -346,6 +372,34 @@ export default function App() {
   useEffect(() => {
     currentPageIndexRef.current = currentPageIndex;
   }, [currentPageIndex]);
+
+  useEffect(() => {
+    activeEditorRef.current = activeEditor;
+  }, [activeEditor]);
+
+  useEffect(() => {
+    fitToScreenRef.current = fitToScreen;
+  }, [fitToScreen]);
+
+  useEffect(() => {
+    manualZoomRef.current = manualZoom;
+  }, [manualZoom]);
+
+  useEffect(() => {
+    ribbonTabRef.current = ribbonTab;
+  }, [ribbonTab]);
+
+  useEffect(() => {
+    sidebarOpenRef.current = sidebarOpen;
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    sidebarTabRef.current = sidebarTab;
+  }, [sidebarTab]);
+
+  useEffect(() => {
+    pendingScrollRestoreRef.current = pendingScrollRestore;
+  }, [pendingScrollRestore]);
 
   useEffect(() => {
     fileHandleRef.current = fileHandle;
@@ -418,12 +472,30 @@ export default function App() {
 
   const refreshDrafts = useCallback(async () => {
     const expiredIds = await purgeExpiredTrash();
+    const lastOpenId = getLastOpenNotebookId();
     for (const id of expiredIds) {
       clearNotebookViewState(id);
+      if (lastOpenId && lastOpenId === id) {
+        setLastOpenNotebookId(null);
+      }
     }
     const [groups, trashed] = await Promise.all([getStoredDrafts(), getTrashRecords()]);
     setDraftGroups(groups);
     setTrashRecords(trashed);
+  }, []);
+
+  const readCurrentPresetMarksForViewState = useCallback((): PresetMarkJson[] | null => {
+    const ed = activeEditorRef.current;
+    if (ed && !ed.isDestroyed) {
+      if (ed.state.selection.empty && ed.state.storedMarks !== null) {
+        return serializePresetMarks(ed.state.storedMarks);
+      }
+      if (presetMarksRef.current !== null) {
+        return presetMarksRef.current;
+      }
+      return serializePresetMarks(ed.state.selection.$from.marks());
+    }
+    return presetMarksRef.current;
   }, []);
 
   const flushViewState = useCallback(() => {
@@ -433,15 +505,55 @@ export default function App() {
     }
     const doc = notebookRef.current;
     if (!doc) return;
+
+    const ed = activeEditorRef.current;
+    if (ed && !ed.isDestroyed) {
+      lastKnownCursorPosRef.current = Math.max(1, ed.state.selection.from);
+    }
+
+    const pendingScroll = pendingScrollRestoreRef.current;
+    const viewportEl = viewportContainerRef.current;
+    let scrollLeft = lastKnownScrollRef.current.scrollLeft;
+    let scrollTop = lastKnownScrollRef.current.scrollTop;
+    if (pendingScroll) {
+      scrollLeft = pendingScroll.scrollLeft;
+      scrollTop = pendingScroll.scrollTop;
+    } else if (viewportEl) {
+      scrollLeft = viewportEl.scrollLeft;
+      scrollTop = viewportEl.scrollTop;
+      lastKnownScrollRef.current = {scrollLeft, scrollTop};
+    }
+
     const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
     const page = doc.pages[clampedIdx];
     saveNotebookViewState(doc.meta.id, {
       pageIndex: clampedIdx,
       pageId: page?.id,
       cursorPos: lastKnownCursorPosRef.current,
+      scrollLeft,
+      scrollTop,
       layoutMode: viewLayoutModeRef.current,
+      fitToScreen: fitToScreenRef.current,
+      manualZoom: manualZoomRef.current,
+      ribbonTab: ribbonTabRef.current,
+      sidebarOpen: sidebarOpenRef.current,
+      sidebarTab: sidebarTabRef.current,
+      presetMarks: readCurrentPresetMarksForViewState(),
+      lastHighlightColor: lastHighlightColorRef.current,
     });
-  }, []);
+    setLastOpenNotebookId(doc.meta.id);
+  }, [readCurrentPresetMarksForViewState]);
+
+  const scheduleViewStateSave = useCallback(() => {
+    if (!notebookRef.current) return;
+    if (viewStateSaveTimerRef.current !== null) {
+      window.clearTimeout(viewStateSaveTimerRef.current);
+    }
+    viewStateSaveTimerRef.current = window.setTimeout(() => {
+      viewStateSaveTimerRef.current = null;
+      flushViewState();
+    }, 200);
+  }, [flushViewState]);
 
   useEffect(() => {
     viewLayoutModeRef.current = viewLayoutMode;
@@ -452,23 +564,25 @@ export default function App() {
     if (activeEditor && !activeEditor.isDestroyed) {
       lastKnownCursorPosRef.current = Math.max(1, activeEditor.state.selection.from);
     }
-    if (viewStateSaveTimerRef.current !== null) {
-      window.clearTimeout(viewStateSaveTimerRef.current);
-    }
-    viewStateSaveTimerRef.current = window.setTimeout(() => {
-      viewStateSaveTimerRef.current = null;
-      const doc = notebookRef.current;
-      if (!doc) return;
-      const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
-      const page = doc.pages[clampedIdx];
-      saveNotebookViewState(doc.meta.id, {
-        pageIndex: clampedIdx,
-        pageId: page?.id,
-        cursorPos: lastKnownCursorPosRef.current,
-        layoutMode: viewLayoutModeRef.current,
-      });
-    }, 250);
-  }, [notebook, currentPageIndex, selectionTick, activeEditor, viewLayoutMode]);
+    scheduleViewStateSave();
+  }, [notebook, currentPageIndex, selectionTick, activeEditor, viewLayoutMode, scheduleViewStateSave]);
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      flushViewState();
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushViewState();
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [flushViewState]);
 
   useEffect(() => {
     void refreshDrafts();
@@ -657,18 +771,63 @@ export default function App() {
         savedView?.layoutMode ?? normalizedDoc.meta.pageSettings.layoutMode;
       const restoredCursorPos =
         savedView && matchedSavedPage ? Math.max(1, savedView.cursorPos) : 1;
+      const restoredFitToScreen = savedView?.fitToScreen ?? true;
+      const restoredManualZoom = savedView?.manualZoom ?? 1;
+      const restoredRibbonTab: NotebookRibbonTab = savedView?.ribbonTab ?? 'home';
+      let restoredSidebarOpen = sidebarOpenRef.current;
+      if (savedView?.sidebarOpen !== undefined) {
+        restoredSidebarOpen = savedView.sidebarOpen;
+      } else {
+        try {
+          restoredSidebarOpen = window.localStorage.getItem('ntb-sidebar-open') === '1';
+        } catch {
+          restoredSidebarOpen = false;
+        }
+      }
+      const restoredSidebarTab: NotebookSidebarTab = savedView?.sidebarTab ?? 'toc';
+      const restoredHighlightColor =
+        savedView?.lastHighlightColor ?? HIGHLIGHT_COLORS[0].value;
+      const restoredPresetMarks: PresetMarkJson[] | null =
+        savedView?.presetMarks !== undefined ? savedView.presetMarks : null;
+      const restoredScrollLeft = !restoredFitToScreen ? (savedView?.scrollLeft ?? 0) : 0;
+      const restoredScrollTop = !restoredFitToScreen ? (savedView?.scrollTop ?? 0) : 0;
+      const hasSavedScroll = restoredScrollLeft > 0 || restoredScrollTop > 0;
 
       docRevisionRef.current += 1;
       replaceAssetStore(nextAssets);
       history.resetHistory();
       setNotebook(normalizedDoc);
       notebookRef.current = normalizedDoc;
+      setLastOpenNotebookId(normalizedDoc.meta.id);
       setViewLayoutMode(restoredLayoutMode);
       viewLayoutModeRef.current = restoredLayoutMode;
+      setFitToScreen(restoredFitToScreen);
+      fitToScreenRef.current = restoredFitToScreen;
+      setManualZoom(restoredManualZoom);
+      manualZoomRef.current = restoredManualZoom;
+      setRibbonTab(restoredRibbonTab);
+      ribbonTabRef.current = restoredRibbonTab;
+      setSidebarOpen(restoredSidebarOpen);
+      sidebarOpenRef.current = restoredSidebarOpen;
+      setSidebarTab(restoredSidebarTab);
+      sidebarTabRef.current = restoredSidebarTab;
       setCurrentPageIndex(restoredPageIndex);
       currentPageIndexRef.current = restoredPageIndex;
       lastKnownCursorPosRef.current = restoredCursorPos;
+      lastKnownScrollRef.current = {
+        scrollLeft: restoredScrollLeft,
+        scrollTop: restoredScrollTop,
+      };
+      scrollRestoreNonceRef.current += 1;
+      const nextScrollRestore: PendingScrollRestore = {
+        nonce: scrollRestoreNonceRef.current,
+        scrollLeft: restoredScrollLeft,
+        scrollTop: restoredScrollTop,
+      };
+      pendingScrollRestoreRef.current = nextScrollRestore;
+      setPendingScrollRestore(nextScrollRestore);
       setActiveEditor(null);
+      activeEditorRef.current = null;
       setSelectedImage(null);
       setActiveTableCell(null);
       setSelectedTable(null);
@@ -682,7 +841,8 @@ export default function App() {
       setIsDirty(markDirty);
       isDirtyRef.current = markDirty;
       setRevealedIds(new Set());
-      presetMarksRef.current = null;
+      presetMarksRef.current = restoredPresetMarks;
+      lastHighlightColorRef.current = restoredHighlightColor;
       setSearchOpen(false);
       setSearchQuery('');
       setSearchActiveIndex(0);
@@ -694,6 +854,9 @@ export default function App() {
         setPendingFocus({
           pageId: normalizedDoc.pages[restoredPageIndex].id,
           position: savedView && matchedSavedPage ? restoredCursorPos : 'start',
+          preventScroll: hasSavedScroll,
+          restorePresetMarks: restoredPresetMarks !== null,
+          presetMarks: restoredPresetMarks,
         });
       }
 
@@ -721,6 +884,8 @@ export default function App() {
   useEffect(() => {
     registerFileLaunchConsumer(
       (result) => {
+        fileLaunchClaimedRef.current = true;
+        setCheckingStartupNotebook(false);
         void loadNotebook(
           result.document,
           result.assets,
@@ -731,9 +896,18 @@ export default function App() {
         );
         showToast(`Đã mở tệp ${result.fileName}`);
       },
-      (errMsg) => showToast(errMsg),
+      (errMsg) => {
+        fileLaunchClaimedRef.current = true;
+        setCheckingStartupNotebook(false);
+        showToast(errMsg);
+      },
+      () => {
+        fileLaunchClaimedRef.current = true;
+      },
     );
     if (initialLaunchFileRef.current) {
+      fileLaunchClaimedRef.current = true;
+      setCheckingStartupNotebook(false);
       const pending = initialLaunchFileRef.current;
       initialLaunchFileRef.current = null;
       void loadNotebook(
@@ -744,7 +918,75 @@ export default function App() {
         false,
         {lastModified: pending.lastModified, fromBackup: false},
       );
+      return;
     }
+
+    if (startupAutoOpenDoneRef.current) {
+      setCheckingStartupNotebook(false);
+      return;
+    }
+
+    const lastId = getLastOpenNotebookId();
+    if (!lastId) {
+      startupAutoOpenDoneRef.current = true;
+      setCheckingStartupNotebook(false);
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        // Give OS file launchQueue (.ntb double-click) first chance before auto-reopening last notebook
+        if (typeof window !== 'undefined' && 'launchQueue' in window) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 60);
+          });
+        }
+        if (cancelled || fileLaunchClaimedRef.current || notebookRef.current) return;
+
+        const groups = await getStoredDrafts();
+        if (cancelled || fileLaunchClaimedRef.current || notebookRef.current) return;
+
+        const matchGroup = groups.find((g) => g.notebookId === lastId);
+        const draft = matchGroup?.active ?? matchGroup?.backup ?? null;
+        if (!draft) {
+          setLastOpenNotebookId(null);
+          return;
+        }
+
+        const isBackup =
+          draft.kind === 'backup' || draft.key === 'backup' || draft.key.startsWith('backup:');
+        const neededIds = collectReferencedAssetIds(draft.document.pages);
+        const [loadedAssets, storedHandle] = await Promise.all([
+          loadAssetsFromDb(neededIds),
+          loadFileHandleForNotebook(draft.document.meta.id),
+        ]);
+        if (cancelled || fileLaunchClaimedRef.current || notebookRef.current) return;
+
+        await loadNotebook(
+          draft.document,
+          loadedAssets,
+          storedHandle?.handle ?? null,
+          storedHandle?.fileName || draft.fileName,
+          isBackup ? true : draft.isDirtyFromFile,
+          {
+            lastModified: storedHandle?.lastKnownModified ?? null,
+            fromBackup: isBackup,
+          },
+        );
+      } catch {
+        // Stay on start screen safely if restore fails
+      } finally {
+        if (!cancelled) {
+          startupAutoOpenDoneRef.current = true;
+          setCheckingStartupNotebook(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [loadNotebook, showToast]);
 
   useEffect(() => {
@@ -1890,6 +2132,7 @@ export default function App() {
     try {
       const result = await openNtbFile();
       if (!result) return;
+      fileLaunchClaimedRef.current = true;
       await loadNotebook(
         result.document,
         result.assets,
@@ -1915,11 +2158,15 @@ export default function App() {
       if (action === 'home') {
         cancelPendingAutosave();
         flushViewState();
+        setLastOpenNotebookId(null);
+        pendingScrollRestoreRef.current = null;
+        setPendingScrollRestore(null);
         docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
         setActiveEditor(null);
+        activeEditorRef.current = null;
         setSelectedImage(null);
         setActiveTableCell(null);
         setSelectedTable(null);
@@ -1954,11 +2201,15 @@ export default function App() {
       if (action === 'home') {
         cancelPendingAutosave();
         flushViewState();
+        setLastOpenNotebookId(null);
+        pendingScrollRestoreRef.current = null;
+        setPendingScrollRestore(null);
         docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
         setActiveEditor(null);
+        activeEditorRef.current = null;
         setSelectedImage(null);
         setActiveTableCell(null);
         setSelectedTable(null);
@@ -2117,7 +2368,43 @@ export default function App() {
   }, [sidebarOpen]);
 
   const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((prev) => !prev);
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      sidebarOpenRef.current = next;
+      flushViewState();
+      return next;
+    });
+  }, [flushViewState]);
+
+  const handleChangeSidebarTab = useCallback(
+    (tab: NotebookSidebarTab) => {
+      setSidebarTab(tab);
+      sidebarTabRef.current = tab;
+      flushViewState();
+    },
+    [flushViewState],
+  );
+
+  const handleChangeRibbonTab = useCallback(
+    (tab: NotebookRibbonTab) => {
+      setRibbonTab(tab);
+      ribbonTabRef.current = tab;
+      flushViewState();
+    },
+    [flushViewState],
+  );
+
+  const handleViewportScrollChange = useCallback(
+    (pos: {scrollLeft: number; scrollTop: number}) => {
+      lastKnownScrollRef.current = pos;
+      scheduleViewStateSave();
+    },
+    [scheduleViewStateSave],
+  );
+
+  const handleConsumeScrollRestore = useCallback(() => {
+    pendingScrollRestoreRef.current = null;
+    setPendingScrollRestore(null);
   }, []);
 
   const handleDeleteBookmark = useCallback(
@@ -2678,25 +2965,40 @@ export default function App() {
     const current = fitToScreen ? fitZoom : manualZoom;
     const next = Math.min(2, Math.round((current + 0.1) * 100) / 100);
     setFitToScreen(false);
+    fitToScreenRef.current = false;
     setManualZoom(next);
-  }, [fitToScreen, fitZoom, manualZoom]);
+    manualZoomRef.current = next;
+    flushViewState();
+  }, [fitToScreen, fitZoom, manualZoom, flushViewState]);
 
   const handleZoomOut = useCallback(() => {
     const current = fitToScreen ? fitZoom : manualZoom;
     const next = Math.max(0.5, Math.round((current - 0.1) * 100) / 100);
     setFitToScreen(false);
+    fitToScreenRef.current = false;
     setManualZoom(next);
-  }, [fitToScreen, fitZoom, manualZoom]);
+    manualZoomRef.current = next;
+    flushViewState();
+  }, [fitToScreen, fitZoom, manualZoom, flushViewState]);
 
-  const handleSetZoomPreset = useCallback((scale: number) => {
-    const clamped = Math.max(0.5, Math.min(2, scale));
-    setFitToScreen(false);
-    setManualZoom(clamped);
-  }, []);
+  const handleSetZoomPreset = useCallback(
+    (scale: number) => {
+      const clamped = Math.max(0.5, Math.min(2, scale));
+      setFitToScreen(false);
+      fitToScreenRef.current = false;
+      setManualZoom(clamped);
+      manualZoomRef.current = clamped;
+      flushViewState();
+    },
+    [flushViewState],
+  );
 
   const handleEnableFitToScreen = useCallback(() => {
     setFitToScreen(true);
-  }, []);
+    fitToScreenRef.current = true;
+    lastKnownScrollRef.current = {scrollLeft: 0, scrollTop: 0};
+    flushViewState();
+  }, [flushViewState]);
 
   // Global keyboard shortcuts: Ctrl+S/O/Z/Y/F/Shift+>/Shift+</Shift+H, Alt+=/C/PageUp/PageDown, PageUp/PageDown, Delete
   useEffect(() => {
@@ -3100,6 +3402,7 @@ export default function App() {
 
   const handleCreateNotebook = useCallback(
     (name: string, coverColor: string) => {
+      fileLaunchClaimedRef.current = true;
       setShowNewModal(false);
       const doc = createNewNotebook(name, coverColor);
       void loadNotebook(doc, new Map(), null, null, true);
@@ -3109,6 +3412,7 @@ export default function App() {
 
   const handleResumeDraft = useCallback(
     async (draft: StoredDraftRecord) => {
+      fileLaunchClaimedRef.current = true;
       const isBackup =
         draft.kind === 'backup' || draft.key === 'backup' || draft.key.startsWith('backup:');
       const neededIds = collectReferencedAssetIds(draft.document.pages);
@@ -3176,19 +3480,14 @@ export default function App() {
     }));
   }, [updateMeta]);
 
-  const handleChangeLayoutMode = useCallback((mode: NotebookLayoutMode) => {
-    setViewLayoutMode(mode);
-    viewLayoutModeRef.current = mode;
-    const doc = notebookRef.current;
-    if (!doc) return;
-    const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
-    saveNotebookViewState(doc.meta.id, {
-      pageIndex: clampedIdx,
-      pageId: doc.pages[clampedIdx]?.id,
-      cursorPos: lastKnownCursorPosRef.current,
-      layoutMode: mode,
-    });
-  }, []);
+  const handleChangeLayoutMode = useCallback(
+    (mode: NotebookLayoutMode) => {
+      setViewLayoutMode(mode);
+      viewLayoutModeRef.current = mode;
+      flushViewState();
+    },
+    [flushViewState],
+  );
 
   const handleRequestDeleteNotebook = useCallback((group: StoredNotebookDraftGroup) => {
     const primary = group.active ?? group.backup;
@@ -3207,6 +3506,9 @@ export default function App() {
     setTrashModal(null);
     try {
       await moveNotebookToTrash(target.notebookId);
+      if (getLastOpenNotebookId() === target.notebookId) {
+        setLastOpenNotebookId(null);
+      }
       await refreshDrafts();
       showToast(`Đã chuyển “${target.notebookName}” vào thùng rác`);
     } catch (err) {
@@ -3288,6 +3590,9 @@ export default function App() {
       try {
         await permanentlyDeleteFromTrash(target.notebookId);
         clearNotebookViewState(target.notebookId);
+        if (getLastOpenNotebookId() === target.notebookId) {
+          setLastOpenNotebookId(null);
+        }
         setPermanentDeleteModal(null);
         await refreshDrafts();
         showToast(
@@ -4042,6 +4347,11 @@ export default function App() {
   return (
     <>
       {!notebook ? (
+        checkingStartupNotebook ? (
+          <div className="flex h-full items-center justify-center bg-[var(--desk-bg)] text-sm text-[var(--text-secondary)]">
+            Đang mở lại vở...
+          </div>
+        ) : (
         <StartScreen
           draftGroups={draftGroups}
           trashRecords={trashRecords}
@@ -4060,6 +4370,7 @@ export default function App() {
           onRestoreFromTrash={(record) => void handleRestoreFromTrash(record)}
           onRequestPermanentDelete={handleRequestPermanentDelete}
         />
+        )
       ) : (
         <div className="flex h-full flex-col bg-[var(--desk-bg)]">
           <Toolbar
@@ -4087,6 +4398,8 @@ export default function App() {
             isInstallable={isInstallable}
             hasUpdate={hasUpdate}
             selectionTick={selectionTick}
+            activeTab={ribbonTab}
+            onChangeTab={handleChangeRibbonTab}
             onUndo={handleUndo}
             onRedo={handleRedo}
             onBackHome={() => requestAction('home')}
@@ -4112,6 +4425,7 @@ export default function App() {
             onToggleRedactionMark={handleToggleRedactionMark}
             onHighlightColorPicked={(color) => {
               lastHighlightColorRef.current = color;
+              scheduleViewStateSave();
             }}
             onInsertMath={handleOpenInsertMath}
             onInsertCodeBlock={handleInsertCodeBlock}
@@ -4141,6 +4455,8 @@ export default function App() {
               currentPageIndex={currentPageIndex}
               visiblePageIndices={visiblePageIndices}
               activeSearchMatch={activeSearchMatch}
+              activeTab={sidebarTab}
+              onChangeTab={handleChangeSidebarTab}
               onToggleOpen={handleToggleSidebar}
               onJumpToPage={(idx) => jumpToPage(idx, true)}
               onJumpToTocItem={handleJumpToTocItem}
@@ -4161,6 +4477,10 @@ export default function App() {
                 fitToScreen={fitToScreen}
                 zoom={effectiveZoom}
                 flipState={pageFlip.flipState}
+                scrollContainerRef={viewportContainerRef}
+                pendingScrollRestore={pendingScrollRestore}
+                onConsumeScrollRestore={handleConsumeScrollRestore}
+                onScrollChange={handleViewportScrollChange}
                 onFitZoomChange={setFitZoom}
                 onWheelZoom={handleSetZoomPreset}
               >

@@ -258,11 +258,28 @@ export interface StoredTrashRecord {
   deletedAt: string;
 }
 
+export type NotebookRibbonTab = 'file' | 'home' | 'insert' | 'view';
+export type NotebookSidebarTab = 'toc' | 'bookmarks';
+
+export interface NotebookPresetMark {
+  type: string;
+  attrs?: Record<string, unknown>;
+}
+
 export interface NotebookViewState {
   pageIndex: number;
   pageId?: string;
   cursorPos: number;
+  scrollLeft?: number;
+  scrollTop?: number;
   layoutMode: NotebookLayoutMode;
+  fitToScreen?: boolean;
+  manualZoom?: number;
+  ribbonTab?: NotebookRibbonTab;
+  sidebarOpen?: boolean;
+  sidebarTab?: NotebookSidebarTab;
+  presetMarks?: NotebookPresetMark[] | null;
+  lastHighlightColor?: string;
   updatedAt: string;
 }
 

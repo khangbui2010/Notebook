@@ -6,12 +6,22 @@ import {
   type NotebookLayoutMode,
 } from '../../types/notebook';
 
+export interface PendingScrollRestore {
+  nonce: number;
+  scrollLeft: number;
+  scrollTop: number;
+}
+
 interface PageViewportProps {
   layoutMode: NotebookLayoutMode;
   hasTwoSheetsInSpread: boolean;
   fitToScreen: boolean;
   zoom: number;
   flipState: PageFlipState | null;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  pendingScrollRestore?: PendingScrollRestore | null;
+  onConsumeScrollRestore?: () => void;
+  onScrollChange?: (pos: {scrollLeft: number; scrollTop: number}) => void;
   onFitZoomChange: (fitScale: number) => void;
   onWheelZoom: (nextZoom: number) => void;
   children: React.ReactNode;
@@ -37,13 +47,19 @@ export const PageViewport: React.FC<PageViewportProps> = ({
   fitToScreen,
   zoom,
   flipState,
+  scrollContainerRef,
+  pendingScrollRestore,
+  onConsumeScrollRestore,
+  onScrollChange,
   onFitZoomChange,
   onWheelZoom,
   children,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const internalContainerRef = useRef<HTMLDivElement>(null);
+  const containerRef = scrollContainerRef ?? internalContainerRef;
   const stageRef = useRef<HTMLDivElement>(null);
   const pendingAnchorRef = useRef<ZoomAnchor | null>(null);
+  const restoringScrollRef = useRef(false);
 
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
@@ -51,6 +67,10 @@ export const PageViewport: React.FC<PageViewportProps> = ({
   onFitZoomChangeRef.current = onFitZoomChange;
   const onWheelZoomRef = useRef(onWheelZoom);
   onWheelZoomRef.current = onWheelZoom;
+  const onScrollChangeRef = useRef(onScrollChange);
+  onScrollChangeRef.current = onScrollChange;
+  const onConsumeScrollRestoreRef = useRef(onConsumeScrollRestore);
+  onConsumeScrollRestoreRef.current = onConsumeScrollRestore;
 
   const sheetCount = layoutMode === 'spread' && hasTwoSheetsInSpread ? 2 : 1;
   const contentW = A5_PAGE_WIDTH_PX * sheetCount;
@@ -144,6 +164,34 @@ export const PageViewport: React.FC<PageViewportProps> = ({
     el.scrollTop += stageRect.top - desiredStageTop;
   }, [zoom]);
 
+  // Restore saved scroll position after zoom / layout mode commits
+  useLayoutEffect(() => {
+    if (!pendingScrollRestore) return;
+    const el = containerRef.current;
+    if (!el) return;
+
+    restoringScrollRef.current = true;
+    const apply = () => {
+      el.scrollLeft = pendingScrollRestore.scrollLeft;
+      el.scrollTop = pendingScrollRestore.scrollTop;
+    };
+    apply();
+
+    const raf = window.requestAnimationFrame(() => {
+      if (containerRef.current) {
+        containerRef.current.scrollLeft = pendingScrollRestore.scrollLeft;
+        containerRef.current.scrollTop = pendingScrollRestore.scrollTop;
+      }
+      restoringScrollRef.current = false;
+      onConsumeScrollRestoreRef.current?.();
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      restoringScrollRef.current = false;
+    };
+  }, [pendingScrollRestore, zoom, layoutMode, fitToScreen, containerRef]);
+
   const scaledW = Math.round(contentW * zoom);
   const scaledH = Math.round(contentH * zoom);
 
@@ -154,6 +202,14 @@ export const PageViewport: React.FC<PageViewportProps> = ({
   return (
     <div
       ref={containerRef}
+      onScroll={(e) => {
+        if (restoringScrollRef.current || pendingScrollRestore) return;
+        const target = e.currentTarget;
+        onScrollChangeRef.current?.({
+          scrollLeft: target.scrollLeft,
+          scrollTop: target.scrollTop,
+        });
+      }}
       className={`flex-1 bg-[var(--desk-bg)] ${
         fitToScreen ? 'overflow-hidden' : 'overflow-auto'
       }`}

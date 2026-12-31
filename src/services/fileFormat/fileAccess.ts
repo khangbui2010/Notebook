@@ -513,11 +513,13 @@ export async function saveNtbFile(
 export function registerFileLaunchConsumer(
   onFileOpen: (result: OpenedNotebookResult) => void,
   onError: (message: string) => void,
+  onLaunchStart?: () => void,
 ): void {
   if (typeof window === 'undefined' || !window.launchQueue) return;
 
   window.launchQueue.setConsumer(async (launchParams) => {
     if (!launchParams.files || launchParams.files.length === 0) return;
+    onLaunchStart?.();
     const handle = launchParams.files[0];
     try {
       const result = await openNtbFromHandle(handle);

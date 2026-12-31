@@ -219,6 +219,8 @@ interface NotebookSidebarProps {
   currentPageIndex: number;
   visiblePageIndices: number[];
   activeSearchMatch: SearchMatch | null;
+  activeTab?: SidebarTab;
+  onChangeTab?: (tab: SidebarTab) => void;
   onToggleOpen: () => void;
   onJumpToPage: (pageIndex: number) => void;
   onJumpToTocItem: (item: TocItem, location: ResolvedTocLocation) => void;
@@ -533,6 +535,8 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
     currentPageIndex,
     visiblePageIndices,
     activeSearchMatch,
+    activeTab: controlledActiveTab,
+    onChangeTab,
     onToggleOpen,
     onJumpToPage,
     onJumpToTocItem,
@@ -545,7 +549,17 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
     onEditBookmark,
     onDeleteBookmark,
   }) => {
-    const [activeTab, setActiveTab] = useState<SidebarTab>('toc');
+    const [internalActiveTab, setInternalActiveTab] = useState<SidebarTab>('toc');
+    const activeTab = controlledActiveTab ?? internalActiveTab;
+    const setActiveTab = useCallback(
+      (tab: SidebarTab) => {
+        if (controlledActiveTab === undefined) {
+          setInternalActiveTab(tab);
+        }
+        onChangeTab?.(tab);
+      },
+      [controlledActiveTab, onChangeTab],
+    );
     const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() =>
       extractCollapsedIdsFromStorage(notebookId),
     );
@@ -689,7 +703,7 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
         );
         el?.scrollIntoView({block: 'nearest'});
       }
-    }, [open, activeSearchMatch, activeTab, tocItems, ensureExpanded]);
+    }, [open, activeSearchMatch, activeTab, setActiveTab, tocItems, ensureExpanded]);
 
     const handleStartCreateChild = useCallback(
       (parentId: string | null) => {

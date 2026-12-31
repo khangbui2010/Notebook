@@ -50,6 +50,7 @@ import {
   A5_LINES_PER_PAGE,
   type NotebookLayoutMode,
   type NotebookPage,
+  type NotebookRibbonTab,
 } from '../../types/notebook';
 import type {ThemePreference} from '../../hooks/useTheme';
 import {ColorPalettePopover} from '../common/ColorPalettePopover';
@@ -57,7 +58,7 @@ import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
 import {TableGridPicker} from './TableGridPicker';
 
-type RibbonTab = 'file' | 'home' | 'insert' | 'view';
+type RibbonTab = NotebookRibbonTab;
 
 const ZOOM_PRESETS = [0.5, 0.65, 0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2];
 
@@ -86,6 +87,8 @@ interface ToolbarProps {
   isInstallable: boolean;
   hasUpdate: boolean;
   selectionTick: number;
+  activeTab?: RibbonTab;
+  onChangeTab?: (tab: RibbonTab) => void;
   onUndo: () => void;
   onRedo: () => void;
   onBackHome: () => void;
@@ -152,6 +155,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   isInstallable,
   hasUpdate,
   selectionTick: _selectionTick,
+  activeTab: controlledActiveTab,
+  onChangeTab,
   onUndo,
   onRedo,
   onBackHome,
@@ -184,7 +189,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onShowInstallGuide,
   onApplyUpdate,
 }) => {
-  const [activeTab, setActiveTab] = useState<RibbonTab>('home');
+  const [internalActiveTab, setInternalActiveTab] = useState<RibbonTab>('home');
+  const activeTab = controlledActiveTab ?? internalActiveTab;
+  const setActiveTab = useCallback(
+    (tab: RibbonTab) => {
+      if (controlledActiveTab === undefined) {
+        setInternalActiveTab(tab);
+      }
+      onChangeTab?.(tab);
+    },
+    [controlledActiveTab, onChangeTab],
+  );
   const [bookmarkMenuOpen, setBookmarkMenuOpen] = useState(false);
   const [bookmarkCoords, setBookmarkCoords] = useState<{top: number; left: number}>({
     top: 0,

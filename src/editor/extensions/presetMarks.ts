@@ -2,7 +2,7 @@ import {Extension} from '@tiptap/core';
 import type {Mark, Schema} from '@tiptap/pm/model';
 import {Plugin, PluginKey, type EditorState} from '@tiptap/pm/state';
 
-export const PRESET_MARK_TYPES = new Set(['textStyle', 'bold', 'italic', 'underline']);
+export const PRESET_MARK_TYPES = new Set(['textStyle', 'bold', 'italic', 'underline', 'highlight']);
 
 export interface PresetMarkJson {
   type: string;

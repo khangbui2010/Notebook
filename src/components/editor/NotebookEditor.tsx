@@ -66,6 +66,9 @@ export interface InflowBlockContextTarget {
 export interface PendingFocusTarget {
   pageId: string;
   position: 'start' | 'end' | number;
+  preventScroll?: boolean;
+  restorePresetMarks?: boolean;
+  presetMarks?: PresetMarkJson[] | null;
 }
 
 export interface PendingFlashTarget {
@@ -889,20 +892,44 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   useEffect(() => {
     if (!editor || !pendingFocus || pendingFocus.pageId !== page.id) return;
     const target = pendingFocus.position;
+    const preventScroll = Boolean(pendingFocus.preventScroll);
+    const shouldForcePreset = Boolean(pendingFocus.restorePresetMarks);
+    const capturedPreset =
+      pendingFocus.presetMarks !== undefined
+        ? pendingFocus.presetMarks
+        : latestPropsRef.current.presetMarksRef.current;
     onConsumeFocus();
 
     window.requestAnimationFrame(() => {
       if (editor.isDestroyed) return;
       if (target === 'start' || target === 'end') {
-        editor.commands.focus(target);
+        editor.commands.focus(target, {scrollIntoView: !preventScroll});
       } else {
         const maxPos = editor.state.doc.content.size;
         const safePos = Math.max(1, Math.min(maxPos - 1, target));
-        editor.chain().focus().setTextSelection(safePos).run();
+        editor
+          .chain()
+          .setTextSelection(safePos)
+          .focus(undefined, {scrollIntoView: !preventScroll})
+          .run();
+      }
+
+      if (shouldForcePreset && editor.state.selection.empty) {
+        if (capturedPreset !== null) {
+          const restored = deserializePresetMarks(capturedPreset, editor.schema);
+          latestPropsRef.current.presetMarksRef.current = capturedPreset;
+          editor.view.dispatch(
+            editor.state.tr
+              .setStoredMarks(restored)
+              .setMeta(presetMarksPluginKey, {action: 'sync'}),
+          );
+          latestPropsRef.current.onSelectionTick();
+        }
+        return;
       }
 
       // Carry preset formatting onto a newly opened / overflowed blank page
-      const savedPreset = latestPropsRef.current.presetMarksRef.current;
+      const savedPreset = capturedPreset;
       if (
         savedPreset &&
         savedPreset.length > 0 &&
@@ -911,6 +938,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       ) {
         const restored = deserializePresetMarks(savedPreset, editor.schema);
         if (restored.length > 0) {
+          latestPropsRef.current.presetMarksRef.current = savedPreset;
           editor.view.dispatch(
             editor.state.tr
               .setStoredMarks(restored)
