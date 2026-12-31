@@ -132,6 +132,7 @@ export interface GraphEdge {
 
 export interface GraphNetworkData {
   directed: boolean;
+  indexBase?: 0 | 1;
   weightDefs?: GraphWeightDef[];
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -737,8 +738,8 @@ export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
       nodes.push({
         id: nid,
         label,
-        x: Math.max(0.05, Math.min(0.95, num(n.x, 0.5))),
-        y: Math.max(0.07, Math.min(0.93, num(n.y, 0.5))),
+        x: Number(Math.max(-10, Math.min(10, num(n.x, 0.5))).toFixed(4)),
+        y: Number(Math.max(-10, Math.min(10, num(n.y, 0.5))).toFixed(4)),
         ...(color ? {color} : {}),
         ...(weights ? {weights} : {}),
         ...(labelOffsetX !== undefined ? {labelOffsetX} : {}),
@@ -791,9 +792,13 @@ export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
     }
   }
 
+  const indexBase: 0 | 1 | undefined =
+    rawNet?.indexBase === 0 ? 0 : rawNet?.indexBase === 1 ? 1 : undefined;
+
   const network: GraphNetworkData = rawNet
     ? {
         directed: Boolean(rawNet.directed),
+        ...(indexBase !== undefined ? {indexBase} : {}),
         ...(weightDefs.length > 0 ? {weightDefs} : {}),
         nodes,
         edges,

@@ -7,16 +7,21 @@ import type {
   NotebookPageGraph,
 } from '../../types/notebook';
 import {
+  BASE_CANVAS_H,
+  BASE_CANVAS_W,
+  computeNetworkFit,
   formatEdgeDisplayLabel,
   formatVisibleWeights,
   formatWeightTooltip,
+  getGraphNodeRadius,
   getNetworkWeightDefs,
+  worldToScreenRatio,
 } from '../../utils/graphNetwork';
 import {latexToMathExpression} from '../../utils/latexToMath';
 import {compileMathExpression} from '../../utils/safeMathParser';
 
-const BASE_W = 540;
-const BASE_H = 340;
+const BASE_W = BASE_CANVAS_W;
+const BASE_H = BASE_CANVAS_H;
 
 export interface GraphHoverPoint {
   x: number;
@@ -109,7 +114,15 @@ const GraphNetworkSvg: React.FC<{
         weightText: 'var(--graph-accent, #1e3a5f)',
       };
 
-  const nodeRadius = Math.max(12, Math.min(18, Math.min(width, height) * 0.068));
+  const nodeRadius = getGraphNodeRadius(width, height);
+  const fit = useMemo(
+    () => computeNetworkFit(data.nodes, width, height, nodeRadius),
+    [data.nodes, width, height, nodeRadius],
+  );
+  const fitTransform =
+    fit.scale < 0.9999 || Math.abs(fit.tx) > 0.01 || Math.abs(fit.ty) > 0.01
+      ? `translate(${fit.tx.toFixed(2)}, ${fit.ty.toFixed(2)}) scale(${fit.scale.toFixed(5)})`
+      : undefined;
 
   // Precompute custom marker color IDs so colored directed edges have matching arrowheads
   const customColorMarkerIds = useMemo(() => {
@@ -228,6 +241,7 @@ const GraphNetworkSvg: React.FC<{
         ))}
       </defs>
 
+      <g transform={fitTransform}>
       {/* Edges */}
       {data.edges.map((edge) => {
         const a = nodeMap.get(edge.from);
@@ -304,10 +318,10 @@ const GraphNetworkSvg: React.FC<{
                 interactive?.onEdgeDoubleClick
                   ? (e) => {
                       e.stopPropagation();
-                      interactive.onEdgeDoubleClick?.(edge, {
-                        xRatio: midX / width,
-                        yRatio: midY / height,
-                      });
+                      interactive.onEdgeDoubleClick?.(
+                        edge,
+                        worldToScreenRatio(midX / width, midY / height, fit, width, height),
+                      );
                     }
                   : undefined
               }
@@ -435,10 +449,10 @@ const GraphNetworkSvg: React.FC<{
               interactive?.onEdgeDoubleClick
                 ? (e) => {
                     e.stopPropagation();
-                    interactive.onEdgeDoubleClick?.(edge, {
-                      xRatio: midX / width,
-                      yRatio: midY / height,
-                    });
+                    interactive.onEdgeDoubleClick?.(
+                      edge,
+                      worldToScreenRatio(midX / width, midY / height, fit, width, height),
+                    );
                   }
                 : undefined
             }
@@ -546,7 +560,10 @@ const GraphNetworkSvg: React.FC<{
               interactive?.onNodeDoubleClick
                 ? (e) => {
                     e.stopPropagation();
-                    interactive.onNodeDoubleClick?.(node, {xRatio: node.x, yRatio: node.y});
+                    interactive.onNodeDoubleClick?.(
+                      node,
+                      worldToScreenRatio(node.x, node.y, fit, width, height),
+                    );
                   }
                 : undefined
             }
@@ -626,6 +643,7 @@ const GraphNetworkSvg: React.FC<{
           </g>
         );
       })}
+      </g>
     </g>
   );
 };

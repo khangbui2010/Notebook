@@ -410,6 +410,7 @@ interface NetworkTablePanelProps {
   onSetEdgeLabel: (edgeId: string, label: string) => void;
   onToggleWeightDef: (defId: string) => void;
   onAddWeightDef: () => void;
+  onAddNode?: () => void;
 }
 
 export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
@@ -424,6 +425,7 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
   onSetEdgeLabel,
   onToggleWeightDef,
   onAddWeightDef,
+  onAddNode,
 }) => {
   const nodeMap = new Map(network.nodes.map((n) => [n.id, n]));
 
@@ -552,8 +554,20 @@ export const NetworkTablePanel: React.FC<NetworkTablePanelProps> = ({
 
       {/* Nodes table */}
       <div className="overflow-hidden rounded-lg border border-[var(--chrome-border)] bg-[var(--surface-card)]">
-        <div className="border-b border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-          Đỉnh ({network.nodes.length})
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-secondary)]">
+          <span>Đỉnh ({network.nodes.length})</span>
+          {onAddNode && (
+            <button
+              type="button"
+              disabled={network.nodes.length >= 80}
+              onClick={onAddNode}
+              className="inline-flex h-5 items-center gap-0.5 rounded border border-[var(--chrome-border)] bg-[var(--surface-card)] px-1.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:opacity-40"
+              title="Thêm đỉnh mới ở chỗ trống sát đồ thị hiện tại"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              <span>Thêm đỉnh</span>
+            </button>
+          )}
         </div>
         {network.nodes.length === 0 ? (
           <p className="px-2.5 py-2 text-[11px] text-[var(--text-muted)]">Chưa có đỉnh nào.</p>

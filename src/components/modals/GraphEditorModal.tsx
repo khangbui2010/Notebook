@@ -26,18 +26,29 @@ import {
   type NotebookPageGraph,
 } from '../../types/notebook';
 import {
+  BASE_CANVAS_H,
+  BASE_CANVAS_W,
+  analyzeNumericShift,
+  cloneNetworkData,
+  computeNetworkFit,
   createUniqueGraphEdgeId,
   createUniqueGraphNodeId,
   createWeightDefId,
+  findBestNewNodePosition,
+  findNearestFreeNodePosition,
   getItemWeight,
+  getNetworkIndexBase,
   getNetworkWeightDefs,
   layoutNodesForce,
   layoutNodesInCircle,
   nextNodeLabel,
-  parseNetworkFromText,
+  parseNetworkFromTextWithMeta,
+  screenRatioToWorld,
   serializeNetworkToText,
   setItemWeightValue,
+  shiftNumericNodeLabels,
   syncLegacyEdgeWeight,
+  type NetworkViewportFit,
 } from '../../utils/graphNetwork';
 import {latexToMathExpression, plainExprToLatex} from '../../utils/latexToMath';
 import {compileMathExpression} from '../../utils/safeMathParser';
@@ -79,8 +90,8 @@ const SERIES_COLORS = [
 ];
 
 const DEFAULT_BOUNDS = {xMin: -8, xMax: 8, yMin: -5, yMax: 5};
-const CANVAS_W = 540;
-const CANVAS_H = 340;
+const CANVAS_W = BASE_CANVAS_W;
+const CANVAS_H = BASE_CANVAS_H;
 
 const FUNCTION_PRESETS: Array<{label: string; expr: string; latex: string}> = [
   {label: 'x²', expr: 'x^2', latex: 'x^{2}'},
@@ -129,6 +140,17 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
   const inlineInputRef = useRef<HTMLInputElement>(null);
   const inlineSkipBlurRef = useRef(false);
   const isEditingTextRef = useRef(false);
+  const textEditBaseRef = useRef<GraphNetworkData | null>(null);
+  const textEditValueRef = useRef<string>('');
+  const textParseTimerRef = useRef<number | null>(null);
+  const networkHistoryRef = useRef<GraphNetworkData[]>([]);
+  const [indexNotice, setIndexNotice] = useState<string | null>(null);
+  const [pendingIndexSwitch, setPendingIndexSwitch] = useState<{
+    target: 0 | 1;
+    delta: 1 | -1;
+    canShift: boolean;
+    reason?: 'hasZero' | 'collision';
+  } | null>(null);
 
   // Function plot state
   const [hoverPoint, setHoverPoint] = useState<GraphHoverPoint | null>(null);
@@ -159,6 +181,8 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     nodeId: string;
     grabOffsetX: number;
     grabOffsetY: number;
+    startFit: NetworkViewportFit;
+    innerBaseH: number;
   } | null>(null);
 
   useEffect(() => {
@@ -194,12 +218,21 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
         latex: f.latex !== undefined ? f.latex : plainExprToLatex(f.expr),
       })),
     };
+    if (textParseTimerRef.current !== null) {
+      window.clearTimeout(textParseTimerRef.current);
+      textParseTimerRef.current = null;
+    }
+    textEditBaseRef.current = null;
+    textEditValueRef.current = serializeNetworkToText(clonedNet);
+    networkHistoryRef.current = [];
+    setIndexNotice(null);
+    setPendingIndexSwitch(null);
     isEditingTextRef.current = false;
     setMode(base.mode);
     setTitle(base.title ?? '');
     setNetwork(clonedNet);
     setPlot(clonedPlot);
-    setEdgeListText(serializeNetworkToText(clonedNet));
+    setEdgeListText(textEditValueRef.current);
     setEdgeWeightDrafts({});
     setBoundsText({
       xMin: String(Number(clonedPlot.xMin.toFixed(3))),
@@ -223,6 +256,68 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     setEdgeListText(serializeNetworkToText(network));
   }, [open, mode, network]);
 
+  // Clean up any pending debounced text parse timer on unmount or close
+  useEffect(() => {
+    if (open) return;
+    if (textParseTimerRef.current !== null) {
+      window.clearTimeout(textParseTimerRef.current);
+      textParseTimerRef.current = null;
+    }
+    textEditBaseRef.current = null;
+  }, [open]);
+
+  const pushNetworkUndo = useCallback((snapshot: GraphNetworkData) => {
+    const stack = networkHistoryRef.current;
+    stack.push(cloneNetworkData(snapshot));
+    if (stack.length > 60) stack.shift();
+  }, []);
+
+  const handleUndoNetwork = useCallback(() => {
+    const stack = networkHistoryRef.current;
+    const prevSnap = stack.pop();
+    if (!prevSnap) return;
+    if (textParseTimerRef.current !== null) {
+      window.clearTimeout(textParseTimerRef.current);
+      textParseTimerRef.current = null;
+    }
+    textEditBaseRef.current = null;
+    isEditingTextRef.current = false;
+    setPendingIndexSwitch(null);
+    setInlineEdit(null);
+    setPendingEdgeFromId(null);
+    setNetwork(prevSnap);
+    setEdgeListText(serializeNetworkToText(prevSnap));
+    setSelectedNodeId((cur) =>
+      cur && prevSnap.nodes.some((n) => n.id === cur) ? cur : null,
+    );
+    setSelectedEdgeId((cur) =>
+      cur && prevSnap.edges.some((ed) => ed.id === cur) ? cur : null,
+    );
+  }, []);
+
+  const flushPendingTextEdit = useCallback(
+    (directedOverride?: boolean): GraphNetworkData | null => {
+      if (textParseTimerRef.current !== null) {
+        window.clearTimeout(textParseTimerRef.current);
+        textParseTimerRef.current = null;
+      }
+      const base = textEditBaseRef.current;
+      if (!base) return null;
+      const effectiveBase =
+        directedOverride !== undefined ? {...base, directed: directedOverride} : base;
+      const result = parseNetworkFromTextWithMeta(textEditValueRef.current, effectiveBase);
+      textEditBaseRef.current = null;
+      isEditingTextRef.current = false;
+      if (result.autoSwitchedToZero) {
+        setIndexNotice('Phát hiện đỉnh 0 — đã tự chuyển sang đánh số từ 0.');
+      }
+      setNetwork(result.network);
+      setEdgeListText(serializeNetworkToText(result.network));
+      return result.network;
+    },
+    [],
+  );
+
   // Focus inline edit input when opened
   useEffect(() => {
     if (!inlineEdit) return;
@@ -243,28 +338,40 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     [network.edges, selectedEdgeId],
   );
 
-  const deleteNodeById = useCallback((nodeId: string) => {
-    isEditingTextRef.current = false;
-    setNetwork((prev) => ({
-      ...prev,
-      nodes: prev.nodes.filter((n) => n.id !== nodeId),
-      edges: prev.edges.filter((ed) => ed.from !== nodeId && ed.to !== nodeId),
-    }));
-    setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
-    setSelectedEdgeId(null);
-    setPendingEdgeFromId((cur) => (cur === nodeId ? null : cur));
-    setInlineEdit((cur) => (cur?.kind === 'node' && cur.id === nodeId ? null : cur));
-  }, []);
+  const deleteNodeById = useCallback(
+    (nodeId: string) => {
+      isEditingTextRef.current = false;
+      setNetwork((prev) => {
+        pushNetworkUndo(prev);
+        return {
+          ...prev,
+          nodes: prev.nodes.filter((n) => n.id !== nodeId),
+          edges: prev.edges.filter((ed) => ed.from !== nodeId && ed.to !== nodeId),
+        };
+      });
+      setSelectedNodeId((cur) => (cur === nodeId ? null : cur));
+      setSelectedEdgeId(null);
+      setPendingEdgeFromId((cur) => (cur === nodeId ? null : cur));
+      setInlineEdit((cur) => (cur?.kind === 'node' && cur.id === nodeId ? null : cur));
+    },
+    [pushNetworkUndo],
+  );
 
-  const deleteEdgeById = useCallback((edgeId: string) => {
-    isEditingTextRef.current = false;
-    setNetwork((prev) => ({
-      ...prev,
-      edges: prev.edges.filter((ed) => ed.id !== edgeId),
-    }));
-    setSelectedEdgeId((cur) => (cur === edgeId ? null : cur));
-    setInlineEdit((cur) => (cur?.kind === 'edge' && cur.id === edgeId ? null : cur));
-  }, []);
+  const deleteEdgeById = useCallback(
+    (edgeId: string) => {
+      isEditingTextRef.current = false;
+      setNetwork((prev) => {
+        pushNetworkUndo(prev);
+        return {
+          ...prev,
+          edges: prev.edges.filter((ed) => ed.id !== edgeId),
+        };
+      });
+      setSelectedEdgeId((cur) => (cur === edgeId ? null : cur));
+      setInlineEdit((cur) => (cur?.kind === 'edge' && cur.id === edgeId ? null : cur));
+    },
+    [pushNetworkUndo],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -281,6 +388,32 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
           return;
         }
         onClose();
+        return;
+      }
+
+      if (
+        mode === 'network' &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'z' &&
+        !inlineEdit
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          tag === 'MATH-FIELD' ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        if (networkHistoryRef.current.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleUndoNetwork();
+        }
         return;
       }
 
@@ -319,6 +452,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     selectedEdgeId,
     deleteNodeById,
     deleteEdgeById,
+    handleUndoNetwork,
     onClose,
   ]);
 
@@ -605,6 +739,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     const raw = inlineEdit.value.trim();
     if (inlineEdit.kind === 'node') {
       if (raw) {
+        pushNetworkUndo(network);
         handleUpdateNode(inlineEdit.id, (n) => ({...n, label: raw.slice(0, 24)}));
       }
       setInlineEdit(null);
@@ -613,6 +748,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
 
     // Edge inline edit: optional label + space or "/" separated values mapping to weightDefs
     isEditingTextRef.current = false;
+    pushNetworkUndo(network);
     const cleanLabel = (inlineEdit.labelValue ?? '').trim().slice(0, 32);
     const tokens = raw ? raw.split(/[\s/]+/).filter(Boolean).slice(0, 12) : [];
     setNetwork((prev) => {
@@ -647,20 +783,101 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
     setInlineEdit(null);
   };
 
+  // --- Index base (0 / 1) handlers ---
+  const activeIndexBase = getNetworkIndexBase(network);
+
+  const handleRequestIndexBaseChange = (target: 0 | 1) => {
+    const flushed = flushPendingTextEdit();
+    const baseNet = flushed ?? network;
+    const current = getNetworkIndexBase(baseNet);
+    if (current === target) return;
+
+    setIndexNotice(null);
+    const delta: 1 | -1 = target === 1 ? 1 : -1;
+    const analysis = analyzeNumericShift(baseNet.nodes, delta);
+    if (!analysis.hasNumericNodes) {
+      pushNetworkUndo(baseNet);
+      isEditingTextRef.current = false;
+      setNetwork({...baseNet, indexBase: target});
+      setPendingIndexSwitch(null);
+      return;
+    }
+    setPendingIndexSwitch({
+      target,
+      delta,
+      canShift: analysis.canShift,
+      reason: analysis.reason,
+    });
+  };
+
+  const handleConfirmIndexSwitch = (shouldShift: boolean) => {
+    if (!pendingIndexSwitch) return;
+    const {target, delta, canShift} = pendingIndexSwitch;
+    isEditingTextRef.current = false;
+    pushNetworkUndo(network);
+    const nextNet =
+      shouldShift && canShift
+        ? {...shiftNumericNodeLabels(network, delta), indexBase: target}
+        : {...network, indexBase: target};
+    setNetwork(nextNet);
+    setEdgeListText(serializeNetworkToText(nextNet));
+    setPendingIndexSwitch(null);
+  };
+
   // --- Network canvas handlers ---
+  const handleAddNodeFromTable = () => {
+    if (network.nodes.length >= 80) return;
+    isEditingTextRef.current = false;
+    const innerBaseH = Math.max(36, CANVAS_H - (title.trim() ? 20 : 0));
+    const defs = getNetworkWeightDefs(network);
+    const pos = findBestNewNodePosition(
+      network.nodes,
+      network.edges,
+      defs,
+      network.directed,
+      [],
+      innerBaseH,
+    );
+    const newNode: GraphNode = {
+      id: createUniqueGraphNodeId(network.nodes),
+      label: nextNodeLabel(network.nodes, getNetworkIndexBase(network)),
+      x: pos.x,
+      y: pos.y,
+    };
+    pushNetworkUndo(network);
+    setNetwork((prev) => ({...prev, nodes: [...prev.nodes, newNode]}));
+    setSelectedNodeId(newNode.id);
+    setSelectedEdgeId(null);
+  };
+
   const handleNetworkCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || mode !== 'network') return;
     if (inlineEdit) setInlineEdit(null);
     if (netTool === 'addNode') {
+      if (network.nodes.length >= 80) return;
       const rel = getRelativePointer(e.clientX, e.clientY);
       if (!rel) return;
       isEditingTextRef.current = false;
+      const innerBaseH = Math.max(36, CANVAS_H - (title.trim() ? 20 : 0));
+      const fit = computeNetworkFit(network.nodes, CANVAS_W, innerBaseH);
+      const targetWorld = screenRatioToWorld(rel.rx, rel.ry, fit, CANVAS_W, innerBaseH);
+      const defs = getNetworkWeightDefs(network);
+      const pos = findNearestFreeNodePosition(
+        targetWorld.x,
+        targetWorld.y,
+        network.nodes,
+        network.edges,
+        defs,
+        network.directed,
+        innerBaseH,
+      );
       const newNode: GraphNode = {
         id: createUniqueGraphNodeId(network.nodes),
-        label: nextNodeLabel(network.nodes),
-        x: Math.max(0.06, Math.min(0.94, Number(rel.rx.toFixed(4)))),
-        y: Math.max(0.08, Math.min(0.92, Number(rel.ry.toFixed(4)))),
+        label: nextNodeLabel(network.nodes, getNetworkIndexBase(network)),
+        x: pos.x,
+        y: pos.y,
       };
+      pushNetworkUndo(network);
       setNetwork((prev) => ({...prev, nodes: [...prev.nodes, newNode]}));
       setSelectedNodeId(newNode.id);
       setSelectedEdgeId(null);
@@ -686,38 +903,43 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
         setSelectedEdgeId(null);
       } else {
         isEditingTextRef.current = false;
-        setNetwork((prev) => {
-          const defs = getNetworkWeightDefs(prev);
-          const weights: Record<string, string> = {};
-          for (const def of defs) {
-            const draft = (edgeWeightDrafts[def.id] ?? '').trim().slice(0, 32);
-            if (draft) weights[def.id] = draft;
-          }
-          const rawEdge: GraphEdge = {
-            id: createUniqueGraphEdgeId(prev.edges),
-            from: pendingEdgeFromId,
-            to: node.id,
-            ...(Object.keys(weights).length > 0 ? {weights} : {}),
-          };
-          const synced = syncLegacyEdgeWeight(rawEdge, defs);
-          setSelectedEdgeId(synced.id);
-          return {...prev, edges: [...prev.edges, synced]};
-        });
+        const defs = getNetworkWeightDefs(network);
+        const weights: Record<string, string> = {};
+        for (const def of defs) {
+          const draft = (edgeWeightDrafts[def.id] ?? '').trim().slice(0, 32);
+          if (draft) weights[def.id] = draft;
+        }
+        const rawEdge: GraphEdge = {
+          id: createUniqueGraphEdgeId(network.edges),
+          from: pendingEdgeFromId,
+          to: node.id,
+          ...(Object.keys(weights).length > 0 ? {weights} : {}),
+        };
+        const synced = syncLegacyEdgeWeight(rawEdge, defs);
+        pushNetworkUndo(network);
+        setNetwork((prev) => ({...prev, edges: [...prev.edges, synced]}));
+        setSelectedEdgeId(synced.id);
         setPendingEdgeFromId(null);
         setSelectedNodeId(null);
       }
       return;
     }
 
-    // Select & drag vertex
+    // Select & drag vertex (capture current fit transform for jitter-free 1:1 dragging)
     setSelectedNodeId(node.id);
     setSelectedEdgeId(null);
     const rel = getRelativePointer(e.clientX, e.clientY);
     if (!rel) return;
+    pushNetworkUndo(network);
+    const innerBaseH = Math.max(36, CANVAS_H - (title.trim() ? 20 : 0));
+    const startFit = computeNetworkFit(network.nodes, CANVAS_W, innerBaseH);
+    const startWorld = screenRatioToWorld(rel.rx, rel.ry, startFit, CANVAS_W, innerBaseH);
     dragNodeRef.current = {
       nodeId: node.id,
-      grabOffsetX: rel.rx - node.x,
-      grabOffsetY: rel.ry - node.y,
+      grabOffsetX: startWorld.x - node.x,
+      grabOffsetY: startWorld.y - node.y,
+      startFit,
+      innerBaseH,
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -725,8 +947,17 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
       if (!drag) return;
       const r = getRelativePointer(ev.clientX, ev.clientY);
       if (!r) return;
-      const nx = Math.max(0.06, Math.min(0.94, r.rx - drag.grabOffsetX));
-      const ny = Math.max(0.08, Math.min(0.92, r.ry - drag.grabOffsetY));
+      const clampedRx = Math.max(0.03, Math.min(0.97, r.rx));
+      const clampedRy = Math.max(0.05, Math.min(0.95, r.ry));
+      const world = screenRatioToWorld(
+        clampedRx,
+        clampedRy,
+        drag.startFit,
+        CANVAS_W,
+        drag.innerBaseH,
+      );
+      const nx = Math.max(-10, Math.min(10, world.x - drag.grabOffsetX));
+      const ny = Math.max(-10, Math.min(10, world.y - drag.grabOffsetY));
       setNetwork((prev) => ({
         ...prev,
         nodes: prev.nodes.map((item) =>
@@ -799,8 +1030,9 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
 
     const titleH = title.trim() ? 20 : 0;
     const innerSvgH = Math.max(36, CANVAS_H - titleH);
-    const pxPerBaseX = rect.width / CANVAS_W;
-    const pxPerBaseY = (rect.height / CANVAS_H) * (innerSvgH / CANVAS_H);
+    const startFit = computeNetworkFit(network.nodes, CANVAS_W, innerSvgH);
+    const pxPerBaseX = (rect.width / CANVAS_W) * startFit.scale;
+    const pxPerBaseY = (rect.height / CANVAS_H) * (innerSvgH / CANVAS_H) * startFit.scale;
 
     const startClientX = event.clientX;
     const startClientY = event.clientY;
@@ -1012,11 +1244,13 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
         visible: f.visible,
       };
     });
-    const normalizedDefs = getNetworkWeightDefs(network);
+    const flushed = flushPendingTextEdit();
+    const activeNetwork = flushed ?? network;
+    const normalizedDefs = getNetworkWeightDefs(activeNetwork);
     const normalizedNetwork: GraphNetworkData = {
-      ...network,
+      ...activeNetwork,
       weightDefs: normalizedDefs,
-      edges: network.edges.map((ed) => syncLegacyEdgeWeight(ed, normalizedDefs)),
+      edges: activeNetwork.edges.map((ed) => syncLegacyEdgeWeight(ed, normalizedDefs)),
     };
     onSave({
       mode,
@@ -1130,9 +1364,11 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                         key={tab.id}
                         type="button"
                         onClick={() => {
+                          const flushed = flushPendingTextEdit();
+                          const active = flushed ?? network;
                           if (tab.id === 'text') {
                             isEditingTextRef.current = false;
-                            setEdgeListText(serializeNetworkToText(network));
+                            setEdgeListText(serializeNetworkToText(active));
                           } else {
                             isEditingTextRef.current = false;
                           }
@@ -1256,6 +1492,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                         type="button"
                         onClick={() => {
                           isEditingTextRef.current = false;
+                          pushNetworkUndo(network);
                           setNetwork((prev) => ({
                             ...prev,
                             nodes: layoutNodesForce(prev.nodes, prev.edges),
@@ -1269,6 +1506,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                         type="button"
                         onClick={() => {
                           isEditingTextRef.current = false;
+                          pushNetworkUndo(network);
                           setNetwork((prev) => ({
                             ...prev,
                             nodes: layoutNodesInCircle(prev.nodes),
@@ -1297,8 +1535,12 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                           type="checkbox"
                           checked={network.directed}
                           onChange={(e) => {
+                            const checked = e.target.checked;
+                            const flushed = flushPendingTextEdit(checked);
                             isEditingTextRef.current = false;
-                            setNetwork((prev) => ({...prev, directed: e.target.checked}));
+                            if (!flushed) {
+                              setNetwork((prev) => ({...prev, directed: checked}));
+                            }
                           }}
                           className="h-3 w-3 accent-[var(--accent)]"
                         />
@@ -1309,31 +1551,57 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       value={edgeListText}
                       onFocus={() => {
                         isEditingTextRef.current = true;
+                        textEditBaseRef.current = network;
+                        textEditValueRef.current = edgeListText;
                       }}
                       onBlur={() => {
-                        isEditingTextRef.current = false;
-                        setEdgeListText(serializeNetworkToText(network));
+                        const flushed = flushPendingTextEdit();
+                        if (!flushed) {
+                          isEditingTextRef.current = false;
+                          setEdgeListText(serializeNetworkToText(network));
+                        }
                       }}
                       onChange={(e) => {
                         const raw = e.target.value;
                         isEditingTextRef.current = true;
+                        if (!textEditBaseRef.current) {
+                          textEditBaseRef.current = network;
+                        }
+                        textEditValueRef.current = raw;
                         setEdgeListText(raw);
-                        setNetwork((prev) => parseNetworkFromText(raw, prev));
+                        if (textParseTimerRef.current !== null) {
+                          window.clearTimeout(textParseTimerRef.current);
+                        }
+                        const snapshot = textEditBaseRef.current;
+                        textParseTimerRef.current = window.setTimeout(() => {
+                          textParseTimerRef.current = null;
+                          if (!snapshot) return;
+                          const result = parseNetworkFromTextWithMeta(
+                            textEditValueRef.current,
+                            snapshot,
+                          );
+                          if (result.autoSwitchedToZero) {
+                            setIndexNotice(
+                              'Phát hiện đỉnh 0 — đã tự chuyển sang đánh số từ 0.',
+                            );
+                          }
+                          setNetwork(result.network);
+                        }, 300);
                       }}
                       rows={11}
                       spellCheck={false}
-                      placeholder={'4 3\n1 2 4\n2 3 7\n1 1 2\n1: 5'}
+                      placeholder={'1 2 4\n2 3 7\n1 1 2\n4:\n1: 5'}
                       className="min-h-[210px] flex-1 resize-y rounded-md border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                     />
                     <div className="space-y-1 rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 py-2 text-[10.5px] leading-relaxed text-[var(--text-muted)]">
                       <div>
-                        Hỗ trợ dòng đầu <code className="text-[var(--text-secondary)]">n m</code> rồi <code className="text-[var(--text-secondary)]">m</code> dòng cạnh (đánh số từ 0 hoặc 1).
+                        Cạnh: <code className="text-[var(--text-secondary)]">u v [w1 w2 ...]</code> (dùng <code>-</code> để bỏ trống ô giữa)
                       </div>
                       <div>
-                        Cạnh: <code className="text-[var(--text-secondary)]">u v w1 w2 ...</code> (dùng <code>-</code> để bỏ trống ô giữa)
+                        Đỉnh cô lập: một nhãn/số trên dòng (hoặc <code className="text-[var(--text-secondary)]">u:</code>)
                       </div>
                       <div>
-                        Đỉnh: <code className="text-[var(--text-secondary)]">u: w1 w2 ...</code> (hoặc <code>u:</code> cho đỉnh cô lập)
+                        Trọng số đỉnh: <code className="text-[var(--text-secondary)]">u: w1 w2 ...</code>
                       </div>
                       <div>
                         Tự đồng bộ hai chiều, giữ vị trí, màu sắc, nhãn cạnh và ID kể cả cạnh bội.
@@ -1343,11 +1611,14 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          const flushed = flushPendingTextEdit();
                           isEditingTextRef.current = false;
-                          setNetwork((prev) => ({
-                            ...prev,
-                            nodes: layoutNodesForce(prev.nodes, prev.edges),
-                          }));
+                          const base = flushed ?? network;
+                          pushNetworkUndo(base);
+                          setNetwork({
+                            ...base,
+                            nodes: layoutNodesForce(base.nodes, base.edges),
+                          });
                         }}
                         className="inline-flex h-7 flex-1 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
                       >
@@ -1356,11 +1627,14 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          const flushed = flushPendingTextEdit();
                           isEditingTextRef.current = false;
-                          setNetwork((prev) => ({
-                            ...prev,
-                            nodes: layoutNodesInCircle(prev.nodes),
-                          }));
+                          const base = flushed ?? network;
+                          pushNetworkUndo(base);
+                          setNetwork({
+                            ...base,
+                            nodes: layoutNodesInCircle(base.nodes),
+                          });
                         }}
                         className="inline-flex h-7 flex-1 items-center justify-center rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2.5 text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
                       >
@@ -1389,6 +1663,7 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                     onSetEdgeLabel={handleSetEdgeLabel}
                     onToggleWeightDef={handleToggleWeightDef}
                     onAddWeightDef={handleAddWeightDef}
+                    onAddNode={handleAddNodeFromTable}
                   />
                 )}
               </>
@@ -1654,11 +1929,95 @@ export const GraphEditorModal: React.FC<GraphEditorModalProps> = ({
                     </button>
                   );
                 })}
+                <div
+                  className="ml-auto flex items-center gap-1.5"
+                  role="group"
+                  aria-label="Mốc đánh số đỉnh"
+                >
+                  <span className="text-[11px] text-[var(--text-secondary)]">Đánh số:</span>
+                  <div className="inline-flex rounded border border-[var(--chrome-border)] bg-[var(--desk-bg-subtle)] p-0.5">
+                    {([0, 1] as const).map((val) => {
+                      const active = activeIndexBase === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => handleRequestIndexBaseChange(val)}
+                          aria-pressed={active}
+                          className={`h-5 min-w-[24px] rounded-[3px] px-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'bg-[var(--surface-card)] text-[var(--chrome-active-ink)] shadow-sm'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {val}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
                 {pendingEdgeFromId && (
-                  <span className="ml-auto px-2 text-[11px] text-amber-700 dark:text-amber-300">
+                  <span className="px-2 text-[11px] text-amber-700 dark:text-amber-300">
                     Chọn đỉnh đích…
                   </span>
                 )}
+              </div>
+            )}
+
+            {mode === 'network' && pendingIndexSwitch && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-[var(--text-primary)]"
+                role="alert"
+              >
+                <span>
+                  {pendingIndexSwitch.canShift
+                    ? `Đổi sang đánh số từ ${pendingIndexSwitch.target}: bạn có muốn dịch toàn bộ nhãn số ${pendingIndexSwitch.delta > 0 ? '+1' : '-1'} không? (Giữ nguyên cạnh, vị trí, trọng số.)`
+                    : pendingIndexSwitch.reason === 'hasZero'
+                      ? 'Đồ thị đang có đỉnh 0 nên không thể dịch nhãn -1. Chỉ đổi mốc cho đỉnh mới?'
+                      : `Không thể dịch nhãn ${pendingIndexSwitch.delta > 0 ? '+1' : '-1'} vì bị trùng với nhãn khác. Chỉ đổi mốc?`}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {pendingIndexSwitch.canShift && (
+                    <button
+                      type="button"
+                      onClick={() => handleConfirmIndexSwitch(true)}
+                      className="h-6 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-white hover:bg-[var(--accent-hover)]"
+                    >
+                      Dịch {pendingIndexSwitch.delta > 0 ? '+1' : '-1'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmIndexSwitch(false)}
+                    className="h-6 rounded border border-[var(--chrome-border)] bg-[var(--surface-card)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                  >
+                    Chỉ đổi mốc
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingIndexSwitch(null)}
+                    className="h-6 rounded px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]"
+                  >
+                    Hủy
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {mode === 'network' && indexNotice && !pendingIndexSwitch && (
+              <div
+                className="flex items-center justify-between gap-2 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent)]/10 px-3 py-1.5 text-[11px] text-[var(--text-primary)]"
+                role="status"
+              >
+                <span>{indexNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setIndexNotice(null)}
+                  className="rounded p-0.5 text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]"
+                  aria-label="Ẩn thông báo"
+                >
+                  <X className="h-3 w-3" />
+                </button>
               </div>
             )}
 
