@@ -92,12 +92,22 @@ export interface NotebookDocument {
   pages: NotebookPage[];
 }
 
+export type DraftKind = 'active' | 'backup';
+
 export interface StoredDraftRecord {
-  key: 'active' | 'backup';
+  key: string; // e.g. "active:<notebookId>", "backup:<notebookId>", or legacy "active" | "backup"
+  kind: DraftKind;
+  notebookId: string;
   document: NotebookDocument;
   fileName: string | null;
   savedAt: string;
   isDirtyFromFile: boolean;
+}
+
+export interface StoredNotebookDraftGroup {
+  notebookId: string;
+  active: StoredDraftRecord | null;
+  backup: StoredDraftRecord | null;
 }
 
 export const DEFAULT_PAGE_SETTINGS: NotebookPageSettings = {

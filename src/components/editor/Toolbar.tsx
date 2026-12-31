@@ -1,11 +1,14 @@
 import type {Editor} from '@tiptap/react';
 import {
   AlertCircle,
-  Bold,
+  Bookmark,
+  BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
   Eye,
   EyeOff,
+  File,
   FilePlus2,
   FolderOpen,
   Highlighter,
@@ -13,13 +16,18 @@ import {
   IndentDecrease,
   IndentIncrease,
   Italic,
+  Maximize2,
   Redo2,
   Save,
   SaveAll,
+  Bold,
   Underline as UnderlineIcon,
   Undo2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
-import React, {useRef} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   DEFAULT_FONT_FAMILY,
   DEFAULT_FONT_SIZE,
@@ -29,10 +37,18 @@ import {
   NOTEBOOK_FONTS,
   resolveFontCssFamily,
 } from '../../editor/fonts';
-import {A5_LINES_PER_PAGE} from '../../types/notebook';
+import {
+  A5_LINES_PER_PAGE,
+  type NotebookLayoutMode,
+  type NotebookPage,
+} from '../../types/notebook';
 import {ColorPalettePopover} from '../common/ColorPalettePopover';
 import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
+
+type RibbonTab = 'file' | 'home' | 'insert' | 'view';
+
+const ZOOM_PRESETS = [0.5, 0.65, 0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2];
 
 interface ToolbarProps {
   editor: Editor | null;
@@ -40,7 +56,14 @@ interface ToolbarProps {
   coverColor: string;
   fileName: string | null;
   isDirty: boolean;
+  autosaveFailed: boolean;
+  pages: NotebookPage[];
+  currentPageIndex: number;
+  currentPageBookmarked: boolean;
+  layoutMode: NotebookLayoutMode;
   showRedMargin: boolean;
+  fitToScreen: boolean;
+  zoom: number;
   canUndo: boolean;
   canRedo: boolean;
   redactionCount: number;
@@ -56,7 +79,15 @@ interface ToolbarProps {
   onOpenFile: () => void;
   onSave: () => void;
   onSaveAs: () => void;
+  onAddPage: () => void;
+  onToggleBookmark: () => void;
+  onJumpToPage: (pageIndex: number) => void;
+  onChangeLayoutMode: (mode: NotebookLayoutMode) => void;
   onToggleRedMargin: () => void;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onSetZoomPreset: (scale: number) => void;
+  onEnableFitToScreen: () => void;
   onToggleAllRedactions: () => void;
   onToggleRedactionMark: () => void;
   onPickImageFiles: (files: File[]) => void;
@@ -66,8 +97,12 @@ interface ToolbarProps {
 }
 
 const Divider: React.FC = () => (
-  <span className="mx-1 h-5 w-px shrink-0 bg-[var(--chrome-border)]" aria-hidden="true" />
+  <span className="mx-1.5 h-5 w-px shrink-0 bg-[var(--chrome-border)]" aria-hidden="true" />
 );
+
+const preventFocusLoss = (e: React.MouseEvent) => {
+  e.preventDefault();
+};
 
 export const Toolbar: React.FC<ToolbarProps> = ({
   editor,
@@ -75,7 +110,14 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   coverColor,
   fileName,
   isDirty,
+  autosaveFailed,
+  pages,
+  currentPageIndex,
+  currentPageBookmarked,
+  layoutMode,
   showRedMargin,
+  fitToScreen,
+  zoom,
   canUndo,
   canRedo,
   redactionCount,
@@ -91,7 +133,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onOpenFile,
   onSave,
   onSaveAs,
+  onAddPage,
+  onToggleBookmark,
+  onJumpToPage,
+  onChangeLayoutMode,
   onToggleRedMargin,
+  onZoomIn,
+  onZoomOut,
+  onSetZoomPreset,
+  onEnableFitToScreen,
   onToggleAllRedactions,
   onToggleRedactionMark,
   onPickImageFiles,
@@ -99,7 +149,55 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onShowInstallGuide,
   onApplyUpdate,
 }) => {
+  const [activeTab, setActiveTab] = useState<RibbonTab>('home');
+  const [bookmarkMenuOpen, setBookmarkMenuOpen] = useState(false);
+  const [bookmarkCoords, setBookmarkCoords] = useState<{top: number; left: number}>({
+    top: 0,
+    left: 0,
+  });
+
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const bookmarkTriggerRef = useRef<HTMLButtonElement>(null);
+  const bookmarkPanelRef = useRef<HTMLDivElement>(null);
+
+  const updateBookmarkMenuPos = useCallback(() => {
+    const el = bookmarkTriggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = 224;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left));
+    const top = Math.min(window.innerHeight - 160, rect.bottom + 6);
+    setBookmarkCoords({top, left});
+  }, []);
+
+  useEffect(() => {
+    if (!bookmarkMenuOpen) return;
+    updateBookmarkMenuPos();
+
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        !bookmarkTriggerRef.current?.contains(target) &&
+        !bookmarkPanelRef.current?.contains(target)
+      ) {
+        setBookmarkMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBookmarkMenuOpen(false);
+    };
+    window.addEventListener('resize', updateBookmarkMenuPos);
+    window.addEventListener('scroll', updateBookmarkMenuPos, true);
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('resize', updateBookmarkMenuPos);
+      window.removeEventListener('scroll', updateBookmarkMenuPos, true);
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [bookmarkMenuOpen, updateBookmarkMenuPos]);
+
   const textStyleAttrs = editor?.getAttributes('textStyle') ?? {};
   const highlightAttrs = editor?.getAttributes('highlight') ?? {};
 
@@ -131,6 +229,10 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const isUnderline = editor?.isActive('underline') ?? false;
   const isRedaction = editor?.isActive('redaction') ?? false;
 
+  const bookmarkedPages = pages
+    .map((page, index) => ({page, index}))
+    .filter((item) => item.page.bookmarked);
+
   const handleFontChange = (label: string) => {
     if (!editor) return;
     const cssFamily = resolveFontCssFamily(label);
@@ -149,22 +251,55 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         : 'text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
     }`;
 
+  const labeledBtnClass = (active = false) =>
+    `inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+      active
+        ? 'bg-[var(--chrome-active)] text-[var(--chrome-active-ink)]'
+        : 'text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
+    }`;
+
+  const tabs: Array<{id: RibbonTab; label: string; title: string}> = [
+    {id: 'file', label: 'Tệp', title: 'Thao tác tệp vở (.ntb) và cài đặt ứng dụng'},
+    {id: 'home', label: 'Trang chủ', title: 'Định dạng chữ, thụt lề và băng che'},
+    {id: 'insert', label: 'Chèn', title: 'Chèn ảnh, thêm trang và đánh dấu trang'},
+    {id: 'view', label: 'Xem', title: 'Chế độ 1/2 trang, lề đỏ và thu phóng'},
+  ];
+
+  const zoomPercent = Math.round(zoom * 100);
+
   return (
-    <div className="sticky top-0 z-30 shrink-0 border-b border-[var(--chrome-border)] bg-[var(--chrome-bg)]">
-      {/* Row 1: File bar & save state */}
-      <div className="flex h-12 items-center justify-between gap-4 border-b border-[var(--chrome-border)]/70 px-3 sm:px-5">
+    <header className="sticky top-0 z-30 shrink-0 border-b border-[var(--chrome-border)] bg-[var(--chrome-bg)]">
+      {/* Hidden JPG/PNG/WebP input mounted persistently so switching tabs never drops it */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/jpeg,image/png,image/webp"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          if (files.length > 0) {
+            onPickImageFiles(files);
+          }
+        }}
+      />
+
+      {/* Row 1: Top bar — "Kệ vở", notebook name, save status, Save button */}
+      <div className="flex h-11 items-center justify-between gap-3 bg-[#f2ede1] px-3 sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <button
             type="button"
+            onMouseDown={preventFocusLoss}
             onClick={onBackHome}
             className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title="Quay lại màn hình bắt đầu"
+            title="Quay lại kệ vở (màn hình bắt đầu)"
           >
             <ChevronLeft className="h-4 w-4" strokeWidth={1.8} />
-            <span>Trang chủ</span>
+            <span>Kệ vở</span>
           </button>
 
-          <Divider />
+          <span className="h-4 w-px shrink-0 bg-[var(--chrome-border)]" aria-hidden="true" />
 
           <div className="flex min-w-0 items-center gap-2">
             <span
@@ -172,7 +307,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               style={{backgroundColor: coverColor}}
               aria-hidden="true"
             />
-            <span className="max-w-[200px] truncate text-sm font-semibold text-[var(--text-primary)] sm:max-w-[300px]">
+            <span className="max-w-[160px] truncate text-sm font-semibold text-[var(--text-primary)] sm:max-w-[300px]">
               {notebookName}
             </span>
           </div>
@@ -181,355 +316,636 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             ·
           </span>
 
-          {/* Required status labels: "Đã lưu" / "Chưa lưu vào tệp" */}
           <span
-            className={`hidden shrink-0 items-center gap-1 whitespace-nowrap text-xs sm:inline-flex ${
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs ${
               isDirty ? 'text-amber-800' : 'text-[var(--text-secondary)]'
             }`}
-            title={fileName ? `Tệp: ${fileName}` : 'Chưa gắn với tệp .ntb trên máy'}
+            title={
+              fileName
+                ? `${isDirty ? 'Chưa lưu thay đổi vào' : 'Đã lưu vào'} tệp: ${fileName}`
+                : isDirty
+                  ? 'Chưa lưu vào tệp .ntb trên máy'
+                  : 'Đã lưu'
+            }
           >
             {isDirty ? (
               <>
                 <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                <span>Chưa lưu vào tệp</span>
+                <span className="hidden sm:inline">Chưa lưu vào tệp</span>
               </>
             ) : (
               <>
                 <Check className="h-3.5 w-3.5 shrink-0 text-emerald-700" strokeWidth={2} />
-                <span>Đã lưu</span>
+                <span className="hidden sm:inline">Đã lưu</span>
               </>
             )}
           </span>
+
+          {autosaveFailed && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800"
+              role="alert"
+              title="Không thể tự động lưu vào trình duyệt (có thể do hết dung lượng hoặc chế độ ẩn danh). Hãy bấm Lưu để ghi vào tệp .ntb."
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+              <span>Tự lưu thất bại</span>
+            </span>
+          )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
+          <PWAUpdateButton hasUpdate={hasUpdate} onUpdate={onApplyUpdate} compact />
           <button
             type="button"
-            onClick={onNewNotebook}
-            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title="Tạo vở mới"
-          >
-            <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-            <span className="hidden md:inline">Mới</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenFile}
-            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title="Mở tệp .ntb (Ctrl+O)"
-          >
-            <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
-            <span className="hidden md:inline">Mở</span>
-          </button>
-
-          <button
-            type="button"
+            onMouseDown={preventFocusLoss}
             onClick={onSave}
-            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded bg-[var(--accent)] px-3 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded bg-[var(--accent)] px-3 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
             title="Lưu vào tệp .ntb (Ctrl+S)"
           >
             <Save className="h-3.5 w-3.5" strokeWidth={1.8} />
             <span>Lưu</span>
           </button>
-
-          <button
-            type="button"
-            onClick={onSaveAs}
-            className="inline-flex h-8 w-8 items-center justify-center rounded text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title="Lưu thành tệp .ntb khác"
-            aria-label="Lưu thành tệp khác"
-          >
-            <SaveAll className="h-3.5 w-3.5" strokeWidth={1.8} />
-          </button>
-
-          <PWAUpdateButton hasUpdate={hasUpdate} onUpdate={onApplyUpdate} compact />
-          <PWAInstallButton
-            isInstalled={isInstalled}
-            isInstallable={isInstallable}
-            onInstall={onInstall}
-            onShowGuide={onShowInstallGuide}
-            compact
-          />
         </div>
       </div>
 
-      {/* Row 2: Formatting controls */}
-      <div className="flex flex-wrap items-center gap-0.5 px-3 py-1.5 sm:px-5">
-        {/* Notebook-level Undo / Redo (persists across page switches!) */}
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onUndo}
-          disabled={!canUndo}
-          className={iconBtnClass(false)}
-          title="Hoàn tác (Ctrl+Z)"
-          aria-label="Hoàn tác"
-        >
-          <Undo2 className="h-4 w-4" strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onRedo}
-          disabled={!canRedo}
-          className={iconBtnClass(false)}
-          title="Làm lại (Ctrl+Y)"
-          aria-label="Làm lại"
-        >
-          <Redo2 className="h-4 w-4" strokeWidth={1.8} />
-        </button>
-
-        <Divider />
-
-        {/* Font family */}
-        <select
-          value={activeFontLabel}
-          onChange={(e) => handleFontChange(e.target.value)}
-          className="h-8 max-w-[170px] cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
-          aria-label="Phông chữ"
-          title="Chọn phông chữ tiếng Việt"
-        >
-          {NOTEBOOK_FONTS.map((font) => (
-            <option
-              key={font.id}
-              value={font.label}
-              style={{fontFamily: font.cssFamily, fontSize: '14px'}}
+      {/* Row 2: Microsoft Word-style Ribbon tabs */}
+      <nav
+        className="flex h-8 items-end gap-0.5 overflow-x-auto bg-[#f2ede1] px-3 sm:px-5"
+        role="tablist"
+        aria-label="Thanh công cụ"
+      >
+        {tabs.map((tab) => {
+          const isActive = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onMouseDown={preventFocusLoss}
+              onClick={() => setActiveTab(tab.id)}
+              title={tab.title}
+              className={`relative h-7 shrink-0 whitespace-nowrap rounded-t-md px-3.5 text-xs font-medium transition-colors ${
+                isActive
+                  ? 'border border-b-0 border-[var(--chrome-border)] bg-[var(--chrome-bg)] text-[var(--accent)]'
+                  : 'border border-transparent text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]/70 hover:text-[var(--text-primary)]'
+              }`}
             >
-              {font.label}
-            </option>
-          ))}
-        </select>
+              {tab.label}
+              {isActive && (
+                <span
+                  className="pointer-events-none absolute inset-x-0 -bottom-px h-px bg-[var(--chrome-bg)]"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          );
+        })}
+      </nav>
 
-        {/* Font size */}
-        <select
-          value={FONT_SIZES.includes(activeFontSize) ? activeFontSize : DEFAULT_FONT_SIZE}
-          onChange={(e) => handleSizeChange(Number.parseInt(e.target.value, 10))}
-          className="ml-1 h-8 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
-          aria-label="Cỡ chữ"
-          title="Chọn cỡ chữ"
-        >
-          {FONT_SIZES.map((sz) => (
-            <option key={sz} value={sz}>
-              {sz}
-            </option>
-          ))}
-        </select>
+      {/* Row 3: Active Ribbon panel (single-row scrollable strip so narrow windows never break) */}
+      <div
+        role="tabpanel"
+        className="flex h-11 items-center gap-0.5 overflow-x-auto overflow-y-hidden border-t border-[var(--chrome-border)] bg-[var(--chrome-bg)] px-3 sm:px-5 [scrollbar-width:thin]"
+      >
+        {activeTab === 'file' && (
+          <>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onNewNotebook}
+              className={labeledBtnClass(false)}
+              title="Tạo vở mới"
+            >
+              <FilePlus2 className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+              <span>Mới</span>
+            </button>
 
-        <Divider />
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onOpenFile}
+              className={labeledBtnClass(false)}
+              title="Mở tệp vở .ntb (Ctrl+O)"
+            >
+              <FolderOpen className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+              <span>Mở</span>
+            </button>
 
-        {/* Bold / Italic / Underline */}
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => editor?.chain().focus().toggleBold().run()}
-          className={iconBtnClass(isBold)}
-          title="In đậm (Ctrl+B)"
-          aria-label="In đậm"
-          aria-pressed={isBold}
-        >
-          <Bold className="h-4 w-4" strokeWidth={2} />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => editor?.chain().focus().toggleItalic().run()}
-          className={iconBtnClass(isItalic)}
-          title="In nghiêng (Ctrl+I)"
-          aria-label="In nghiêng"
-          aria-pressed={isItalic}
-        >
-          <Italic className="h-4 w-4" strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => editor?.chain().focus().toggleUnderline().run()}
-          className={iconBtnClass(isUnderline)}
-          title="Gạch chân (Ctrl+U)"
-          aria-label="Gạch chân"
-          aria-pressed={isUnderline}
-        >
-          <UnderlineIcon className="h-4 w-4" strokeWidth={1.8} />
-        </button>
+            <Divider />
 
-        <Divider />
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onSave}
+              className={labeledBtnClass(false)}
+              title="Lưu thay đổi vào tệp .ntb hiện tại (Ctrl+S)"
+            >
+              <Save className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Lưu</span>
+            </button>
 
-        {/* Text color */}
-        <ColorPalettePopover
-          label="Màu chữ"
-          activeColor={activeColor}
-          swatches={INK_COLORS}
-          allowCustom
-          allowClear
-          clearLabel="Mặc định"
-          onSelect={(color) => {
-            if (!editor) return;
-            if (color) {
-              editor.chain().focus().setColor(color).run();
-            } else {
-              editor.chain().focus().unsetColor().run();
-            }
-          }}
-        >
-          <span className="flex flex-col items-center leading-none">
-            <span className="text-[13px] font-semibold">A</span>
-            <span
-              className="mt-0.5 h-[3px] w-4 rounded-full"
-              style={{backgroundColor: activeColor}}
-            />
-          </span>
-        </ColorPalettePopover>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onSaveAs}
+              className={labeledBtnClass(false)}
+              title="Lưu thành một tệp .ntb khác (Ctrl+Shift+S)"
+            >
+              <SaveAll className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+              <span>Lưu thành</span>
+            </button>
 
-        {/* Highlight */}
-        <ColorPalettePopover
-          label="Bút dạ quang"
-          activeColor={activeHighlight}
-          swatches={HIGHLIGHT_COLORS}
-          allowClear
-          clearLabel="Xóa nền"
-          onSelect={(color) => {
-            if (!editor) return;
-            if (color) {
-              editor.chain().focus().setHighlight({color}).run();
-            } else {
-              editor.chain().focus().unsetHighlight().run();
-            }
-          }}
-        >
-          <span className="flex items-center gap-1">
-            <Highlighter className="h-4 w-4" strokeWidth={1.8} />
-            <span
-              className="h-2.5 w-2.5 rounded-[2px] border border-black/15"
-              style={{backgroundColor: activeHighlight || 'transparent'}}
-            />
-          </span>
-        </ColorPalettePopover>
-
-        <Divider />
-
-        {/* Indent / Outdent */}
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => editor?.chain().focus().outdent().run()}
-          className={iconBtnClass(false)}
-          title="Lùi đầu dòng (Shift+Tab)"
-          aria-label="Lùi đầu dòng"
-        >
-          <IndentDecrease className="h-4 w-4" strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => editor?.chain().focus().indent().run()}
-          className={iconBtnClass(false)}
-          title="Thụt đầu dòng (Tab)"
-          aria-label="Thụt đầu dòng"
-        >
-          <IndentIncrease className="h-4 w-4" strokeWidth={1.8} />
-        </button>
-
-        <Divider />
-
-        {/* "Băng che" redaction button */}
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onToggleRedactionMark}
-          className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors ${
-            isRedaction
-              ? 'bg-[#2f3844] text-white'
-              : 'border border-[var(--chrome-border)] bg-white/80 text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
-          }`}
-          title="Bôi đen chữ rồi bấm Che để dán băng che; bấm vào băng để hiện hoặc ẩn"
-        >
-          <span
-            className="inline-block h-2.5 w-4 rounded-[2px]"
-            style={{
-              background: isRedaction
-                ? 'rgba(255,255,255,0.65)'
-                : 'repeating-linear-gradient(-45deg, #2f3844, #2f3844 3px, #475569 3px, #475569 5px)',
-            }}
-            aria-hidden="true"
-          />
-          <span>{isRedaction ? 'Bỏ che' : 'Che'}</span>
-        </button>
-
-        {/* "Ảnh" button to insert free-floating JPG/PNG/WebP image */}
-        <input
-          ref={imageInputRef}
-          type="file"
-          accept="image/jpeg,image/png,image/webp"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            const files = e.target.files ? Array.from(e.target.files) : [];
-            e.target.value = '';
-            if (files.length > 0) {
-              onPickImageFiles(files);
-            }
-          }}
-        />
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => imageInputRef.current?.click()}
-          className="ml-0.5 inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[var(--chrome-border)] bg-white/80 px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
-          title="Chèn ảnh JPG, PNG hoặc WebP (cũng có thể kéo thả hoặc dán Ctrl+V)"
-        >
-          <ImagePlus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.8} />
-          <span>Ảnh</span>
-        </button>
-
-        {redactionCount > 0 && (
-          <button
-            type="button"
-            onClick={onToggleAllRedactions}
-            className="ml-0.5 inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
-            title={allRedactionsRevealed ? 'Ẩn lại toàn bộ băng che' : 'Hiện toàn bộ băng che'}
-          >
-            {allRedactionsRevealed ? (
+            {!isInstalled && (
               <>
-                <EyeOff className="h-3.5 w-3.5" strokeWidth={1.8} />
-                <span>Ẩn hết</span>
-              </>
-            ) : (
-              <>
-                <Eye className="h-3.5 w-3.5" strokeWidth={1.8} />
-                <span>Hiện hết</span>
+                <Divider />
+                <div onMouseDown={preventFocusLoss} className="shrink-0">
+                  <PWAInstallButton
+                    isInstalled={isInstalled}
+                    isInstallable={isInstallable}
+                    onInstall={onInstall}
+                    onShowGuide={onShowInstallGuide}
+                    compact
+                  />
+                </div>
               </>
             )}
-          </button>
+
+            {fileName && (
+              <span className="ml-auto shrink-0 whitespace-nowrap pl-4 text-xs text-[var(--text-muted)]">
+                Tệp: {fileName}
+              </span>
+            )}
+          </>
         )}
 
-        <div className="ml-auto flex items-center gap-2 pl-2">
-          <span className="hidden text-[11px] text-[var(--text-muted)] tabular-nums lg:inline">
-            A5 · {A5_LINES_PER_PAGE} dòng
-          </span>
+        {activeTab === 'home' && (
+          <>
+            {/* Hoàn tác / Làm lại */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onUndo}
+              disabled={!canUndo}
+              className={iconBtnClass(false)}
+              title="Hoàn tác (Ctrl+Z)"
+              aria-label="Hoàn tác"
+            >
+              <Undo2 className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onRedo}
+              disabled={!canRedo}
+              className={iconBtnClass(false)}
+              title="Làm lại (Ctrl+Y)"
+              aria-label="Làm lại"
+            >
+              <Redo2 className="h-4 w-4" strokeWidth={1.8} />
+            </button>
 
-          {/* Toggle red margin line */}
-          <button
-            type="button"
-            onClick={onToggleRedMargin}
-            className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 text-xs font-medium transition-colors ${
-              showRedMargin
-                ? 'border-[#df8282]/70 bg-red-50/70 text-[#991b1b]'
-                : 'border-[var(--chrome-border)] bg-white/70 text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]'
-            }`}
-            title="Bật hoặc tắt đường lề đỏ bên trái trang vở"
-            aria-pressed={showRedMargin}
-          >
-            <span
-              className={`h-3.5 w-[2px] rounded-full ${
-                showRedMargin ? 'bg-[#d9534f]' : 'bg-[#9ca3af]'
+            <Divider />
+
+            {/* Font & Cỡ chữ */}
+            <select
+              value={activeFontLabel}
+              onChange={(e) => handleFontChange(e.target.value)}
+              className="h-8 max-w-[168px] shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              aria-label="Phông chữ"
+              title="Chọn phông chữ tiếng Việt"
+            >
+              {NOTEBOOK_FONTS.map((font) => (
+                <option
+                  key={font.id}
+                  value={font.label}
+                  style={{fontFamily: font.cssFamily, fontSize: '14px'}}
+                >
+                  {font.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={FONT_SIZES.includes(activeFontSize) ? activeFontSize : DEFAULT_FONT_SIZE}
+              onChange={(e) => handleSizeChange(Number.parseInt(e.target.value, 10))}
+              className="ml-1 h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              aria-label="Cỡ chữ"
+              title="Chọn cỡ chữ"
+            >
+              {FONT_SIZES.map((sz) => (
+                <option key={sz} value={sz}>
+                  {sz}
+                </option>
+              ))}
+            </select>
+
+            <Divider />
+
+            {/* Đậm / Nghiêng / Gạch chân */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => editor?.chain().focus().toggleBold().run()}
+              className={iconBtnClass(isBold)}
+              title="In đậm (Ctrl+B)"
+              aria-label="In đậm"
+              aria-pressed={isBold}
+            >
+              <Bold className="h-4 w-4" strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => editor?.chain().focus().toggleItalic().run()}
+              className={iconBtnClass(isItalic)}
+              title="In nghiêng (Ctrl+I)"
+              aria-label="In nghiêng"
+              aria-pressed={isItalic}
+            >
+              <Italic className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => editor?.chain().focus().toggleUnderline().run()}
+              className={iconBtnClass(isUnderline)}
+              title="Gạch chân (Ctrl+U)"
+              aria-label="Gạch chân"
+              aria-pressed={isUnderline}
+            >
+              <UnderlineIcon className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+
+            <Divider />
+
+            {/* Màu chữ / Highlight */}
+            <ColorPalettePopover
+              label="Màu chữ"
+              activeColor={activeColor}
+              swatches={INK_COLORS}
+              allowCustom
+              allowClear
+              clearLabel="Mặc định"
+              onSelect={(color) => {
+                if (!editor) return;
+                if (color) editor.chain().focus().setColor(color).run();
+                else editor.chain().focus().unsetColor().run();
+              }}
+            >
+              <span className="flex flex-col items-center leading-none">
+                <span className="text-[13px] font-semibold">A</span>
+                <span
+                  className="mt-0.5 h-[3px] w-4 rounded-full"
+                  style={{backgroundColor: activeColor}}
+                />
+              </span>
+            </ColorPalettePopover>
+
+            <ColorPalettePopover
+              label="Bút dạ quang (highlight)"
+              activeColor={activeHighlight}
+              swatches={HIGHLIGHT_COLORS}
+              allowClear
+              clearLabel="Xóa nền"
+              onSelect={(color) => {
+                if (!editor) return;
+                if (color) editor.chain().focus().setHighlight({color}).run();
+                else editor.chain().focus().unsetHighlight().run();
+              }}
+            >
+              <span className="flex items-center gap-1">
+                <Highlighter className="h-4 w-4" strokeWidth={1.8} />
+                <span
+                  className="h-2.5 w-2.5 rounded-[2px] border border-black/15"
+                  style={{backgroundColor: activeHighlight || 'transparent'}}
+                />
+              </span>
+            </ColorPalettePopover>
+
+            <Divider />
+
+            {/* Thụt lề */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => editor?.chain().focus().outdent().run()}
+              className={iconBtnClass(false)}
+              title="Lùi đầu dòng (Shift+Tab)"
+              aria-label="Lùi đầu dòng"
+            >
+              <IndentDecrease className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => editor?.chain().focus().indent().run()}
+              className={iconBtnClass(false)}
+              title="Thụt đầu dòng (Tab)"
+              aria-label="Thụt đầu dòng"
+            >
+              <IndentIncrease className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+
+            <Divider />
+
+            {/* Che & Hiện hết */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onToggleRedactionMark}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-xs font-medium transition-colors ${
+                isRedaction
+                  ? 'bg-[#2f3844] text-white'
+                  : 'border border-[var(--chrome-border)] bg-white/80 text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
               }`}
-              aria-hidden="true"
-            />
-            <span>Lề đỏ</span>
-          </button>
-        </div>
+              title="Bôi đen chữ rồi bấm Che để dán băng che; bấm vào băng để hiện hoặc ẩn"
+            >
+              <span
+                className="inline-block h-2.5 w-4 rounded-[2px]"
+                style={{
+                  background: isRedaction
+                    ? 'rgba(255,255,255,0.65)'
+                    : 'repeating-linear-gradient(-45deg, #2f3844, #2f3844 3px, #475569 3px, #475569 5px)',
+                }}
+                aria-hidden="true"
+              />
+              <span>{isRedaction ? 'Bỏ che' : 'Che'}</span>
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onToggleAllRedactions}
+              disabled={redactionCount === 0}
+              className={labeledBtnClass(allRedactionsRevealed && redactionCount > 0)}
+              title={
+                redactionCount === 0
+                  ? 'Trang đang mở chưa có băng che nào'
+                  : allRedactionsRevealed
+                    ? 'Ẩn lại toàn bộ băng che trên trang đang mở'
+                    : 'Hiện toàn bộ băng che trên trang đang mở'
+              }
+            >
+              {allRedactionsRevealed && redactionCount > 0 ? (
+                <>
+                  <EyeOff className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  <span>Ẩn hết</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  <span>Hiện hết</span>
+                </>
+              )}
+            </button>
+          </>
+        )}
+
+        {activeTab === 'insert' && (
+          <>
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => imageInputRef.current?.click()}
+              className={labeledBtnClass(false)}
+              title="Chèn ảnh JPG, PNG hoặc WebP (cũng có thể kéo thả hoặc dán Ctrl+V)"
+            >
+              <ImagePlus className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Ảnh</span>
+            </button>
+
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onAddPage}
+              className={labeledBtnClass(false)}
+              title="Thêm một trang A5 mới ngay sau trang hiện tại"
+            >
+              <FilePlus2 className="h-4 w-4 text-[var(--text-secondary)]" strokeWidth={1.8} />
+              <span>Thêm trang</span>
+            </button>
+
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onToggleBookmark}
+              className={labeledBtnClass(currentPageBookmarked)}
+              title={
+                currentPageBookmarked
+                  ? `Bỏ đánh dấu trang ${currentPageIndex + 1}`
+                  : `Đánh dấu trang ${currentPageIndex + 1}`
+              }
+              aria-pressed={currentPageBookmarked}
+            >
+              <Bookmark
+                className="h-4 w-4"
+                fill={currentPageBookmarked ? '#c83e3b' : 'transparent'}
+                stroke={currentPageBookmarked ? '#b91c1c' : 'currentColor'}
+                strokeWidth={1.8}
+              />
+              <span>{currentPageBookmarked ? 'Bỏ dấu trang' : 'Dấu trang'}</span>
+            </button>
+
+            <button
+              ref={bookmarkTriggerRef}
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={() => {
+                if (!bookmarkMenuOpen) updateBookmarkMenuPos();
+                setBookmarkMenuOpen((o) => !o);
+              }}
+              className={labeledBtnClass(bookmarkMenuOpen)}
+              title="Xem danh sách trang đã đánh dấu để nhảy nhanh"
+              aria-expanded={bookmarkMenuOpen}
+            >
+              <span className="tabular-nums">
+                Đã đánh dấu ({bookmarkedPages.length})
+              </span>
+              <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
+            </button>
+
+            {bookmarkMenuOpen &&
+              createPortal(
+                <div
+                  ref={bookmarkPanelRef}
+                  className="fixed z-[100] w-56 rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-2 shadow-xl"
+                  style={{top: bookmarkCoords.top, left: bookmarkCoords.left}}
+                  role="dialog"
+                  aria-label="Trang đã đánh dấu"
+                  onMouseDown={preventFocusLoss}
+                >
+                  <p className="px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                    Trang đã đánh dấu
+                  </p>
+                  {bookmarkedPages.length === 0 ? (
+                    <p className="px-2 py-2.5 text-xs text-[var(--text-muted)]">
+                      Chưa có trang nào được đánh dấu.
+                    </p>
+                  ) : (
+                    <ul className="mt-1 max-h-56 space-y-0.5 overflow-y-auto">
+                      {bookmarkedPages.map(({page, index}) => (
+                        <li key={page.id}>
+                          <button
+                            type="button"
+                            onMouseDown={preventFocusLoss}
+                            onClick={() => {
+                              onJumpToPage(index);
+                              setBookmarkMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
+                              index === currentPageIndex
+                                ? 'bg-[var(--chrome-active)] font-medium text-[var(--chrome-active-ink)]'
+                                : 'text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
+                            }`}
+                          >
+                            <span className="tabular-nums">Trang {index + 1}</span>
+                            <Bookmark className="h-3 w-3 text-[#b91c1c]" fill="#c83e3b" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>,
+                document.body,
+              )}
+          </>
+        )}
+
+        {activeTab === 'view' && (
+          <>
+            {/* 1 trang / 2 trang */}
+            <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-[var(--chrome-border)] bg-black/[0.03] p-0.5">
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onChangeLayoutMode('single')}
+                className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[4px] px-2.5 text-xs font-medium transition-colors ${
+                  layoutMode === 'single'
+                    ? 'bg-white text-[var(--accent)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Xem 1 trang A5"
+                aria-pressed={layoutMode === 'single'}
+              >
+                <File className="h-3.5 w-3.5" strokeWidth={1.8} />
+                <span>1 trang</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onChangeLayoutMode('spread')}
+                className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[4px] px-2.5 text-xs font-medium transition-colors ${
+                  layoutMode === 'spread'
+                    ? 'bg-white text-[var(--accent)] shadow-sm'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+                title="Xem 2 trang A5 cạnh nhau"
+                aria-pressed={layoutMode === 'spread'}
+              >
+                <BookOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
+                <span>2 trang</span>
+              </button>
+            </div>
+
+            <Divider />
+
+            {/* Lề đỏ */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onToggleRedMargin}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2.5 text-xs font-medium transition-colors ${
+                showRedMargin
+                  ? 'border-[#df8282]/70 bg-red-50/70 text-[#991b1b]'
+                  : 'border-[var(--chrome-border)] bg-white/70 text-[var(--text-secondary)] hover:bg-[var(--chrome-hover)]'
+              }`}
+              title="Bật hoặc tắt đường lề đỏ bên trái trang vở"
+              aria-pressed={showRedMargin}
+            >
+              <span
+                className={`h-3.5 w-[2px] rounded-full ${
+                  showRedMargin ? 'bg-[#d9534f]' : 'bg-[#9ca3af]'
+                }`}
+                aria-hidden="true"
+              />
+              <span>Lề đỏ</span>
+            </button>
+
+            <Divider />
+
+            {/* Phóng to / Thu nhỏ */}
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onZoomOut}
+              disabled={!fitToScreen && zoom <= 0.5}
+              className={iconBtnClass(false)}
+              title="Thu nhỏ trang"
+              aria-label="Thu nhỏ"
+            >
+              <ZoomOut className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+
+            <select
+              value={fitToScreen ? 'fit' : String(zoom)}
+              onChange={(e) => {
+                if (e.target.value === 'fit') {
+                  onEnableFitToScreen();
+                } else {
+                  onSetZoomPreset(Number.parseFloat(e.target.value));
+                }
+                editor?.commands.focus();
+              }}
+              className="h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-white/90 px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[#1e3a5f]/50"
+              aria-label="Mức thu phóng"
+              title="Chọn mức thu phóng trang"
+            >
+              <option value="fit">Vừa ({zoomPercent}%)</option>
+              {ZOOM_PRESETS.map((preset) => (
+                <option key={preset} value={String(preset)}>
+                  {Math.round(preset * 100)}%
+                </option>
+              ))}
+              {!fitToScreen && !ZOOM_PRESETS.some((p) => Math.abs(p - zoom) < 0.005) && (
+                <option value={String(zoom)}>{zoomPercent}%</option>
+              )}
+            </select>
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onZoomIn}
+              disabled={!fitToScreen && zoom >= 2}
+              className={iconBtnClass(false)}
+              title="Phóng to trang"
+              aria-label="Phóng to"
+            >
+              <ZoomIn className="h-4 w-4" strokeWidth={1.8} />
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onEnableFitToScreen}
+              className={labeledBtnClass(fitToScreen)}
+              title="Tự động thu phóng để thấy trọn trang mà không cần cuộn"
+              aria-pressed={fitToScreen}
+            >
+              <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+              <span>Vừa màn hình</span>
+            </button>
+
+            <span className="ml-auto hidden shrink-0 whitespace-nowrap pl-3 text-[11px] text-[var(--text-muted)] tabular-nums md:inline">
+              A5 · {A5_LINES_PER_PAGE} dòng
+            </span>
+          </>
+        )}
       </div>
-    </div>
+    </header>
   );
 };

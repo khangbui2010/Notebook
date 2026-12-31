@@ -46,6 +46,7 @@ import {
   type NotebookPageImage,
   type StoredAssetBlob,
   type StoredDraftRecord,
+  type StoredNotebookDraftGroup,
 } from './types/notebook';
 
 type PendingAction = 'home' | 'new' | 'open' | null;
@@ -92,8 +93,8 @@ export default function App() {
   const [fileName, setFileName] = useState<string | null>(null);
   const [isDirty, setIsDirty] = useState(false);
 
-  const [activeDraft, setActiveDraft] = useState<StoredDraftRecord | null>(null);
-  const [backupDraft, setBackupDraft] = useState<StoredDraftRecord | null>(null);
+  const [draftGroups, setDraftGroups] = useState<StoredNotebookDraftGroup[]>([]);
+  const [autosaveFailed, setAutosaveFailed] = useState(false);
 
   const [showNewModal, setShowNewModal] = useState(false);
   const [showDeletePageModal, setShowDeletePageModal] = useState(false);
@@ -103,6 +104,11 @@ export default function App() {
 
   const [selectionTick, setSelectionTick] = useState(0);
   const [revealedIds, setRevealedIds] = useState<Set<string>>(() => new Set());
+  const [fitToScreen, setFitToScreen] = useState(true);
+  const [fitZoom, setFitZoom] = useState(1);
+  const [manualZoom, setManualZoom] = useState(1);
+
+  const effectiveZoom = fitToScreen ? fitZoom : manualZoom;
 
   const notebookRef = useRef<NotebookDocument | null>(null);
   const currentPageIndexRef = useRef(0);
@@ -115,6 +121,7 @@ export default function App() {
   const autosaveTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const initialLaunchFileRef = useRef<OpenedNotebookResult | null>(null);
+  const docRevisionRef = useRef(0);
 
   useEffect(() => {
     notebookRef.current = notebook;
@@ -178,31 +185,77 @@ export default function App() {
   }, []);
 
   const refreshDrafts = useCallback(async () => {
-    const stored = await getStoredDrafts();
-    setActiveDraft(stored.active);
-    setBackupDraft(stored.backup);
+    const groups = await getStoredDrafts();
+    setDraftGroups(groups);
   }, []);
 
   useEffect(() => {
     void refreshDrafts();
   }, [refreshDrafts]);
 
-  const scheduleAutosave = useCallback(
-    (doc: NotebookDocument, dirtyFlag: boolean, forceRotate = false) => {
-      if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = window.setTimeout(() => {
-        void saveActiveDraft(
+  const cancelPendingAutosave = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+  }, []);
+
+  // Clear pending timers on unmount
+  useEffect(() => {
+    return () => {
+      cancelPendingAutosave();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [cancelPendingAutosave]);
+
+  const persistDraftSafely = useCallback(
+    async (
+      doc: NotebookDocument,
+      targetFileName: string | null,
+      dirtyFlag: boolean,
+      forceRotate = false,
+      silentOnError = false,
+    ): Promise<boolean> => {
+      try {
+        await saveActiveDraft(
           doc,
-          fileNameRef.current,
+          targetFileName,
           dirtyFlag,
           forceRotate,
           assetStoreRef.current,
-        ).then(() => {
-          void refreshDrafts();
-        });
+        );
+        setAutosaveFailed(false);
+        void refreshDrafts();
+        return true;
+      } catch {
+        setAutosaveFailed(true);
+        if (!silentOnError) {
+          showToast('Tự lưu thất bại');
+        }
+        return false;
+      }
+    },
+    [refreshDrafts, showToast],
+  );
+
+  const scheduleAutosave = useCallback(
+    (doc: NotebookDocument, dirtyFlag: boolean, forceRotate = false) => {
+      cancelPendingAutosave();
+      autosaveTimerRef.current = window.setTimeout(() => {
+        autosaveTimerRef.current = null;
+        const latest = notebookRef.current;
+        if (!latest || latest.meta.id !== doc.meta.id) return;
+        void persistDraftSafely(
+          latest,
+          fileNameRef.current,
+          dirtyFlag || isDirtyRef.current,
+          forceRotate,
+        );
       }, 900);
     },
-    [refreshDrafts],
+    [cancelPendingAutosave, persistDraftSafely],
   );
 
   const captureSnapshot = useCallback((): NotebookHistorySnapshot | null => {
@@ -223,16 +276,18 @@ export default function App() {
       nextFileName: string | null,
       markDirty: boolean,
     ) => {
+      cancelPendingAutosave();
+
       if (notebookRef.current && notebookRef.current.meta.id !== doc.meta.id) {
-        await saveActiveDraft(
+        await persistDraftSafely(
           notebookRef.current,
           fileNameRef.current,
           isDirtyRef.current,
           true,
-          assetStoreRef.current,
         );
       }
 
+      docRevisionRef.current += 1;
       replaceAssetStore(nextAssets);
       history.resetHistory();
       setNotebook(doc);
@@ -253,10 +308,9 @@ export default function App() {
         setPendingFocus({pageId: doc.pages[0].id, position: 'start'});
       }
 
-      await saveActiveDraft(doc, nextFileName, markDirty, false, assetStoreRef.current);
-      await refreshDrafts();
+      await persistDraftSafely(doc, nextFileName, markDirty, false);
     },
-    [history, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, history, persistDraftSafely, replaceAssetStore],
   );
 
   useEffect(() => {
@@ -387,6 +441,7 @@ export default function App() {
         meta: {...latest.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setAssetUrlVersion((v) => v + 1);
@@ -432,6 +487,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setIsDirty(true);
@@ -468,6 +524,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setIsDirty(true);
@@ -500,6 +557,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setSelectedImage((prev) =>
@@ -532,6 +590,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setIsDirty(true);
@@ -600,6 +659,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setIsDirty(true);
@@ -639,6 +699,7 @@ export default function App() {
         pages: snapshot.pages,
       };
 
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setCurrentPageIndex(safeIdx);
@@ -677,6 +738,8 @@ export default function App() {
       const current = notebookRef.current;
       if (!current) return false;
 
+      const savedNotebookId = current.meta.id;
+      const savedRevision = docRevisionRef.current;
       const toSave: NotebookDocument = {
         ...current,
         meta: {...current.meta, updatedAt: new Date().toISOString()},
@@ -692,23 +755,72 @@ export default function App() {
         );
         if (!result.saved) return false;
 
-        setNotebook(toSave);
-        notebookRef.current = toSave;
+        // Always cancel any pending autosave timer so it cannot overwrite the post-save state
+        const latestDoc = notebookRef.current;
+        if (!latestDoc || latestDoc.meta.id !== savedNotebookId) {
+          showToast(
+            result.usedFallbackDownload
+              ? `Đã tải xuống tệp ${result.fileName}`
+              : `Đã lưu tệp ${result.fileName}`,
+          );
+          return false;
+        }
+
+        cancelPendingAutosave();
+
+        const changedDuringSave = docRevisionRef.current !== savedRevision;
+
         setFileHandle(result.fileHandle);
         fileHandleRef.current = result.fileHandle;
         setFileName(result.fileName);
         fileNameRef.current = result.fileName;
+
+        if (changedDuringSave) {
+          // Preserve newer edits and stay "Chưa lưu vào tệp"
+          setIsDirty(true);
+          isDirtyRef.current = true;
+
+          const autosaved = await persistDraftSafely(
+            latestDoc,
+            result.fileName,
+            true,
+            false,
+            true,
+          );
+          showToast(
+            autosaved
+              ? `Đã lưu bản trước vào ${result.fileName}. Vở có thay đổi mới chưa lưu vào tệp.`
+              : `Đã lưu bản trước vào ${result.fileName}. Vở có thay đổi mới và tự lưu thất bại.`,
+          );
+          return false;
+        }
+
+        setNotebook(toSave);
+        notebookRef.current = toSave;
         setIsDirty(false);
         isDirtyRef.current = false;
 
-        await saveActiveDraft(toSave, result.fileName, false, true, assetStoreRef.current);
-        await refreshDrafts();
-
-        showToast(
-          result.usedFallbackDownload
-            ? `Đã tải xuống tệp ${result.fileName}`
-            : `Đã lưu tệp ${result.fileName}`,
+        const autosaved = await persistDraftSafely(
+          toSave,
+          result.fileName,
+          false,
+          true,
+          true,
         );
+
+        if (autosaved) {
+          showToast(
+            result.usedFallbackDownload
+              ? `Đã tải xuống tệp ${result.fileName}`
+              : `Đã lưu tệp ${result.fileName}`,
+          );
+        } else {
+          showToast(
+            result.usedFallbackDownload
+              ? `Đã tải xuống tệp ${result.fileName}, nhưng tự lưu thất bại.`
+              : `Đã lưu tệp ${result.fileName}, nhưng tự lưu thất bại.`,
+          );
+        }
         return true;
       } catch (err) {
         showToast(
@@ -717,7 +829,7 @@ export default function App() {
         return false;
       }
     },
-    [refreshDrafts, showToast],
+    [cancelPendingAutosave, persistDraftSafely, showToast],
   );
 
   const performOpenFile = useCallback(async () => {
@@ -746,6 +858,8 @@ export default function App() {
         return;
       }
       if (action === 'home') {
+        cancelPendingAutosave();
+        docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
@@ -757,6 +871,7 @@ export default function App() {
         fileNameRef.current = null;
         setIsDirty(false);
         isDirtyRef.current = false;
+        setAutosaveFailed(false);
         history.resetHistory();
         void refreshDrafts();
       } else if (action === 'new') {
@@ -765,13 +880,15 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [history, performOpenFile, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
   const executePendingAction = useCallback(
     (action: PendingAction) => {
       setPendingAction(null);
       if (action === 'home') {
+        cancelPendingAutosave();
+        docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
         notebookRef.current = null;
@@ -783,6 +900,7 @@ export default function App() {
         fileNameRef.current = null;
         setIsDirty(false);
         isDirtyRef.current = false;
+        setAutosaveFailed(false);
         history.resetHistory();
         void refreshDrafts();
       } else if (action === 'new') {
@@ -791,7 +909,7 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [history, performOpenFile, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
   const layoutMode: NotebookLayoutMode = notebook?.meta.pageSettings.layoutMode ?? 'single';
@@ -848,6 +966,7 @@ export default function App() {
       meta: {...current.meta, updatedAt: new Date().toISOString()},
       pages: nextPages,
     };
+    docRevisionRef.current += 1;
     notebookRef.current = nextDoc;
     setNotebook(nextDoc);
     setCurrentPageIndex(insertAt);
@@ -876,6 +995,7 @@ export default function App() {
       meta: {...current.meta, updatedAt: new Date().toISOString()},
       pages: nextPages,
     };
+    docRevisionRef.current += 1;
     notebookRef.current = nextDoc;
     setNotebook(nextDoc);
     setCurrentPageIndex(nextIdx);
@@ -907,6 +1027,7 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
       };
+      docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
       setNotebook(nextDoc);
       setIsDirty(true);
@@ -1035,6 +1156,8 @@ export default function App() {
 
   const handleResumeDraft = useCallback(
     async (draft: StoredDraftRecord) => {
+      const isBackup =
+        draft.kind === 'backup' || draft.key === 'backup' || draft.key.startsWith('backup:');
       const neededIds = collectReferencedAssetIds(draft.document.pages);
       const loadedAssets = await loadAssetsFromDb(neededIds);
       await loadNotebook(
@@ -1042,10 +1165,10 @@ export default function App() {
         loadedAssets,
         null,
         draft.fileName,
-        draft.key === 'backup' ? true : draft.isDirtyFromFile,
+        isBackup ? true : draft.isDirtyFromFile,
       );
       showToast(
-        draft.key === 'backup'
+        isBackup
           ? 'Đã khôi phục từ bản dự phòng'
           : `Đã mở lại "${draft.document.meta.name}"`,
       );
@@ -1071,6 +1194,7 @@ export default function App() {
           updatedAt: new Date().toISOString(),
         },
       };
+      docRevisionRef.current += 1;
       setNotebook(next);
       notebookRef.current = next;
       setIsDirty(true);
@@ -1174,14 +1298,37 @@ export default function App() {
     activeEditor.chain().focus().toggleRedaction().run();
   }, [activeEditor, showToast]);
 
+  const handleZoomIn = useCallback(() => {
+    const current = fitToScreen ? fitZoom : manualZoom;
+    const next = Math.min(2, Math.round((current + 0.1) * 100) / 100);
+    setFitToScreen(false);
+    setManualZoom(next);
+  }, [fitToScreen, fitZoom, manualZoom]);
+
+  const handleZoomOut = useCallback(() => {
+    const current = fitToScreen ? fitZoom : manualZoom;
+    const next = Math.max(0.5, Math.round((current - 0.1) * 100) / 100);
+    setFitToScreen(false);
+    setManualZoom(next);
+  }, [fitToScreen, fitZoom, manualZoom]);
+
+  const handleSetZoomPreset = useCallback((scale: number) => {
+    const clamped = Math.max(0.5, Math.min(2, scale));
+    setFitToScreen(false);
+    setManualZoom(clamped);
+  }, []);
+
+  const handleEnableFitToScreen = useCallback(() => {
+    setFitToScreen(true);
+  }, []);
+
   const currentPageObj = notebook?.pages[currentPageIndex] ?? null;
 
   return (
     <>
       {!notebook ? (
         <StartScreen
-          activeDraft={activeDraft}
-          backupDraft={backupDraft}
+          draftGroups={draftGroups}
           isInstalled={isInstalled}
           isInstallable={isInstallable}
           hasUpdate={hasUpdate}
@@ -1202,7 +1349,14 @@ export default function App() {
             coverColor={notebook.meta.coverColor}
             fileName={fileName}
             isDirty={isDirty}
+            autosaveFailed={autosaveFailed}
+            pages={notebook.pages}
+            currentPageIndex={currentPageIndex}
+            currentPageBookmarked={Boolean(currentPageObj?.bookmarked)}
+            layoutMode={layoutMode}
             showRedMargin={notebook.meta.pageSettings.showRedMargin}
+            fitToScreen={fitToScreen}
+            zoom={effectiveZoom}
             canUndo={history.canUndo}
             canRedo={history.canRedo}
             redactionCount={visibleRedactionIds.length}
@@ -1218,7 +1372,17 @@ export default function App() {
             onOpenFile={() => requestAction('open')}
             onSave={() => void handleSave(false)}
             onSaveAs={() => void handleSave(true)}
+            onAddPage={handleAddPage}
+            onToggleBookmark={() => {
+              if (currentPageObj) handleToggleBookmark(currentPageObj.id);
+            }}
+            onJumpToPage={(idx) => jumpToPage(idx, true)}
+            onChangeLayoutMode={handleChangeLayoutMode}
             onToggleRedMargin={handleToggleRedMargin}
+            onZoomIn={handleZoomIn}
+            onZoomOut={handleZoomOut}
+            onSetZoomPreset={handleSetZoomPreset}
+            onEnableFitToScreen={handleEnableFitToScreen}
             onToggleAllRedactions={handleToggleAllRedactions}
             onToggleRedactionMark={handleToggleRedactionMark}
             onPickImageFiles={(files) => {
@@ -1234,7 +1398,13 @@ export default function App() {
             onApplyUpdate={applyUpdate}
           />
 
-          <PageViewport layoutMode={layoutMode}>
+          <PageViewport
+            layoutMode={layoutMode}
+            hasTwoSheetsInSpread={layoutMode === 'spread'}
+            fitToScreen={fitToScreen}
+            zoom={effectiveZoom}
+            onFitZoomChange={setFitZoom}
+          >
             {visibleEntries.map((item) => (
               <NotebookEditor
                 key={item.page.id}
@@ -1289,14 +1459,12 @@ export default function App() {
           </PageViewport>
 
           <PaginationBar
-            pages={notebook.pages}
+            totalPages={notebook.pages.length}
             currentPageIndex={currentPageIndex}
             layoutMode={layoutMode}
             onPrevPage={handlePrevPage}
             onNextPage={handleNextPage}
             onJumpToPage={(idx) => jumpToPage(idx, true)}
-            onChangeLayoutMode={handleChangeLayoutMode}
-            onAddPage={handleAddPage}
             onRequestDeletePage={() => {
               if (notebook.pages.length > 1) {
                 setShowDeletePageModal(true);

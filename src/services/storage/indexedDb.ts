@@ -1,9 +1,11 @@
 import {
   collectReferencedAssetIds,
   normalizeLegacyDraftDocument,
+  type DraftKind,
   type NotebookDocument,
   type StoredAssetBlob,
   type StoredDraftRecord,
+  type StoredNotebookDraftGroup,
 } from '../../types/notebook';
 
 const DB_NAME = 'vo-ghi-chep-db';
@@ -20,6 +22,7 @@ function openDatabase(): Promise<IDBDatabase> {
 
   dbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      dbPromise = null;
       reject(new Error('Trình duyệt không hỗ trợ IndexedDB.'));
       return;
     }
@@ -36,20 +39,93 @@ function openDatabase(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Không thể mở cơ sở dữ liệu cục bộ.'));
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      dbPromise = null;
+      reject(request.error ?? new Error('Không thể mở cơ sở dữ liệu cục bộ.'));
+    };
+    request.onblocked = () => {
+      dbPromise = null;
+      reject(new Error('Cơ sở dữ liệu cục bộ đang bị khóa bởi một cửa sổ khác.'));
+    };
   });
 
   return dbPromise;
 }
 
-function normalizeStoredRecord(raw: unknown, key: 'active' | 'backup'): StoredDraftRecord | null {
+function getDraftKind(key: string): DraftKind | null {
+  if (key === 'active' || key.startsWith('active:')) return 'active';
+  if (key === 'backup' || key.startsWith('backup:')) return 'backup';
+  return null;
+}
+
+function activeKeyFor(notebookId: string): string {
+  return `active:${notebookId}`;
+}
+
+function backupKeyFor(notebookId: string): string {
+  return `backup:${notebookId}`;
+}
+
+function parseTimestamp(iso: string | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function collectAssetIdsFromRawDocument(rawDoc: unknown, target: Set<string>): void {
+  const normalized = normalizeLegacyDraftDocument(rawDoc);
+  if (normalized) {
+    for (const id of collectReferencedAssetIds(normalized.pages)) {
+      target.add(id);
+    }
+  }
+
+  // Defensive scan in case a stored record has a partially malformed shape
+  if (typeof rawDoc === 'object' && rawDoc !== null) {
+    const pages = (rawDoc as {pages?: unknown}).pages;
+    if (Array.isArray(pages)) {
+      for (const page of pages) {
+        if (typeof page !== 'object' || page === null) continue;
+        const images = (page as {images?: unknown}).images;
+        if (!Array.isArray(images)) continue;
+        for (const img of images) {
+          if (typeof img !== 'object' || img === null) continue;
+          const assetId = (img as {assetId?: unknown}).assetId;
+          if (typeof assetId === 'string' && assetId) {
+            target.add(assetId);
+          }
+        }
+      }
+    }
+  }
+}
+
+function normalizeStoredRecord(raw: unknown): StoredDraftRecord | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const record = raw as Record<string, unknown>;
+  if (typeof record.key !== 'string') return null;
+
+  const kind = getDraftKind(record.key);
+  if (!kind) return null;
+
   const normalizedDoc = normalizeLegacyDraftDocument(record.document);
   if (!normalizedDoc) return null;
+
   return {
-    key,
+    key: record.key,
+    kind,
+    notebookId: normalizedDoc.meta.id,
     document: normalizedDoc,
     fileName: typeof record.fileName === 'string' ? record.fileName : null,
     savedAt: typeof record.savedAt === 'string' ? record.savedAt : new Date().toISOString(),
@@ -57,32 +133,79 @@ function normalizeStoredRecord(raw: unknown, key: 'active' | 'backup'): StoredDr
   };
 }
 
-export async function getStoredDrafts(): Promise<{
-  active: StoredDraftRecord | null;
-  backup: StoredDraftRecord | null;
-}> {
+function pickPreferredRecord(
+  current: StoredDraftRecord | null,
+  candidate: StoredDraftRecord,
+): StoredDraftRecord {
+  if (!current) return candidate;
+  const currentTime = parseTimestamp(current.savedAt);
+  const candidateTime = parseTimestamp(candidate.savedAt);
+  if (candidateTime > currentTime) return candidate;
+  if (candidateTime === currentTime) {
+    // Prefer namespaced per-notebook key over legacy key on exact tie
+    const currentIsLegacy = current.key === 'active' || current.key === 'backup';
+    const candidateIsLegacy = candidate.key === 'active' || candidate.key === 'backup';
+    if (currentIsLegacy && !candidateIsLegacy) return candidate;
+  }
+  return current;
+}
+
+/**
+ * Returns all saved notebook drafts grouped by `meta.id`, preserving legacy
+ * `active` / `backup` entries so no previously auto-saved notebook is hidden or lost.
+ */
+export async function getStoredDrafts(): Promise<StoredNotebookDraftGroup[]> {
   try {
     const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
+    return await new Promise<StoredNotebookDraftGroup[]>((resolve, reject) => {
       const tx = db.transaction(STORE_DRAFTS, 'readonly');
       const store = tx.objectStore(STORE_DRAFTS);
-      const reqActive = store.get('active');
-      const reqBackup = store.get('backup');
+      const reqAll = store.getAll();
 
-      let active: StoredDraftRecord | null = null;
-      let backup: StoredDraftRecord | null = null;
+      let groups: StoredNotebookDraftGroup[] = [];
 
-      reqActive.onsuccess = () => {
-        active = normalizeStoredRecord(reqActive.result, 'active');
+      reqAll.onsuccess = () => {
+        const grouped = new Map<string, StoredNotebookDraftGroup>();
+        const records = Array.isArray(reqAll.result) ? reqAll.result : [];
+
+        for (const raw of records) {
+          const record = normalizeStoredRecord(raw);
+          if (!record) continue;
+
+          const existing = grouped.get(record.notebookId) ?? {
+            notebookId: record.notebookId,
+            active: null,
+            backup: null,
+          };
+
+          if (record.kind === 'active') {
+            existing.active = pickPreferredRecord(existing.active, record);
+          } else {
+            existing.backup = pickPreferredRecord(existing.backup, record);
+          }
+
+          grouped.set(record.notebookId, existing);
+        }
+
+        groups = Array.from(grouped.values()).sort((a, b) => {
+          const timeA = Math.max(
+            parseTimestamp(a.active?.savedAt),
+            parseTimestamp(a.backup?.savedAt),
+          );
+          const timeB = Math.max(
+            parseTimestamp(b.active?.savedAt),
+            parseTimestamp(b.backup?.savedAt),
+          );
+          return timeB - timeA;
+        });
       };
-      reqBackup.onsuccess = () => {
-        backup = normalizeStoredRecord(reqBackup.result, 'backup');
-      };
-      tx.oncomplete = () => resolve({active, backup});
-      tx.onerror = () => reject(tx.error);
+
+      tx.oncomplete = () => resolve(groups);
+      tx.onerror = () => reject(tx.error ?? new Error('Không thể đọc danh sách bản nháp.'));
+      tx.onabort = () => reject(tx.error ?? new Error('Giao dịch đọc bản nháp bị hủy.'));
     });
   } catch {
-    return {active: null, backup: null};
+    return [];
   }
 }
 
@@ -108,6 +231,7 @@ export async function loadAssetsFromDb(assetIds: Set<string>): Promise<Map<strin
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } catch {
     // Ignore storage read errors gracefully
@@ -117,9 +241,10 @@ export async function loadAssetsFromDb(assetIds: Set<string>): Promise<Map<strin
 }
 
 /**
- * Persists active draft + referenced raw image Blobs in IndexedDB (no base64),
- * rotates previous active snapshot into `backup`, and prunes unreferenced blobs
- * that are no longer used by either `active` or `backup`.
+ * Persists a notebook's active draft (`active:<meta.id>`) and rotates its own backup
+ * (`backup:<meta.id>`), never overwriting other notebooks or legacy `active`/`backup` records.
+ * Retains every image blob still referenced by any saved draft or backup.
+ * Throws on any IndexedDB / quota error so callers can notify the user.
  */
 export async function saveActiveDraft(
   document: NotebookDocument,
@@ -128,89 +253,120 @@ export async function saveActiveDraft(
   forceRotateBackup = false,
   assetStore?: Map<string, StoredAssetBlob>,
 ): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([STORE_DRAFTS, STORE_ASSETS], 'readwrite');
-      const draftStore = tx.objectStore(STORE_DRAFTS);
-      const assetsObjStore = tx.objectStore(STORE_ASSETS);
-      const nowIso = new Date().toISOString();
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_DRAFTS, STORE_ASSETS], 'readwrite');
+    const draftStore = tx.objectStore(STORE_DRAFTS);
+    const assetsObjStore = tx.objectStore(STORE_ASSETS);
+    const nowIso = new Date().toISOString();
+    const notebookId = document.meta.id;
+    const activeKey = activeKeyFor(notebookId);
+    const backupKey = backupKeyFor(notebookId);
 
-      const getActiveReq = draftStore.get('active');
-      const getBackupReq = draftStore.get('backup');
+    const getAllReq = draftStore.getAll();
 
-      getActiveReq.onsuccess = () => {
-        const previousActive = getActiveReq.result as StoredDraftRecord | undefined;
+    getAllReq.onsuccess = () => {
+      const allRawRecords = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+      let previousActive: StoredDraftRecord | null = null;
+      let currentBackup: StoredDraftRecord | null = null;
 
-        getBackupReq.onsuccess = () => {
-          const currentBackup = getBackupReq.result as StoredDraftRecord | undefined;
-          let nextBackup = currentBackup ?? null;
+      for (const raw of allRawRecords) {
+        const normalized = normalizeStoredRecord(raw);
+        if (!normalized) continue;
+        if (normalized.notebookId !== notebookId) continue;
 
-          if (previousActive) {
-            const isDifferentNotebook = previousActive.document.meta.id !== document.meta.id;
-            const backupAge = currentBackup
-              ? Date.now() - Date.parse(currentBackup.savedAt)
-              : Number.POSITIVE_INFINITY;
+        if (normalized.key === activeKey) {
+          previousActive = normalized;
+        } else if (normalized.key === 'active' && !previousActive) {
+          previousActive = normalized;
+        }
 
-            if (forceRotateBackup || isDifferentNotebook || backupAge >= BACKUP_ROTATE_INTERVAL_MS) {
-              nextBackup = {
-                ...previousActive,
-                key: 'backup',
-              };
-              draftStore.put(nextBackup);
-            }
-          }
+        if (normalized.key === backupKey) {
+          currentBackup = normalized;
+        } else if (normalized.key === 'backup' && !currentBackup) {
+          currentBackup = normalized;
+        }
+      }
 
-          const nextActive: StoredDraftRecord = {
-            key: 'active',
-            document,
-            fileName,
-            savedAt: nowIso,
-            isDirtyFromFile,
+      let didRotateBackup = false;
+      let nextBackup: StoredDraftRecord | null = currentBackup;
+
+      if (previousActive) {
+        const backupAge = currentBackup
+          ? Date.now() - parseTimestamp(currentBackup.savedAt)
+          : Number.POSITIVE_INFINITY;
+
+        if (
+          forceRotateBackup ||
+          !Number.isFinite(backupAge) ||
+          backupAge >= BACKUP_ROTATE_INTERVAL_MS
+        ) {
+          nextBackup = {
+            ...previousActive,
+            key: backupKey,
+            kind: 'backup',
+            notebookId,
           };
-          draftStore.put(nextActive);
+          draftStore.put(nextBackup);
+          didRotateBackup = true;
+        }
+      }
 
-          // Persist any newly referenced raw image blobs (zero base64!)
-          const keepIds = collectReferencedAssetIds(document.pages);
-          if (nextBackup) {
-            const backupNorm = normalizeLegacyDraftDocument(nextBackup.document);
-            if (backupNorm) {
-              for (const bid of collectReferencedAssetIds(backupNorm.pages)) {
-                keepIds.add(bid);
-              }
-            }
-          }
-
-          if (assetStore) {
-            for (const id of keepIds) {
-              const asset = assetStore.get(id);
-              if (asset) {
-                assetsObjStore.put(asset);
-              }
-            }
-          }
-
-          // Garbage collect orphaned image blobs no longer needed by active or backup
-          const keysReq = assetsObjStore.getAllKeys();
-          keysReq.onsuccess = () => {
-            for (const key of keysReq.result) {
-              if (typeof key === 'string' && !keepIds.has(key)) {
-                assetsObjStore.delete(key);
-              }
-            }
-          };
-        };
+      const nextActive: StoredDraftRecord = {
+        key: activeKey,
+        kind: 'active',
+        notebookId,
+        document,
+        fileName,
+        savedAt: nowIso,
+        isDirtyFromFile,
       };
+      draftStore.put(nextActive);
 
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Tolerate quota or private-mode IndexedDB errors gracefully
-  }
+      // Persist raw image blobs referenced by the saved notebook (zero base64)
+      const activeAssetIds = collectReferencedAssetIds(document.pages);
+      if (assetStore) {
+        for (const id of activeAssetIds) {
+          const asset = assetStore.get(id);
+          if (asset) {
+            assetsObjStore.put(asset);
+          }
+        }
+      }
+
+      // Keep every image blob referenced by ANY draft or backup (including legacy entries)
+      const keepIds = new Set<string>(activeAssetIds);
+      if (nextBackup) {
+        collectAssetIdsFromRawDocument(nextBackup.document, keepIds);
+      }
+
+      for (const raw of allRawRecords) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const rec = raw as Record<string, unknown>;
+        const recKey = typeof rec.key === 'string' ? rec.key : '';
+        if (recKey === activeKey) continue;
+        if (didRotateBackup && recKey === backupKey) continue;
+        collectAssetIdsFromRawDocument(rec.document, keepIds);
+      }
+
+      // Prune only truly orphaned blobs no longer referenced by any stored draft/backup
+      const keysReq = assetsObjStore.getAllKeys();
+      keysReq.onsuccess = () => {
+        for (const key of keysReq.result) {
+          if (typeof key === 'string' && !keepIds.has(key)) {
+            assetsObjStore.delete(key);
+          }
+        }
+      };
+    };
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Không thể lưu bản nháp vào IndexedDB.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Giao dịch lưu tự động đã bị hủy.'));
+  });
 }
 
-export async function clearStoredDraft(key: 'active' | 'backup'): Promise<void> {
+export async function clearStoredDraft(key: string): Promise<void> {
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
@@ -218,6 +374,7 @@ export async function clearStoredDraft(key: 'active' | 'backup'): Promise<void> 
       tx.objectStore(STORE_DRAFTS).delete(key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } catch {
     // Ignore errors
