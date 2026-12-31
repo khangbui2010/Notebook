@@ -149,14 +149,13 @@ html.dark {
   }
 }
 
-/* Tactile fixed A5 notebook paper sheet (148mm × 210mm ≈ 560px × 794px) */
+/* Tactile fixed notebook paper sheet (620px × 877px, 30 lines × 27px = 810px) */
 .notebook-sheet {
-  --line-h: 38px;
-  --lines-per-page: 17;
-  --content-h: calc(var(--line-h) * var(--lines-per-page)); /* 646px */
-  --baseline-y: 27px;
-  --large-pad-top: 12px;
-  --large-pad-bottom: 26px;
+  --line-h: 27px;
+  --lines-per-page: 30;
+  --content-h: calc(var(--line-h) * var(--lines-per-page)); /* 810px */
+  --baseline-y: 20px;
+  --large-shift-y: calc(var(--line-h) / 2);
   --indent-step: 28px;
   --margin-x: 64px;
   --content-pad-left: 78px;
@@ -165,8 +164,8 @@ html.dark {
   position: relative;
   display: flex;
   flex-direction: column;
-  width: 560px;
-  height: 794px;
+  width: 620px;
+  height: 877px;
   flex-shrink: 0;
   background-color: var(--paper-bg);
   border: 1px solid var(--paper-border);
@@ -233,7 +232,7 @@ html.dark {
   z-index: 3;
 }
 
-/* Fixed 17-line writing area: transparent background so below-text images sit cleanly underneath */
+/* Fixed 30-line writing area: transparent background so below-text images sit cleanly underneath */
 .notebook-lined-area {
   position: relative;
   z-index: 2;
@@ -293,11 +292,14 @@ html.dark {
   min-height: var(--line-h);
 }
 
-/* Large text paragraphs (>= 34px) take exactly 2× ruled line height with exact baseline shift */
+/* Large text paragraphs (>= 28px) take exactly 2× ruled line height (54px) and sit flush on line 2 */
 .notebook-lined-area .ProseMirror p[data-line-span="2"] {
   line-height: calc(var(--line-h) * 2);
-  padding-top: var(--large-pad-top);
-  padding-bottom: var(--large-pad-bottom);
+  min-height: calc(var(--line-h) * 2);
+  padding-top: 0;
+  padding-bottom: 0;
+  position: relative;
+  top: var(--large-shift-y, 13.5px);
 }
 
 /*
@@ -480,7 +482,7 @@ html.dark .notebook-lined-area .ProseMirror .ntb-math-block:hover {
   --contains-highlight-background-color: rgba(76, 134, 198, 0.12);
 }
 
-/* Syntax-highlighted Code Block (snapped to multiples of --line-h = 38px) */
+/* Syntax-highlighted Code Block (snapped to multiples of --line-h = 27px) */
 .notebook-lined-area .ProseMirror .ntb-code-block-outer {
   display: flex;
   flex-direction: column;
@@ -827,7 +829,7 @@ a:focus-visible {
 
 /*
  * Offscreen print portal while mounted before window.print() so KaTeX blocks,
- * code blocks, and images lay out at exact 560px A5 width and snap to 38px lines.
+ * code blocks, and images lay out at exact 620px width and snap to 27px lines.
  */
 .ntb-print-root {
   --desk-bg: #ebe6da;
@@ -861,7 +863,7 @@ a:focus-visible {
   position: fixed;
   left: -10000px;
   top: 0;
-  width: 560px;
+  width: 620px;
   opacity: 0;
   pointer-events: none;
   z-index: -1;
@@ -897,7 +899,7 @@ a:focus-visible {
 }
 
 @page {
-  size: A5 portrait;
+  size: 620px 877px;
   margin: 0;
 }
 
@@ -943,8 +945,8 @@ a:focus-visible {
   }
 
   .ntb-print-root .ntb-print-page {
-    width: 148mm !important;
-    height: 210mm !important;
+    width: 620px !important;
+    height: 877px !important;
     margin: 0 !important;
     border: none !important;
     border-radius: 0 !important;

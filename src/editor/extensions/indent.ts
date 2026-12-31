@@ -157,6 +157,7 @@ export const Indent = Extension.create<IndentOptions>({
 
         // Ensure the new paragraph keeps the exact indent level (even when splitting an empty line)
         if (
+          afterFrom.depth >= 1 &&
           this.options.types.includes(afterFrom.parent.type.name) &&
           (afterFrom.parent.attrs.indent ?? 0) !== currentIndent
         ) {
@@ -198,6 +199,7 @@ export const Indent = Extension.create<IndentOptions>({
           return false;
         }
 
+        if ($from.depth < 1) return false;
         // Outdent by 1 level while preserving any active preset typing marks
         const blockPos = $from.before();
         let tr = state.tr.setNodeMarkup(blockPos, undefined, {

@@ -59,7 +59,7 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({node, updateAttributes}) =>
       ? node.attrs.language
       : 'plaintext';
 
-  // Snap outer wrapper height to an exact multiple of the ruled line height (38px)
+  // Snap outer wrapper height to an exact multiple of the ruled line height (27px)
   // so subsequent paragraphs stay perfectly locked on the horizontal notebook lines.
   useEffect(() => {
     const outer = wrapperRef.current;

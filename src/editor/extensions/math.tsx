@@ -99,7 +99,7 @@ const MathBlockView: React.FC<NodeViewProps> = ({node, getPos, selected}) => {
 
     renderLatexIntoElement(inner, latex, true);
 
-    // Snap outer block height to an exact multiple of the ruled line height (38px)
+    // Snap outer block height to an exact multiple of the ruled line height (27px)
     // so every paragraph after the formula stays perfectly locked on the grid.
     const raf = window.requestAnimationFrame(() => {
       const innerHeight = inner.getBoundingClientRect().height;

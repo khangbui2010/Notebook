@@ -26,6 +26,11 @@ export function filterPresetMarks(
   return marks.filter((m) => PRESET_MARK_TYPES.has(m.type.name) && isNonEmptyTextStyle(m));
 }
 
+function areSamePresetMarks(a: readonly Mark[], b: readonly Mark[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((markA) => b.some((markB) => markA.eq(markB)));
+}
+
 export function serializePresetMarks(
   marks: readonly Mark[] | null | undefined,
 ): PresetMarkJson[] {
@@ -167,7 +172,7 @@ export const PresetMarks = Extension.create({
 
           if (hasDocChange && pluginState.marks.length > 0) {
             const currentMarks = filterPresetMarks(newState.selection.$from.marks());
-            if (currentMarks.length === 0) {
+            if (!areSamePresetMarks(currentMarks, pluginState.marks)) {
               return newState.tr.setStoredMarks(pluginState.marks);
             }
           }

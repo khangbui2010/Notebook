@@ -91,16 +91,14 @@ interface NotebookEditorProps {
 
 interface BaselineMetrics {
   baselineY: number;
-  largePadTop: number;
-  largePadBottom: number;
+  largeShiftY: number;
 }
 
 function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
   if (typeof document === 'undefined') {
     return {
-      baselineY: Math.round(lineHeight * 0.7),
-      largePadTop: Math.round(lineHeight * 0.32),
-      largePadBottom: Math.round(lineHeight * 0.68),
+      baselineY: Math.round(lineHeight * 0.74),
+      largeShiftY: Math.round((lineHeight / 2) * 100) / 100,
     };
   }
 
@@ -133,8 +131,9 @@ function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
     return {row, marker};
   };
 
+  // Both normal and double-span <p> use base font-size 20px; large inline spans keep line-height: 0
   const single = makeRow(20, lineHeight);
-  const large = makeRow(36, lineHeight * 2);
+  const large = makeRow(20, lineHeight * 2);
 
   probe.appendChild(single.row);
   probe.appendChild(large.row);
@@ -148,15 +147,11 @@ function measureBaselineMetrics(lineHeight: number): BaselineMetrics {
 
   document.body.removeChild(probe);
 
-  let padTop = b1 + lineHeight - b2;
-  while (padTop < 0) padTop += lineHeight;
-  padTop = padTop % lineHeight;
-  const padBottom = lineHeight - padTop;
+  const largeShiftY = b1 + lineHeight - b2;
 
   return {
     baselineY: Math.round(b1 * 100) / 100,
-    largePadTop: Math.round(padTop * 100) / 100,
-    largePadBottom: Math.round(padBottom * 100) / 100,
+    largeShiftY: Math.round(largeShiftY * 100) / 100,
   };
 }
 
@@ -737,8 +732,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
     '--lines-per-page': String(A5_LINES_PER_PAGE),
     '--baseline-y': `${metrics.baselineY}px`,
-    '--large-pad-top': `${metrics.largePadTop}px`,
-    '--large-pad-bottom': `${metrics.largePadBottom}px`,
+    '--large-shift-y': `${metrics.largeShiftY}px`,
   } as React.CSSProperties;
 
   const spreadClass =
@@ -778,7 +772,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       {/* Thin top binding strip tinted with notebook cover color */}
       <div
-        className={`relative z-[3] h-1.5 w-full shrink-0 ${
+        className={`relative z-[3] h-1 w-full shrink-0 ${
           spreadPosition === 'left'
             ? 'rounded-tl-[3px]'
             : spreadPosition === 'right'
@@ -792,14 +786,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       {/* Toggleable red vertical margin line */}
       {showRedMargin && <div className="notebook-margin-line" aria-hidden="true" />}
 
-      {/* Bookmark ribbon button hanging from top-right edge of each A5 page */}
+      {/* Bookmark ribbon button hanging from top-right edge of each page */}
       <button
         type="button"
         onClick={(e) => {
           e.stopPropagation();
           onToggleBookmark(page.id);
         }}
-        className={`absolute -top-0.5 right-5 z-[10] flex h-8 w-6 items-start justify-center pt-1 transition-transform hover:translate-y-0.5 ${
+        className={`absolute -top-0.5 right-5 z-[10] flex h-7 w-5 items-start justify-center pt-0.5 transition-transform hover:translate-y-0.5 ${
           page.bookmarked ? 'text-[#b91c1c]' : 'text-[#9ca3af] hover:text-[#b91c1c]/80'
         }`}
         title={page.bookmarked ? 'Bỏ đánh dấu trang này' : 'Đánh dấu trang này'}
@@ -807,15 +801,15 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         aria-pressed={page.bookmarked}
       >
         <Bookmark
-          className="h-5 w-5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.12)]"
+          className="h-4 w-4 drop-shadow-[0_1px_1px_rgba(0,0,0,0.12)]"
           fill={page.bookmarked ? '#c83e3b' : 'transparent'}
           strokeWidth={1.7}
         />
       </button>
 
-      {/* Fixed height page header band */}
+      {/* Fixed height page header band (32px) */}
       <header
-        className="relative z-[2] flex h-[64px] shrink-0 items-end justify-between gap-3 pb-2.5 pt-4"
+        className="relative z-[2] flex h-[32px] shrink-0 items-end justify-between gap-3 pb-1 pt-1.5"
         style={{
           paddingLeft: showRedMargin ? '78px' : '36px',
           paddingRight: '52px',
@@ -842,13 +836,13 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
                   }
                 }}
                 maxLength={80}
-                className="w-full max-w-xs rounded bg-[var(--chrome-hover)] px-1.5 py-0.5 text-[22px] leading-tight text-[var(--paper-ink)] outline-none ring-1 ring-[var(--accent)]/50"
+                className="w-full max-w-xs rounded bg-[var(--chrome-hover)] px-1.5 py-0 text-[17px] leading-tight text-[var(--paper-ink)] outline-none ring-1 ring-[var(--accent)]/50"
                 style={{fontFamily: 'var(--notebook-default-font)'}}
                 aria-label="Tên quyển vở"
               />
             ) : (
               <h1
-                className="cursor-text truncate text-[22px] leading-tight text-[var(--paper-ink)]"
+                className="cursor-text truncate text-[17px] leading-tight text-[var(--paper-ink)]"
                 style={{fontFamily: 'var(--notebook-default-font)'}}
                 onClick={() => setIsEditingTitle(true)}
                 title="Bấm để đổi tên vở"
@@ -858,7 +852,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
             )
           ) : (
             <span
-              className="block truncate text-[16px] leading-tight text-[var(--paper-header-muted)]"
+              className="block truncate text-[14px] leading-tight text-[var(--paper-header-muted)]"
               style={{fontFamily: 'var(--notebook-default-font)'}}
             >
               {notebookName}
@@ -866,17 +860,17 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           )}
         </div>
         <span
-          className="shrink-0 text-[14px] leading-tight text-[var(--text-muted)] tabular-nums"
+          className="shrink-0 text-[12px] leading-tight text-[var(--text-muted)] tabular-nums"
           style={{fontFamily: 'var(--notebook-default-font)'}}
         >
           {todayFormatted}
         </span>
       </header>
 
-      {/* Breathing gap above line 1 */}
-      <div className="relative z-[2] h-[18px] shrink-0" aria-hidden="true" />
+      {/* Breathing gap above line 1 (5px) */}
+      <div className="relative z-[2] h-[5px] shrink-0" aria-hidden="true" />
 
-      {/* Fixed 17-line A5 writing surface */}
+      {/* Fixed 30-line writing surface (810px) */}
       <div
         className="notebook-lined-area shrink-0"
         onMouseDown={handlePointerDown}
@@ -885,12 +879,12 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         <EditorContent editor={editor} />
       </div>
 
-      {/* Fixed page footer band */}
+      {/* Fixed page footer band (24px) */}
       <footer
-        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[var(--text-muted)] tabular-nums"
+        className="relative z-[2] mt-auto flex h-[24px] shrink-0 items-center justify-between px-9 text-[11px] text-[var(--text-muted)] tabular-nums"
         style={{fontFamily: 'var(--ui-font)'}}
       >
-        <span className="truncate opacity-75">A5</span>
+        <span className="truncate opacity-75">620×877</span>
         <span className="font-medium text-[var(--text-secondary)]">
           Trang {pageIndex + 1} / {totalPages}
         </span>

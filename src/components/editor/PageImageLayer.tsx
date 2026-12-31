@@ -1,6 +1,6 @@
 import {ArrowDownToLine, ArrowUpToLine, Trash2} from 'lucide-react';
 import React, {useEffect, useRef, useState} from 'react';
-import type {NotebookPageImage} from '../../types/notebook';
+import {A5_PAGE_WIDTH_PX, type NotebookPageImage} from '../../types/notebook';
 
 type CornerHandle = 'nw' | 'ne' | 'sw' | 'se';
 
@@ -273,7 +273,8 @@ export function useImageTransformController(
         top = Math.max(0, Math.min(s.pageH - initH, initTop + dy));
       } else {
         const aspect = s.aspectPx;
-        const minSizePx = 36;
+        const zoomScale = s.pageW / A5_PAGE_WIDTH_PX;
+        const minSizePx = 36 * zoomScale;
         const minW = aspect >= 1 ? minSizePx * aspect : minSizePx;
 
         // Anchor the opposite corner cleanly

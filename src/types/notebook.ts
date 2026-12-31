@@ -5,18 +5,17 @@ export const NTB_FILE_EXTENSION = '.ntb';
 export const NTB_MIME_TYPE = 'application/x-ntb-notebook';
 
 /**
- * Fixed A5 page geometry at 96dpi desktop scale (148mm × 210mm ≈ 560 × 794px)
- * with an exact fixed count of ruled lines per page.
+ * Fixed page geometry: 620 × 877px with 30 ruled lines of 27px each (810px writing area).
  */
-export const A5_PAGE_WIDTH_PX = 560;
-export const A5_PAGE_HEIGHT_PX = 794;
-export const A5_LINE_HEIGHT_PX = 38;
-export const A5_LINES_PER_PAGE = 17;
-export const A5_CONTENT_HEIGHT_PX = A5_LINE_HEIGHT_PX * A5_LINES_PER_PAGE; // 646px
+export const A5_PAGE_WIDTH_PX = 620;
+export const A5_PAGE_HEIGHT_PX = 877;
+export const A5_LINE_HEIGHT_PX = 27;
+export const A5_LINES_PER_PAGE = 30;
+export const A5_CONTENT_HEIGHT_PX = A5_LINE_HEIGHT_PX * A5_LINES_PER_PAGE; // 810px
 
 export type NotebookTheme = 'light'; // Future: | 'dark'
 export type NotebookLayoutMode = 'single' | 'spread';
-export type NotebookLineSpacing = 38;
+export type NotebookLineSpacing = 27;
 export type NotebookImageLayer = 'above' | 'below';
 
 export interface NotebookPageSettings {

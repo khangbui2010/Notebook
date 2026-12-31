@@ -39,7 +39,7 @@ function hydrateMeasureMath(root: HTMLElement, lineSpacing: number): void {
 
 /**
  * Checks whether the ProseMirror document inside a live view exceeds the fixed
- * A5 writing area height (`17 × 38px = 646px`).
+ * writing area height (`30 × 27px = 810px`).
  */
 export function doesViewOverflow(view: EditorView, maxHeight = A5_CONTENT_HEIGHT_PX): boolean {
   const dom = view.dom as HTMLElement;
@@ -90,7 +90,11 @@ function createSliceJson(doc: any, from: number, to: number): JSONContent {
   return json;
 }
 
-function createMeasurementHost(showRedMargin: boolean, lineSpacing: number): {
+function createMeasurementHost(
+  showRedMargin: boolean,
+  lineSpacing: number,
+  maxHeight: number,
+): {
   root: HTMLDivElement;
   editorMount: HTMLDivElement;
   cleanup: () => void;
@@ -104,6 +108,7 @@ function createMeasurementHost(showRedMargin: boolean, lineSpacing: number): {
   root.style.visibility = 'hidden';
   root.style.pointerEvents = 'none';
   root.style.setProperty('--line-h', `${lineSpacing}px`);
+  root.style.setProperty('--lines-per-page', String(Math.round(maxHeight / lineSpacing)));
 
   const editorMount = document.createElement('div');
   editorMount.className = 'notebook-lined-area notebook-lined-area-measure';
@@ -183,7 +188,7 @@ export function splitDocIntoA5Pages(
   lineSpacing = A5_LINE_HEIGHT_PX,
   maxHeight = A5_CONTENT_HEIGHT_PX,
 ): JSONContent[] {
-  const host = createMeasurementHost(showRedMargin, lineSpacing);
+  const host = createMeasurementHost(showRedMargin, lineSpacing, maxHeight);
   const lineScalePlugins = LineScale.config.addProseMirrorPlugins
     ? LineScale.config.addProseMirrorPlugins.call({
         name: LineScale.name,

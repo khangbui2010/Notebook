@@ -29,16 +29,14 @@ interface PrintDocumentProps {
 
 interface BaselineMetrics {
   baselineY: number;
-  largePadTop: number;
-  largePadBottom: number;
+  largeShiftY: number;
 }
 
 function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
   if (typeof document === 'undefined') {
     return {
-      baselineY: Math.round(lineHeight * 0.7),
-      largePadTop: Math.round(lineHeight * 0.32),
-      largePadBottom: Math.round(lineHeight * 0.68),
+      baselineY: Math.round(lineHeight * 0.74),
+      largeShiftY: Math.round((lineHeight / 2) * 100) / 100,
     };
   }
 
@@ -70,7 +68,7 @@ function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
   };
 
   const single = makeRow(20, lineHeight);
-  const large = makeRow(36, lineHeight * 2);
+  const large = makeRow(20, lineHeight * 2);
   probe.appendChild(single.row);
   probe.appendChild(large.row);
   document.body.appendChild(probe);
@@ -81,15 +79,11 @@ function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
   const b2 = large.marker.getBoundingClientRect().bottom - largeTop;
   document.body.removeChild(probe);
 
-  let padTop = b1 + lineHeight - b2;
-  while (padTop < 0) padTop += lineHeight;
-  padTop = padTop % lineHeight;
-  const padBottom = lineHeight - padTop;
+  const largeShiftY = b1 + lineHeight - b2;
 
   return {
     baselineY: Math.round(b1 * 100) / 100,
-    largePadTop: Math.round(padTop * 100) / 100,
-    largePadBottom: Math.round(padBottom * 100) / 100,
+    largeShiftY: Math.round(largeShiftY * 100) / 100,
   };
 }
 
@@ -439,8 +433,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
     '--lines-per-page': String(A5_LINES_PER_PAGE),
     '--baseline-y': `${metrics.baselineY}px`,
-    '--large-pad-top': `${metrics.largePadTop}px`,
-    '--large-pad-bottom': `${metrics.largePadBottom}px`,
+    '--large-shift-y': `${metrics.largeShiftY}px`,
   } as React.CSSProperties;
 
   return (
@@ -451,20 +444,20 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       <PrintImageLayer images={pageImages} layer="below" getAssetUrl={getAssetUrl} />
 
       <div
-        className="relative z-[3] h-1.5 w-full shrink-0"
+        className="relative z-[3] h-1 w-full shrink-0"
         style={{backgroundColor: cover.cover}}
       />
 
       {showRedMargin && <div className="notebook-margin-line" />}
 
       {page.bookmarked && (
-        <div className="absolute -top-0.5 right-5 z-[10] flex h-8 w-6 items-start justify-center pt-1 text-[#b91c1c]">
-          <Bookmark className="h-5 w-5" fill="#c83e3b" strokeWidth={1.7} />
+        <div className="absolute -top-0.5 right-5 z-[10] flex h-7 w-5 items-start justify-center pt-0.5 text-[#b91c1c]">
+          <Bookmark className="h-4 w-4" fill="#c83e3b" strokeWidth={1.7} />
         </div>
       )}
 
       <header
-        className="relative z-[2] flex h-[64px] shrink-0 items-end justify-between gap-3 pb-2.5 pt-4"
+        className="relative z-[2] flex h-[32px] shrink-0 items-end justify-between gap-3 pb-1 pt-1.5"
         style={{
           paddingLeft: showRedMargin ? '78px' : '36px',
           paddingRight: '52px',
@@ -474,14 +467,14 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
         <div className="min-w-0 flex-1">
           {pageIndex === 0 ? (
             <h1
-              className="truncate text-[22px] leading-tight text-[var(--paper-ink)]"
+              className="truncate text-[17px] leading-tight text-[var(--paper-ink)]"
               style={{fontFamily: 'var(--notebook-default-font)'}}
             >
               {notebookName}
             </h1>
           ) : (
             <span
-              className="block truncate text-[16px] leading-tight text-[var(--paper-header-muted)]"
+              className="block truncate text-[14px] leading-tight text-[var(--paper-header-muted)]"
               style={{fontFamily: 'var(--notebook-default-font)'}}
             >
               {notebookName}
@@ -489,24 +482,24 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
           )}
         </div>
         <span
-          className="shrink-0 text-[14px] leading-tight text-[var(--text-muted)] tabular-nums"
+          className="shrink-0 text-[12px] leading-tight text-[var(--text-muted)] tabular-nums"
           style={{fontFamily: 'var(--notebook-default-font)'}}
         >
           {todayFormatted}
         </span>
       </header>
 
-      <div className="relative z-[2] h-[18px] shrink-0" />
+      <div className="relative z-[2] h-[5px] shrink-0" />
 
       <div className="notebook-lined-area shrink-0">
         <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
       </div>
 
       <footer
-        className="relative z-[2] mt-auto flex h-[48px] shrink-0 items-center justify-between px-9 text-xs text-[var(--text-muted)] tabular-nums"
+        className="relative z-[2] mt-auto flex h-[24px] shrink-0 items-center justify-between px-9 text-[11px] text-[var(--text-muted)] tabular-nums"
         style={{fontFamily: 'var(--ui-font)'}}
       >
-        <span className="truncate opacity-75">A5</span>
+        <span className="truncate opacity-75">620×877</span>
         <span className="font-medium text-[var(--text-secondary)]">
           Trang {pageIndex + 1} / {totalPages}
         </span>

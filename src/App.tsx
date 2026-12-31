@@ -29,6 +29,7 @@ import {createNotebookExtensions} from './editor/extensions';
 import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
 import type {PresetMarkJson} from './editor/extensions/presetMarks';
+import {splitDocIntoA5Pages} from './editor/pagination/overflowEngine';
 import {findAllMatchesInNotebook} from './editor/search/notebookSearch';
 import {
   useNotebookHistory,
@@ -331,11 +332,48 @@ export default function App() {
         );
       }
 
+      // Reflow any page whose content exceeds the current 620x877 (30 x 27px = 810px) geometry
+      // without dropping text or images.
+      let normalizedDoc = doc;
+      try {
+        const schema = getSchema(createNotebookExtensions());
+        let didReflow = false;
+        const reflowedPages: NotebookPage[] = [];
+        for (const pg of doc.pages) {
+          const chunks = splitDocIntoA5Pages(
+            pg.content,
+            schema,
+            doc.meta.pageSettings.showRedMargin,
+          );
+          if (chunks.length > 1) {
+            didReflow = true;
+            chunks.forEach((chunk, chunkIdx) => {
+              reflowedPages.push({
+                id: chunkIdx === 0 ? pg.id : createBlankPage().id,
+                bookmarked: chunkIdx === 0 ? pg.bookmarked : false,
+                content: chunk,
+                images: chunkIdx === 0 ? pg.images : [],
+              });
+            });
+          } else {
+            reflowedPages.push(pg);
+          }
+        }
+        if (didReflow) {
+          normalizedDoc = {
+            ...doc,
+            pages: reflowedPages,
+          };
+        }
+      } catch {
+        // Fallback safely to original document if offscreen measurement is unavailable
+      }
+
       docRevisionRef.current += 1;
       replaceAssetStore(nextAssets);
       history.resetHistory();
-      setNotebook(doc);
-      notebookRef.current = doc;
+      setNotebook(normalizedDoc);
+      notebookRef.current = normalizedDoc;
       setCurrentPageIndex(0);
       currentPageIndexRef.current = 0;
       setActiveEditor(null);
@@ -355,13 +393,13 @@ export default function App() {
       setPrintJob(null);
       clearPageFlip();
       setSyncNonce((n) => n + 1);
-      if (doc.pages[0]) {
-        setPendingFocus({pageId: doc.pages[0].id, position: 'start'});
+      if (normalizedDoc.pages[0]) {
+        setPendingFocus({pageId: normalizedDoc.pages[0].id, position: 'start'});
       }
 
-      await persistDraftSafely(doc, nextFileName, markDirty, false);
+      await persistDraftSafely(normalizedDoc, nextFileName, markDirty, false);
     },
-    [cancelPendingAutosave, history, persistDraftSafely, replaceAssetStore],
+    [cancelPendingAutosave, clearPageFlip, history, persistDraftSafely, replaceAssetStore],
   );
 
   useEffect(() => {
@@ -967,7 +1005,7 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [cancelPendingAutosave, history, performOpenFile, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, clearPageFlip, history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
   const layoutMode: NotebookLayoutMode = notebook?.meta.pageSettings.layoutMode ?? 'single';
@@ -1127,8 +1165,8 @@ export default function App() {
 
       activeEditor
         .chain()
-        .setFontSize(`${next}px`)
         .focus(undefined, {scrollIntoView: false})
+        .setFontSize(`${next}px`)
         .run();
     },
     [activeEditor],
@@ -1139,17 +1177,41 @@ export default function App() {
     if (activeEditor.isActive('highlight')) {
       activeEditor
         .chain()
-        .unsetHighlight()
         .focus(undefined, {scrollIntoView: false})
+        .unsetHighlight()
         .run();
     } else {
       activeEditor
         .chain()
-        .setHighlight({color: lastHighlightColorRef.current})
         .focus(undefined, {scrollIntoView: false})
+        .setHighlight({color: lastHighlightColorRef.current})
         .run();
     }
   }, [activeEditor]);
+
+  const handleZoomIn = useCallback(() => {
+    const current = fitToScreen ? fitZoom : manualZoom;
+    const next = Math.min(2, Math.round((current + 0.1) * 100) / 100);
+    setFitToScreen(false);
+    setManualZoom(next);
+  }, [fitToScreen, fitZoom, manualZoom]);
+
+  const handleZoomOut = useCallback(() => {
+    const current = fitToScreen ? fitZoom : manualZoom;
+    const next = Math.max(0.5, Math.round((current - 0.1) * 100) / 100);
+    setFitToScreen(false);
+    setManualZoom(next);
+  }, [fitToScreen, fitZoom, manualZoom]);
+
+  const handleSetZoomPreset = useCallback((scale: number) => {
+    const clamped = Math.max(0.5, Math.min(2, scale));
+    setFitToScreen(false);
+    setManualZoom(clamped);
+  }, []);
+
+  const handleEnableFitToScreen = useCallback(() => {
+    setFitToScreen(true);
+  }, []);
 
   // Global keyboard shortcuts: Ctrl+S/O/Z/Y/F/Shift+>/Shift+</Shift+H, Alt+=/C/PageUp/PageDown, PageUp/PageDown, Delete
   useEffect(() => {
@@ -1426,6 +1488,7 @@ export default function App() {
     showNewModal,
     showDeletePageModal,
     showExportPdfModal,
+    showShortcutsModal,
     mathModal.open,
     pendingAction,
   ]);
@@ -1723,30 +1786,6 @@ export default function App() {
     }
     activeEditor.chain().focus().toggleRedaction().run();
   }, [activeEditor, showToast]);
-
-  const handleZoomIn = useCallback(() => {
-    const current = fitToScreen ? fitZoom : manualZoom;
-    const next = Math.min(2, Math.round((current + 0.1) * 100) / 100);
-    setFitToScreen(false);
-    setManualZoom(next);
-  }, [fitToScreen, fitZoom, manualZoom]);
-
-  const handleZoomOut = useCallback(() => {
-    const current = fitToScreen ? fitZoom : manualZoom;
-    const next = Math.max(0.5, Math.round((current - 0.1) * 100) / 100);
-    setFitToScreen(false);
-    setManualZoom(next);
-  }, [fitToScreen, fitZoom, manualZoom]);
-
-  const handleSetZoomPreset = useCallback((scale: number) => {
-    const clamped = Math.max(0.5, Math.min(2, scale));
-    setFitToScreen(false);
-    setManualZoom(clamped);
-  }, []);
-
-  const handleEnableFitToScreen = useCallback(() => {
-    setFitToScreen(true);
-  }, []);
 
   const currentPageObj = notebook?.pages[currentPageIndex] ?? null;
 

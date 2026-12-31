@@ -56,7 +56,7 @@ function buildLineScaleDecorations(doc: any): DecorationSet {
 
 /**
  * Adds a non-persistent `data-line-span="2"` decoration to paragraphs containing
- * very large text (>= 34px) so they occupy exactly 2 ruled line heights while
+ * very large text (>= 28px) so they occupy exactly 2 ruled line heights (54px) while
  * keeping every line locked cleanly on the notebook grid.
  */
 export const LineScale = Extension.create({

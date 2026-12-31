@@ -274,12 +274,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const handleFontChange = (label: string) => {
     if (!editor) return;
     const cssFamily = resolveFontCssFamily(label);
-    editor.chain().setFontFamily(cssFamily).focus(undefined, {scrollIntoView: false}).run();
+    editor.chain().focus(undefined, {scrollIntoView: false}).setFontFamily(cssFamily).run();
   };
 
   const handleSizeChange = (size: number) => {
     if (!editor) return;
-    editor.chain().setFontSize(`${size}px`).focus(undefined, {scrollIntoView: false}).run();
+    editor.chain().focus(undefined, {scrollIntoView: false}).setFontSize(`${size}px`).run();
   };
 
   const iconBtnClass = (active: boolean) =>
@@ -597,7 +597,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus().toggleBold().run()}
+              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleBold().run()}
               className={iconBtnClass(isBold)}
               title="In đậm (Ctrl+B)"
               aria-label="In đậm"
@@ -608,7 +608,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus().toggleItalic().run()}
+              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleItalic().run()}
               className={iconBtnClass(isItalic)}
               title="In nghiêng (Ctrl+I)"
               aria-label="In nghiêng"
@@ -619,7 +619,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus().toggleUnderline().run()}
+              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleUnderline().run()}
               className={iconBtnClass(isUnderline)}
               title="Gạch chân (Ctrl+U)"
               aria-label="Gạch chân"
@@ -641,9 +641,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onSelect={(color) => {
                 if (!editor) return;
                 if (color) {
-                  editor.chain().setColor(color).focus(undefined, {scrollIntoView: false}).run();
+                  editor.chain().focus(undefined, {scrollIntoView: false}).setColor(color).run();
                 } else {
-                  editor.chain().unsetColor().focus(undefined, {scrollIntoView: false}).run();
+                  editor.chain().focus(undefined, {scrollIntoView: false}).unsetColor().run();
                 }
               }}
             >
@@ -668,11 +668,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   onHighlightColorPicked(color);
                   editor
                     .chain()
-                    .setHighlight({color})
                     .focus(undefined, {scrollIntoView: false})
+                    .setHighlight({color})
                     .run();
                 } else {
-                  editor.chain().unsetHighlight().focus(undefined, {scrollIntoView: false}).run();
+                  editor.chain().focus(undefined, {scrollIntoView: false}).unsetHighlight().run();
                 }
               }}
             >
@@ -1115,7 +1115,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </button>
 
             <span className="ml-auto hidden shrink-0 whitespace-nowrap pl-3 text-[11px] text-[var(--text-muted)] tabular-nums md:inline">
-              A5 · {A5_LINES_PER_PAGE} dòng
+              620×877 · {A5_LINES_PER_PAGE} dòng
             </span>
           </>
         )}
