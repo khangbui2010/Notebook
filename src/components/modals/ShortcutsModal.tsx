@@ -37,6 +37,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Chèn & Tìm kiếm',
     items: [
       {keys: ['Alt', '='], description: 'Chèn / sửa công thức toán'},
+      {keys: ['Ctrl', 'Shift', 'M'], description: 'Thêm vào mục lục'},
       {keys: ['Ctrl', 'F'], description: 'Tìm kiếm trong cả vở'},
       {keys: ['Ctrl', 'V'], description: 'Dán văn bản hoặc ảnh từ clipboard'},
       {keys: ['Delete'], description: 'Xóa ảnh đang chọn'},
@@ -62,6 +63,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
       {keys: ['Ctrl', '+ / −'], description: 'Phóng to / Thu nhỏ trang'},
       {keys: ['Ctrl', '0'], description: 'Về mức Vừa màn hình'},
       {keys: ['Ctrl', 'Cuộn chuột'], description: 'Phóng to / thu nhỏ tại vị trí con trỏ'},
+      {keys: ['Ctrl', '\\'], description: 'Mở hoặc đóng mục lục / dấu trang'},
     ],
   },
 ];

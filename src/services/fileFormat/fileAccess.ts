@@ -4,7 +4,12 @@ import {
   type NotebookDocument,
   type StoredAssetBlob,
 } from '../../types/notebook';
-import {packNotebookToNtb, sanitizeNtbFileName, unpackNotebookFromNtb} from './ntbCodec';
+import {
+  packNotebookToNtb,
+  readNotebookIdFromNtbFile,
+  sanitizeNtbFileName,
+  unpackNotebookFromNtb,
+} from './ntbCodec';
 
 export interface OpenedNotebookResult {
   document: NotebookDocument;
@@ -95,6 +100,94 @@ async function ensureHandleWritePermission(
     return true;
   } catch {
     return false;
+  }
+}
+
+export function supportsHandleRemove(
+  handle: FileSystemFileHandle | null | undefined,
+): boolean {
+  if (!handle) return false;
+  return typeof (handle as FileSystemFileHandle & {remove?: unknown}).remove === 'function';
+}
+
+export interface RemoveDiskFileResult {
+  removed: boolean;
+  errorMessage?: string;
+}
+
+/**
+ * Requests readwrite permission, verifies the file on disk actually matches
+ * `expectedNotebookId`, and permanently removes it via `handle.remove()`.
+ * Never deletes mismatched or unreadable files.
+ */
+export async function verifyAndRemoveNotebookFile(
+  handle: FileSystemFileHandle,
+  expectedNotebookId: string,
+  displayFileName: string,
+): Promise<RemoveDiskFileResult> {
+  const targetName = handle.name || displayFileName || 'tệp .ntb';
+  const removable = handle as FileSystemFileHandle & {remove?: () => Promise<void>};
+  if (typeof removable.remove !== 'function') {
+    return {
+      removed: false,
+      errorMessage: `Trình duyệt không hỗ trợ xóa trực tiếp tệp "${targetName}". Vở vẫn được giữ trong thùng rác.`,
+    };
+  }
+
+  const hasPermission = await ensureHandleWritePermission(handle);
+  if (!hasPermission) {
+    return {
+      removed: false,
+      errorMessage: `Chưa có quyền ghi để xóa tệp "${targetName}". Vở vẫn được giữ trong thùng rác.`,
+    };
+  }
+
+  let file: File;
+  try {
+    file = await handle.getFile();
+  } catch (err) {
+    const name = getErrorName(err);
+    if (name === 'NotFoundError') {
+      return {
+        removed: false,
+        errorMessage: `Không tìm thấy tệp "${targetName}" trên máy (có thể tệp đã bị di chuyển hoặc xóa trước đó). Vở vẫn được giữ trong thùng rác.`,
+      };
+    }
+    return {
+      removed: false,
+      errorMessage: `Không thể đọc tệp "${targetName}" để kiểm tra trước khi xóa. Vở vẫn được giữ trong thùng rác.`,
+    };
+  }
+
+  const diskMetaId = await readNotebookIdFromNtbFile(file);
+  if (!diskMetaId || diskMetaId !== expectedNotebookId) {
+    return {
+      removed: false,
+      errorMessage: `Tệp "${targetName}" trên máy không thuộc về quyển vở này (khác mã định danh) nên ứng dụng đã chặn xóa. Vở vẫn được giữ trong thùng rác.`,
+    };
+  }
+
+  try {
+    await removable.remove();
+    return {removed: true};
+  } catch (err) {
+    const name = getErrorName(err);
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      return {
+        removed: false,
+        errorMessage: `Trình duyệt từ chối quyền xóa tệp "${targetName}". Vở vẫn được giữ trong thùng rác.`,
+      };
+    }
+    if (name === 'NoModificationAllowedError') {
+      return {
+        removed: false,
+        errorMessage: `Tệp "${targetName}" đang được mở bởi ứng dụng khác nên chưa thể xóa. Vở vẫn được giữ trong thùng rác.`,
+      };
+    }
+    return {
+      removed: false,
+      errorMessage: `Xóa tệp "${targetName}" thất bại. Vở vẫn được giữ trong thùng rác.`,
+    };
   }
 }
 

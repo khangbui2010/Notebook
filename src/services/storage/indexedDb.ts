@@ -1,20 +1,24 @@
 import {
   collectReferencedAssetIds,
   normalizeLegacyDraftDocument,
+  TRASH_RETENTION_DAYS,
   type DraftKind,
   type NotebookDocument,
   type StoredAssetBlob,
   type StoredDraftRecord,
   type StoredNotebookDraftGroup,
+  type StoredTrashRecord,
 } from '../../types/notebook';
 
 const DB_NAME = 'vo-ghi-chep-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_DRAFTS = 'drafts';
 const STORE_ASSETS = 'assets';
 const STORE_FILE_HANDLES = 'fileHandles';
+const STORE_TRASH = 'trash';
 
 const BACKUP_ROTATE_INTERVAL_MS = 30_000;
+const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -40,6 +44,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_FILE_HANDLES)) {
         db.createObjectStore(STORE_FILE_HANDLES, {keyPath: 'notebookId'});
+      }
+      if (!db.objectStoreNames.contains(STORE_TRASH)) {
+        db.createObjectStore(STORE_TRASH, {keyPath: 'notebookId'});
       }
     };
 
@@ -259,9 +266,10 @@ export async function saveActiveDraft(
 ): Promise<void> {
   const db = await openDatabase();
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORE_DRAFTS, STORE_ASSETS], 'readwrite');
+    const tx = db.transaction([STORE_DRAFTS, STORE_ASSETS, STORE_TRASH], 'readwrite');
     const draftStore = tx.objectStore(STORE_DRAFTS);
     const assetsObjStore = tx.objectStore(STORE_ASSETS);
+    const trashObjStore = tx.objectStore(STORE_TRASH);
     const nowIso = new Date().toISOString();
     const notebookId = document.meta.id;
     const activeKey = activeKeyFor(notebookId);
@@ -353,14 +361,26 @@ export async function saveActiveDraft(
         collectAssetIdsFromRawDocument(rec.document, keepIds);
       }
 
-      // Prune only truly orphaned blobs no longer referenced by any stored draft/backup
-      const keysReq = assetsObjStore.getAllKeys();
-      keysReq.onsuccess = () => {
-        for (const key of keysReq.result) {
-          if (typeof key === 'string' && !keepIds.has(key)) {
-            assetsObjStore.delete(key);
-          }
+      // Also keep every image blob referenced by any notebook currently in Trash
+      const trashAllReq = trashObjStore.getAll();
+      trashAllReq.onsuccess = () => {
+        const trashRecords = Array.isArray(trashAllReq.result) ? trashAllReq.result : [];
+        for (const tRaw of trashRecords) {
+          if (typeof tRaw !== 'object' || tRaw === null) continue;
+          const tRec = tRaw as {document?: unknown; backupDocument?: unknown};
+          collectAssetIdsFromRawDocument(tRec.document, keepIds);
+          if (tRec.backupDocument) collectAssetIdsFromRawDocument(tRec.backupDocument, keepIds);
         }
+
+        // Prune only truly orphaned blobs no longer referenced by any draft, backup, or trash item
+        const keysReq = assetsObjStore.getAllKeys();
+        keysReq.onsuccess = () => {
+          for (const key of keysReq.result) {
+            if (typeof key === 'string' && !keepIds.has(key)) {
+              assetsObjStore.delete(key);
+            }
+          }
+        };
       };
     };
 
@@ -478,4 +498,307 @@ export async function clearFileHandleForNotebook(notebookId: string): Promise<vo
   } catch {
     // Ignore errors
   }
+}
+
+function normalizeTrashRecord(raw: unknown): StoredTrashRecord | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const obj = raw as Record<string, unknown>;
+  const doc = normalizeLegacyDraftDocument(obj.document);
+  if (!doc) return null;
+  const backupDoc = obj.backupDocument
+    ? normalizeLegacyDraftDocument(obj.backupDocument)
+    : null;
+  const now = new Date().toISOString();
+  return {
+    notebookId: doc.meta.id,
+    document: doc,
+    backupDocument: backupDoc,
+    backupSavedAt: typeof obj.backupSavedAt === 'string' ? obj.backupSavedAt : null,
+    fileName: typeof obj.fileName === 'string' ? obj.fileName : null,
+    isDirtyFromFile: Boolean(obj.isDirtyFromFile),
+    savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : now,
+    deletedAt: typeof obj.deletedAt === 'string' ? obj.deletedAt : now,
+  };
+}
+
+/**
+ * Purges trash records older than 30 days (NEVER touches `.ntb` files on disk)
+ * and safely garbage-collects only unreferenced image blobs.
+ */
+export async function purgeExpiredTrash(): Promise<string[]> {
+  try {
+    const db = await openDatabase();
+    const expiredIds: string[] = [];
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [STORE_TRASH, STORE_DRAFTS, STORE_ASSETS, STORE_FILE_HANDLES],
+        'readwrite',
+      );
+      const trashStore = tx.objectStore(STORE_TRASH);
+      const draftStore = tx.objectStore(STORE_DRAFTS);
+      const assetsStore = tx.objectStore(STORE_ASSETS);
+      const handlesStore = tx.objectStore(STORE_FILE_HANDLES);
+
+      const trashReq = trashStore.getAll();
+      const draftsReq = draftStore.getAll();
+
+      trashReq.onsuccess = () => {
+        const now = Date.now();
+        const records = Array.isArray(trashReq.result) ? trashReq.result : [];
+        const survivingTrash: StoredTrashRecord[] = [];
+
+        for (const raw of records) {
+          const rec = normalizeTrashRecord(raw);
+          if (!rec) continue;
+          const deletedMs = parseTimestamp(rec.deletedAt);
+          if (deletedMs > 0 && now - deletedMs >= TRASH_RETENTION_MS) {
+            expiredIds.push(rec.notebookId);
+            trashStore.delete(rec.notebookId);
+            handlesStore.delete(rec.notebookId);
+          } else {
+            survivingTrash.push(rec);
+          }
+        }
+
+        if (expiredIds.length === 0) return;
+
+        // Recompute keepIds strictly from all remaining drafts + surviving trash
+        const keepIds = new Set<string>();
+        for (const t of survivingTrash) {
+          collectAssetIdsFromRawDocument(t.document, keepIds);
+          if (t.backupDocument) collectAssetIdsFromRawDocument(t.backupDocument, keepIds);
+        }
+
+        const runGc = () => {
+          const draftRows = Array.isArray(draftsReq.result) ? draftsReq.result : [];
+          for (const d of draftRows) {
+            if (typeof d === 'object' && d !== null) {
+              collectAssetIdsFromRawDocument((d as {document?: unknown}).document, keepIds);
+            }
+          }
+          const keysReq = assetsStore.getAllKeys();
+          keysReq.onsuccess = () => {
+            for (const key of keysReq.result) {
+              if (typeof key === 'string' && !keepIds.has(key)) {
+                assetsStore.delete(key);
+              }
+            }
+          };
+        };
+
+        if (draftsReq.readyState === 'done') runGc();
+        else draftsReq.onsuccess = runGc;
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+
+    return expiredIds;
+  } catch {
+    return [];
+  }
+}
+
+export async function getTrashRecords(): Promise<StoredTrashRecord[]> {
+  try {
+    const db = await openDatabase();
+    return await new Promise<StoredTrashRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_TRASH, 'readonly');
+      const req = tx.objectStore(STORE_TRASH).getAll();
+      let result: StoredTrashRecord[] = [];
+      req.onsuccess = () => {
+        const rawList = Array.isArray(req.result) ? req.result : [];
+        result = rawList
+          .map(normalizeTrashRecord)
+          .filter((item): item is StoredTrashRecord => item !== null)
+          .sort((a, b) => parseTimestamp(b.deletedAt) - parseTimestamp(a.deletedAt));
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Moves a notebook's active & backup drafts into Trash inside one atomic transaction.
+ * Never deletes its image blobs, never touches other notebooks, and never deletes `.ntb` files on disk.
+ * Keeps `fileHandles` intact so restoring OR optional permanent disk removal still works.
+ */
+export async function moveNotebookToTrash(notebookId: string): Promise<boolean> {
+  if (!notebookId) return false;
+  const db = await openDatabase();
+  let moved = false;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_DRAFTS, STORE_TRASH], 'readwrite');
+    const draftStore = tx.objectStore(STORE_DRAFTS);
+    const trashStore = tx.objectStore(STORE_TRASH);
+
+    const getAllReq = draftStore.getAll();
+    getAllReq.onsuccess = () => {
+      const rows = Array.isArray(getAllReq.result) ? getAllReq.result : [];
+      let activeRec: StoredDraftRecord | null = null;
+      let backupRec: StoredDraftRecord | null = null;
+      const keysToDelete: string[] = [];
+
+      for (const raw of rows) {
+        const rec = normalizeStoredRecord(raw);
+        if (!rec || rec.notebookId !== notebookId) continue;
+        keysToDelete.push(rec.key);
+        if (rec.kind === 'active') {
+          activeRec = pickPreferredRecord(activeRec, rec);
+        } else {
+          backupRec = pickPreferredRecord(backupRec, rec);
+        }
+      }
+
+      const primary = activeRec ?? backupRec;
+      if (!primary) return;
+
+      const trashRecord: StoredTrashRecord = {
+        notebookId,
+        document: primary.document,
+        backupDocument: activeRec && backupRec ? backupRec.document : null,
+        backupSavedAt: activeRec && backupRec ? backupRec.savedAt : null,
+        fileName: primary.fileName,
+        isDirtyFromFile: activeRec ? activeRec.isDirtyFromFile : false,
+        savedAt: primary.savedAt,
+        deletedAt: new Date().toISOString(),
+      };
+
+      trashStore.put(trashRecord);
+      for (const key of keysToDelete) {
+        draftStore.delete(key);
+      }
+      moved = true;
+    };
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Không thể chuyển vở vào thùng rác.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Giao dịch chuyển vào thùng rác bị hủy.'));
+  });
+
+  return moved;
+}
+
+/**
+ * Restores a notebook from Trash back onto the bookshelf without affecting other notebooks.
+ */
+export async function restoreNotebookFromTrash(notebookId: string): Promise<boolean> {
+  if (!notebookId) return false;
+  const db = await openDatabase();
+  let restored = false;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_DRAFTS, STORE_TRASH], 'readwrite');
+    const draftStore = tx.objectStore(STORE_DRAFTS);
+    const trashStore = tx.objectStore(STORE_TRASH);
+
+    const req = trashStore.get(notebookId);
+    req.onsuccess = () => {
+      const rec = normalizeTrashRecord(req.result);
+      if (!rec) return;
+
+      const restoredActive: StoredDraftRecord = {
+        key: activeKeyFor(notebookId),
+        kind: 'active',
+        notebookId,
+        document: rec.document,
+        fileName: rec.fileName,
+        savedAt: rec.savedAt,
+        isDirtyFromFile: rec.isDirtyFromFile,
+      };
+      draftStore.put(restoredActive);
+
+      if (rec.backupDocument) {
+        const restoredBackup: StoredDraftRecord = {
+          key: backupKeyFor(notebookId),
+          kind: 'backup',
+          notebookId,
+          document: rec.backupDocument,
+          fileName: rec.fileName,
+          savedAt: rec.backupSavedAt ?? rec.savedAt,
+          isDirtyFromFile: true,
+        };
+        draftStore.put(restoredBackup);
+      }
+
+      trashStore.delete(notebookId);
+      restored = true;
+    };
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Không thể khôi phục vở từ thùng rác.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Giao dịch khôi phục bị hủy.'));
+  });
+
+  return restored;
+}
+
+/**
+ * Permanently removes a notebook from Trash, removes its stored file handle,
+ * and deletes ONLY image blobs no longer referenced by any other draft or trash item.
+ */
+export async function permanentlyDeleteFromTrash(notebookId: string): Promise<void> {
+  if (!notebookId) return;
+  const db = await openDatabase();
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(
+      [STORE_TRASH, STORE_DRAFTS, STORE_ASSETS, STORE_FILE_HANDLES],
+      'readwrite',
+    );
+    const trashStore = tx.objectStore(STORE_TRASH);
+    const draftStore = tx.objectStore(STORE_DRAFTS);
+    const assetsStore = tx.objectStore(STORE_ASSETS);
+    const handlesStore = tx.objectStore(STORE_FILE_HANDLES);
+
+    trashStore.delete(notebookId);
+    handlesStore.delete(notebookId);
+
+    const keepIds = new Set<string>();
+    const draftsReq = draftStore.getAll();
+    const trashReq = trashStore.getAll();
+
+    const maybeRunGc = () => {
+      if (draftsReq.readyState !== 'done' || trashReq.readyState !== 'done') return;
+      const drafts = Array.isArray(draftsReq.result) ? draftsReq.result : [];
+      for (const raw of drafts) {
+        if (typeof raw === 'object' && raw !== null) {
+          collectAssetIdsFromRawDocument((raw as {document?: unknown}).document, keepIds);
+        }
+      }
+      const trashes = Array.isArray(trashReq.result) ? trashReq.result : [];
+      for (const raw of trashes) {
+        if (typeof raw === 'object' && raw !== null) {
+          const obj = raw as {notebookId?: unknown; document?: unknown; backupDocument?: unknown};
+          if (obj.notebookId === notebookId) continue;
+          collectAssetIdsFromRawDocument(obj.document, keepIds);
+          if (obj.backupDocument) collectAssetIdsFromRawDocument(obj.backupDocument, keepIds);
+        }
+      }
+
+      const keysReq = assetsStore.getAllKeys();
+      keysReq.onsuccess = () => {
+        for (const key of keysReq.result) {
+          if (typeof key === 'string' && !keepIds.has(key)) {
+            assetsStore.delete(key);
+          }
+        }
+      };
+    };
+
+    draftsReq.onsuccess = maybeRunGc;
+    trashReq.onsuccess = maybeRunGc;
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Không thể xóa vĩnh viễn vở.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Giao dịch xóa vĩnh viễn bị hủy.'));
+  });
 }

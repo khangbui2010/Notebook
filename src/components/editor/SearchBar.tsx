@@ -7,11 +7,22 @@ interface SearchBarProps {
   matchCount: number;
   activeIndex: number;
   focusNonce: number;
+  activeMetaKind?: 'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem';
   onQueryChange: (next: string) => void;
   onPrev: () => void;
   onNext: () => void;
   onClose: () => void;
 }
+
+const META_KIND_LABEL: Record<
+  'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem',
+  string
+> = {
+  title: 'Tiêu đề',
+  bookmarkName: 'Dấu trang',
+  bookmarkDescription: 'Mô tả',
+  tocItem: 'Mục lục',
+};
 
 export const SearchBar: React.FC<SearchBarProps> = ({
   open,
@@ -19,6 +30,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   matchCount,
   activeIndex,
   focusNonce,
+  activeMetaKind,
   onQueryChange,
   onPrev,
   onNext,
@@ -70,6 +82,12 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         aria-label="Từ khóa tìm kiếm"
         className="h-7 w-44 rounded bg-[var(--surface-input)] px-2 text-xs text-[var(--text-primary)] outline-none ring-1 ring-[var(--chrome-border)] focus:ring-[var(--accent)] sm:w-56"
       />
+
+      {activeMetaKind && matchCount > 0 && (
+        <span className="shrink-0 rounded bg-[var(--chrome-active)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--chrome-active-ink)]">
+          {META_KIND_LABEL[activeMetaKind]}
+        </span>
+      )}
 
       {statusLabel && (
         <span

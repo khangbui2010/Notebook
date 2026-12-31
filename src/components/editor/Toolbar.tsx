@@ -901,14 +901,21 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                               onJumpToPage(index);
                               setBookmarkMenuOpen(false);
                             }}
-                            className={`flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
                               index === currentPageIndex
                                 ? 'bg-[var(--chrome-active)] font-medium text-[var(--chrome-active-ink)]'
                                 : 'text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
                             }`}
                           >
-                            <span className="tabular-nums">Trang {index + 1}</span>
-                            <Bookmark className="h-3 w-3 text-[#b91c1c]" fill="#c83e3b" />
+                            <span className="min-w-0 flex-1 truncate">
+                              <span className="tabular-nums">Trang {index + 1}</span>
+                              {page.bookmarkName ? (
+                                <span className="ml-1.5 text-[var(--text-secondary)]">
+                                  · {page.bookmarkName}
+                                </span>
+                              ) : null}
+                            </span>
+                            <Bookmark className="h-3 w-3 shrink-0 text-[#b91c1c]" fill="#c83e3b" />
                           </button>
                         </li>
                       ))}

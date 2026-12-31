@@ -1,5 +1,8 @@
 import type {Schema} from '@tiptap/pm/model';
-import type {NotebookPage} from '../../types/notebook';
+import type {NotebookPage, TocItem} from '../../types/notebook';
+import {buildBlockLocationMap, buildPageIndexMap, resolveTocLocation} from '../../utils/tocTree';
+
+export type SearchMetaKind = 'title' | 'bookmarkName' | 'bookmarkDescription' | 'tocItem';
 
 export interface SearchMatch {
   pageIndex: number;
@@ -10,6 +13,9 @@ export interface SearchMatch {
   tableId?: string;
   rowIndex?: number;
   colIndex?: number;
+  metaKind?: SearchMetaKind;
+  tocItemId?: string;
+  snippet?: string;
 }
 
 /**
@@ -89,14 +95,71 @@ export function findAllMatchesInNotebook(
   pages: NotebookPage[],
   rawQuery: string,
   schema: Schema,
+  toc?: TocItem[],
 ): SearchMatch[] {
   const needle = normalizeViSearch(rawQuery);
   if (!needle) return [];
 
   const matches: SearchMatch[] = [];
 
+  // Match custom tree TOC item titles first (lightweight metadata scan)
+  if (Array.isArray(toc) && toc.length > 0) {
+    const blockMap = buildBlockLocationMap(pages);
+    const pageIndexMap = buildPageIndexMap(pages);
+    for (const item of toc) {
+      if (item.title && findNormalizedRanges(item.title, needle).length > 0) {
+        const loc = resolveTocLocation(item, blockMap, pageIndexMap);
+        const targetPageIndex = loc.pageIndex ?? 0;
+        const targetPageId = pages[targetPageIndex]?.id ?? pages[0]?.id ?? '';
+        matches.push({
+          pageIndex: targetPageIndex,
+          pageId: targetPageId,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'tocItem',
+          tocItemId: item.id,
+          snippet: item.title,
+        });
+      }
+    }
+  }
+
   for (let pageIndex = 0; pageIndex < pages.length; pageIndex += 1) {
     const page = pages[pageIndex];
+
+    // Match bookmark metadata (lightweight, no ProseMirror parse needed)
+    if (page.bookmarked) {
+      if (
+        page.bookmarkName &&
+        findNormalizedRanges(page.bookmarkName, needle).length > 0
+      ) {
+        matches.push({
+          pageIndex,
+          pageId: page.id,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'bookmarkName',
+          snippet: page.bookmarkName,
+        });
+      }
+      if (
+        page.bookmarkDescription &&
+        findNormalizedRanges(page.bookmarkDescription, needle).length > 0
+      ) {
+        matches.push({
+          pageIndex,
+          pageId: page.id,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'bookmarkDescription',
+          snippet: page.bookmarkDescription,
+        });
+      }
+    }
+
     try {
       const pmDoc = schema.nodeFromJSON(page.content);
       pmDoc.descendants((node, pos) => {

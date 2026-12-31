@@ -664,6 +664,27 @@ html.dark .notebook-lined-area .ProseMirror .ntb-search-match-active {
   box-shadow: 0 0 0 1.5px #fb923c;
 }
 
+/* Temporary highlight flash when jumping from tree TOC to an anchored block */
+@keyframes ntbTocFlashLight {
+  0% { background-color: rgba(59, 130, 246, 0.28); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35); border-radius: 3px; }
+  65% { background-color: rgba(59, 130, 246, 0.14); box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.2); border-radius: 3px; }
+  100% { background-color: transparent; box-shadow: none; }
+}
+
+@keyframes ntbTocFlashDark {
+  0% { background-color: rgba(96, 165, 250, 0.34); box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.45); border-radius: 3px; }
+  65% { background-color: rgba(96, 165, 250, 0.18); box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.25); border-radius: 3px; }
+  100% { background-color: transparent; box-shadow: none; }
+}
+
+.notebook-lined-area .ProseMirror .ntb-toc-flash {
+  animation: ntbTocFlashLight 1.5s ease-out forwards;
+}
+
+html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
+  animation: ntbTocFlashDark 1.5s ease-out forwards;
+}
+
 /* Free-floating editable tables snapped to the 27px ruled-line grid */
 .ntb-table-wrap {
   box-sizing: border-box;

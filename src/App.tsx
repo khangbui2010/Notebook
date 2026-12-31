@@ -1,9 +1,11 @@
 import {getSchema} from '@tiptap/core';
 import type {Editor, JSONContent} from '@tiptap/react';
-import {FilePlus2} from 'lucide-react';
+import {FilePlus2, FolderTree} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {AddToTocPopup} from './components/editor/AddToTocPopup';
 import {
   NotebookEditor,
+  type PendingFlashTarget,
   type PendingFocusTarget,
 } from './components/editor/NotebookEditor';
 import {PaginationBar} from './components/editor/PaginationBar';
@@ -13,8 +15,11 @@ import type {
 } from './components/editor/PageTableLayer';
 import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
+import {NotebookSidebar} from './components/layout/NotebookSidebar';
 import {PageViewport} from './components/layout/PageViewport';
+import {BookmarkModal} from './components/modals/BookmarkModal';
 import {DeletePageModal} from './components/modals/DeletePageModal';
+import {DeleteTocModal} from './components/modals/DeleteTocModal';
 import {
   ExportPdfModal,
   type ExportPdfOptions,
@@ -23,7 +28,9 @@ import {InstallGuideModal} from './components/modals/InstallGuideModal';
 import {MathEditorModal} from './components/modals/MathEditorModal';
 import {NewNotebookModal} from './components/modals/NewNotebookModal';
 import {OverwriteConfirmModal} from './components/modals/OverwriteConfirmModal';
+import {PermanentDeleteModal} from './components/modals/PermanentDeleteModal';
 import {ShortcutsModal} from './components/modals/ShortcutsModal';
+import {TrashNotebookModal} from './components/modals/TrashNotebookModal';
 import {UnsavedChangesModal} from './components/modals/UnsavedChangesModal';
 import {
   PrintDocument,
@@ -48,6 +55,8 @@ import {
   openNtbFile,
   registerFileLaunchConsumer,
   saveNtbFile,
+  supportsHandleRemove,
+  verifyAndRemoveNotebookFile,
   type OpenedNotebookResult,
   type SaveConflictReason,
 } from './services/fileFormat/fileAccess';
@@ -58,8 +67,13 @@ import {
 } from './services/images/imageProcessor';
 import {
   getStoredDrafts,
+  getTrashRecords,
   loadAssetsFromDb,
   loadFileHandleForNotebook,
+  moveNotebookToTrash,
+  permanentlyDeleteFromTrash,
+  purgeExpiredTrash,
+  restoreNotebookFromTrash,
   saveActiveDraft,
   saveFileHandleForNotebook,
 } from './services/storage/indexedDb';
@@ -69,10 +83,13 @@ import {
   A5_PAGE_WIDTH_PX,
   collectReferencedAssetIds,
   createBlankPage,
+  createBlockId,
   createEmptyCell,
   createNewNotebook,
   createNewTable,
+  createTocItemId,
   isPageEmpty,
+  migratePageTitlesToToc,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
   TABLE_SIDE_PAD_PX,
@@ -83,7 +100,23 @@ import {
   type StoredAssetBlob,
   type StoredDraftRecord,
   type StoredNotebookDraftGroup,
+  type StoredTrashRecord,
+  type TocItem,
 } from './types/notebook';
+import {
+  collectAllBlockIdsInPages,
+  collectSubtreeIds,
+  getLastTocParentId,
+  getNonRedactedTextForToc,
+  moveTocItem as moveTocItemInArray,
+  saveLastTocParentId,
+  type ResolvedTocLocation,
+} from './utils/tocTree';
+import {
+  clearNotebookViewState,
+  loadNotebookViewState,
+  saveNotebookViewState,
+} from './utils/viewState';
 
 type PendingAction = 'home' | 'new' | 'open' | null;
 
@@ -133,6 +166,7 @@ export default function App() {
   const [activeEditor, setActiveEditor] = useState<Editor | null>(null);
   const [syncNonce, setSyncNonce] = useState(0);
   const [pendingFocus, setPendingFocus] = useState<PendingFocusTarget | null>(null);
+  const [pendingFlash, setPendingFlash] = useState<PendingFlashTarget | null>(null);
   const [selectedImage, setSelectedImage] = useState<{
     pageId: string;
     imageId: string;
@@ -146,13 +180,68 @@ export default function App() {
   const [isDirty, setIsDirty] = useState(false);
 
   const [draftGroups, setDraftGroups] = useState<StoredNotebookDraftGroup[]>([]);
+  const [trashRecords, setTrashRecords] = useState<StoredTrashRecord[]>([]);
+  const [viewLayoutMode, setViewLayoutMode] = useState<NotebookLayoutMode>('single');
   const [autosaveFailed, setAutosaveFailed] = useState(false);
+
+  const [trashModal, setTrashModal] = useState<{
+    notebookId: string;
+    notebookName: string;
+    isDirtyFromFile: boolean;
+    fileName: string | null;
+  } | null>(null);
+  const [permanentDeleteModal, setPermanentDeleteModal] = useState<{
+    notebookId: string;
+    notebookName: string;
+    storedHandle: FileSystemFileHandle | null;
+    canRemoveDiskFile: boolean;
+    diskFileName: string;
+    isDeleting: boolean;
+    errorMessage: string | null;
+  } | null>(null);
 
   const [showNewModal, setShowNewModal] = useState(false);
   const [showDeletePageModal, setShowDeletePageModal] = useState(false);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [showExportPdfModal, setShowExportPdfModal] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('ntb-sidebar-open') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [bookmarkModal, setBookmarkModal] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    pageId: string;
+    pageNumber: number;
+    initialName: string;
+    initialDescription: string;
+  } | null>(null);
+  const [deleteTocModal, setDeleteTocModal] = useState<{
+    id: string;
+    title: string;
+    descendantCount: number;
+  } | null>(null);
+  const [editorContextMenu, setEditorContextMenu] = useState<{
+    pageId: string;
+    editor: Editor;
+    x: number;
+    y: number;
+    from: number;
+    to: number;
+  } | null>(null);
+  const [addToTocPopup, setAddToTocPopup] = useState<{
+    open: boolean;
+    pageId: string;
+    editor: Editor;
+    from: number;
+    to: number;
+    initialTitle: string;
+    anchorRect: {left: number; top: number; bottom: number};
+  } | null>(null);
   const [overwriteModal, setOverwriteModal] = useState<{
     reason: SaveConflictReason;
     fileName: string;
@@ -190,6 +279,9 @@ export default function App() {
 
   const notebookRef = useRef<NotebookDocument | null>(null);
   const currentPageIndexRef = useRef(0);
+  const viewLayoutModeRef = useRef<NotebookLayoutMode>('single');
+  const lastKnownCursorPosRef = useRef<number>(1);
+  const viewStateSaveTimerRef = useRef<number | null>(null);
   const fileHandleRef = useRef<FileSystemFileHandle | null>(null);
   const fileNameRef = useRef<string | null>(null);
   const lastKnownFileModifiedRef = useRef<number | null>(null);
@@ -206,10 +298,15 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const initialLaunchFileRef = useRef<OpenedNotebookResult | null>(null);
   const docRevisionRef = useRef(0);
+  const flashNonceRef = useRef(0);
+  const allBlockIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     notebookRef.current = notebook;
+    allBlockIdsRef.current = notebook ? collectAllBlockIdsInPages(notebook.pages) : new Set();
   }, [notebook]);
+
+  const getExistingBlockIds = useCallback(() => allBlockIdsRef.current, []);
 
   useEffect(() => {
     currentPageIndexRef.current = currentPageIndex;
@@ -277,9 +374,58 @@ export default function App() {
   }, []);
 
   const refreshDrafts = useCallback(async () => {
-    const groups = await getStoredDrafts();
+    const expiredIds = await purgeExpiredTrash();
+    for (const id of expiredIds) {
+      clearNotebookViewState(id);
+    }
+    const [groups, trashed] = await Promise.all([getStoredDrafts(), getTrashRecords()]);
     setDraftGroups(groups);
+    setTrashRecords(trashed);
   }, []);
+
+  const flushViewState = useCallback(() => {
+    if (viewStateSaveTimerRef.current !== null) {
+      window.clearTimeout(viewStateSaveTimerRef.current);
+      viewStateSaveTimerRef.current = null;
+    }
+    const doc = notebookRef.current;
+    if (!doc) return;
+    const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
+    const page = doc.pages[clampedIdx];
+    saveNotebookViewState(doc.meta.id, {
+      pageIndex: clampedIdx,
+      pageId: page?.id,
+      cursorPos: lastKnownCursorPosRef.current,
+      layoutMode: viewLayoutModeRef.current,
+    });
+  }, []);
+
+  useEffect(() => {
+    viewLayoutModeRef.current = viewLayoutMode;
+  }, [viewLayoutMode]);
+
+  useEffect(() => {
+    if (!notebook) return;
+    if (activeEditor && !activeEditor.isDestroyed) {
+      lastKnownCursorPosRef.current = Math.max(1, activeEditor.state.selection.from);
+    }
+    if (viewStateSaveTimerRef.current !== null) {
+      window.clearTimeout(viewStateSaveTimerRef.current);
+    }
+    viewStateSaveTimerRef.current = window.setTimeout(() => {
+      viewStateSaveTimerRef.current = null;
+      const doc = notebookRef.current;
+      if (!doc) return;
+      const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
+      const page = doc.pages[clampedIdx];
+      saveNotebookViewState(doc.meta.id, {
+        pageIndex: clampedIdx,
+        pageId: page?.id,
+        cursorPos: lastKnownCursorPosRef.current,
+        layoutMode: viewLayoutModeRef.current,
+      });
+    }, 250);
+  }, [notebook, currentPageIndex, selectionTick, activeEditor, viewLayoutMode]);
 
   useEffect(() => {
     void refreshDrafts();
@@ -296,6 +442,9 @@ export default function App() {
   useEffect(() => {
     return () => {
       cancelPendingAutosave();
+      if (viewStateSaveTimerRef.current !== null) {
+        window.clearTimeout(viewStateSaveTimerRef.current);
+      }
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -357,6 +506,7 @@ export default function App() {
       pages: doc.pages,
       activePageIndex: currentPageIndexRef.current,
       notebookName: doc.meta.name,
+      toc: doc.toc ?? [],
     };
   }, []);
 
@@ -370,6 +520,7 @@ export default function App() {
       options?: {lastModified?: number | null; fromBackup?: boolean},
     ) => {
       cancelPendingAutosave();
+      flushViewState();
 
       if (notebookRef.current && notebookRef.current.meta.id !== doc.meta.id) {
         await persistDraftSafely(
@@ -399,6 +550,13 @@ export default function App() {
               reflowedPages.push({
                 id: chunkIdx === 0 ? pg.id : createBlankPage().id,
                 bookmarked: chunkIdx === 0 ? pg.bookmarked : false,
+                ...(chunkIdx === 0 && pg.title ? {title: pg.title} : {}),
+                ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkName
+                  ? {bookmarkName: pg.bookmarkName}
+                  : {}),
+                ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkDescription
+                  ? {bookmarkDescription: pg.bookmarkDescription}
+                  : {}),
                 content: chunk,
                 images: chunkIdx === 0 ? pg.images : [],
                 tables: chunkIdx === 0 ? (pg.tables ?? []) : [],
@@ -418,16 +576,55 @@ export default function App() {
         // Fallback safely to original document if offscreen measurement is unavailable
       }
 
+      if (!Array.isArray(normalizedDoc.toc)) {
+        normalizedDoc = {
+          ...normalizedDoc,
+          toc: migratePageTitlesToToc(normalizedDoc.pages),
+        };
+      }
+
       const nextLastModified = options?.lastModified ?? null;
       const fromBackup = Boolean(options?.fromBackup);
+
+      // Restore per-notebook reading position & 1/2-page mode from app storage (never dirties .ntb)
+      const savedView = loadNotebookViewState(normalizedDoc.meta.id);
+      let restoredPageIndex = 0;
+      let matchedSavedPage = false;
+      if (savedView && normalizedDoc.pages.length > 0) {
+        if (savedView.pageId) {
+          const byId = normalizedDoc.pages.findIndex((p) => p.id === savedView.pageId);
+          if (byId >= 0) {
+            restoredPageIndex = byId;
+            matchedSavedPage = true;
+          } else {
+            restoredPageIndex = Math.max(
+              0,
+              Math.min(normalizedDoc.pages.length - 1, savedView.pageIndex),
+            );
+          }
+        } else {
+          restoredPageIndex = Math.max(
+            0,
+            Math.min(normalizedDoc.pages.length - 1, savedView.pageIndex),
+          );
+          matchedSavedPage = restoredPageIndex === savedView.pageIndex;
+        }
+      }
+      const restoredLayoutMode: NotebookLayoutMode =
+        savedView?.layoutMode ?? normalizedDoc.meta.pageSettings.layoutMode;
+      const restoredCursorPos =
+        savedView && matchedSavedPage ? Math.max(1, savedView.cursorPos) : 1;
 
       docRevisionRef.current += 1;
       replaceAssetStore(nextAssets);
       history.resetHistory();
       setNotebook(normalizedDoc);
       notebookRef.current = normalizedDoc;
-      setCurrentPageIndex(0);
-      currentPageIndexRef.current = 0;
+      setViewLayoutMode(restoredLayoutMode);
+      viewLayoutModeRef.current = restoredLayoutMode;
+      setCurrentPageIndex(restoredPageIndex);
+      currentPageIndexRef.current = restoredPageIndex;
+      lastKnownCursorPosRef.current = restoredCursorPos;
       setActiveEditor(null);
       setSelectedImage(null);
       setActiveTableCell(null);
@@ -450,8 +647,11 @@ export default function App() {
       setPrintJob(null);
       clearPageFlip();
       setSyncNonce((n) => n + 1);
-      if (normalizedDoc.pages[0]) {
-        setPendingFocus({pageId: normalizedDoc.pages[0].id, position: 'start'});
+      if (normalizedDoc.pages[restoredPageIndex]) {
+        setPendingFocus({
+          pageId: normalizedDoc.pages[restoredPageIndex].id,
+          position: savedView && matchedSavedPage ? restoredCursorPos : 'start',
+        });
       }
 
       if (nextHandle && !fromBackup) {
@@ -465,7 +665,14 @@ export default function App() {
 
       await persistDraftSafely(normalizedDoc, nextFileName, markDirty, false);
     },
-    [cancelPendingAutosave, clearPageFlip, history, persistDraftSafely, replaceAssetStore],
+    [
+      cancelPendingAutosave,
+      clearPageFlip,
+      flushViewState,
+      history,
+      persistDraftSafely,
+      replaceAssetStore,
+    ],
   );
 
   useEffect(() => {
@@ -528,6 +735,10 @@ export default function App() {
 
   const handleConsumeFocus = useCallback(() => {
     setPendingFocus(null);
+  }, []);
+
+  const handleConsumeFlash = useCallback(() => {
+    setPendingFlash(null);
   }, []);
 
   const handleSelectImage = useCallback((pageId: string, imageId: string | null) => {
@@ -1336,6 +1547,7 @@ export default function App() {
           updatedAt: new Date().toISOString(),
         },
         pages: snapshot.pages,
+        toc: snapshot.toc,
       };
 
       docRevisionRef.current += 1;
@@ -1541,6 +1753,7 @@ export default function App() {
       }
       if (action === 'home') {
         cancelPendingAutosave();
+        flushViewState();
         docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
@@ -1550,6 +1763,10 @@ export default function App() {
         setActiveTableCell(null);
         setSelectedTable(null);
         setOverwriteModal(null);
+        setDeleteTocModal(null);
+        setEditorContextMenu(null);
+        setAddToTocPopup(null);
+        setPendingFlash(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -1567,7 +1784,7 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [cancelPendingAutosave, history, performOpenFile, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, flushViewState, history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
   const executePendingAction = useCallback(
@@ -1575,6 +1792,7 @@ export default function App() {
       setPendingAction(null);
       if (action === 'home') {
         cancelPendingAutosave();
+        flushViewState();
         docRevisionRef.current += 1;
         replaceAssetStore(new Map());
         setNotebook(null);
@@ -1584,6 +1802,10 @@ export default function App() {
         setActiveTableCell(null);
         setSelectedTable(null);
         setOverwriteModal(null);
+        setDeleteTocModal(null);
+        setEditorContextMenu(null);
+        setAddToTocPopup(null);
+        setPendingFlash(null);
         setFileHandle(null);
         fileHandleRef.current = null;
         setFileName(null);
@@ -1608,10 +1830,10 @@ export default function App() {
         void performOpenFile();
       }
     },
-    [cancelPendingAutosave, clearPageFlip, history, performOpenFile, refreshDrafts, replaceAssetStore],
+    [cancelPendingAutosave, clearPageFlip, flushViewState, history, performOpenFile, refreshDrafts, replaceAssetStore],
   );
 
-  const layoutMode: NotebookLayoutMode = notebook?.meta.pageSettings.layoutMode ?? 'single';
+  const layoutMode: NotebookLayoutMode = viewLayoutMode;
 
   const jumpToPage = useCallback(
     (index: number, focus = false, animate = true) => {
@@ -1637,7 +1859,7 @@ export default function App() {
   const handlePrevPage = useCallback(() => {
     const doc = notebookRef.current;
     if (!doc) return;
-    if (doc.meta.pageSettings.layoutMode === 'spread') {
+    if (viewLayoutModeRef.current === 'spread') {
       const spreadStart = Math.floor(currentPageIndexRef.current / 2) * 2;
       jumpToPage(Math.max(0, spreadStart - 2), true);
     } else {
@@ -1648,7 +1870,7 @@ export default function App() {
   const handleNextPage = useCallback(() => {
     const doc = notebookRef.current;
     if (!doc) return;
-    if (doc.meta.pageSettings.layoutMode === 'spread') {
+    if (viewLayoutModeRef.current === 'spread') {
       const spreadStart = Math.floor(currentPageIndexRef.current / 2) * 2;
       if (spreadStart + 2 < doc.pages.length) {
         jumpToPage(spreadStart + 2, true);
@@ -1721,6 +1943,52 @@ export default function App() {
     showToast(`Đã xóa trang ${deleteIdx + 1}.`);
   }, [captureSnapshot, history, scheduleAutosave, showToast]);
 
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('ntb-sidebar-open', sidebarOpen ? '1' : '0');
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, [sidebarOpen]);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarOpen((prev) => !prev);
+  }, []);
+
+  const handleDeleteBookmark = useCallback(
+    (pageId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1 || !current.pages[idx].bookmarked) return;
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        bookmarked: false,
+        bookmarkName: undefined,
+        bookmarkDescription: undefined,
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast(`Đã xóa dấu trang trang ${idx + 1}. Nhấn Ctrl+Z để hoàn tác.`);
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
   const handleToggleBookmark = useCallback(
     (pageId: string) => {
       const current = notebookRef.current;
@@ -1728,11 +1996,73 @@ export default function App() {
       const idx = current.pages.findIndex((p) => p.id === pageId);
       if (idx === -1) return;
 
+      const targetPage = current.pages[idx];
+      if (targetPage.bookmarked) {
+        handleDeleteBookmark(pageId);
+        return;
+      }
+
+      setBookmarkModal({
+        open: true,
+        mode: 'create',
+        pageId,
+        pageNumber: idx + 1,
+        initialName: '',
+        initialDescription: '',
+      });
+    },
+    [handleDeleteBookmark],
+  );
+
+  const handleOpenEditBookmark = useCallback((pageId: string) => {
+    const current = notebookRef.current;
+    if (!current) return;
+    const idx = current.pages.findIndex((p) => p.id === pageId);
+    if (idx === -1) return;
+    const targetPage = current.pages[idx];
+    setBookmarkModal({
+      open: true,
+      mode: 'edit',
+      pageId,
+      pageNumber: idx + 1,
+      initialName: targetPage.bookmarkName ?? '',
+      initialDescription: targetPage.bookmarkDescription ?? '',
+    });
+  }, []);
+
+  const handleSaveBookmark = useCallback(
+    (name: string, description: string) => {
+      const modal = bookmarkModal;
+      setBookmarkModal(null);
+      if (!modal) return;
+
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === modal.pageId);
+      if (idx === -1) return;
+
+      const prev = current.pages[idx];
+      const cleanName = name.trim().slice(0, 120) || undefined;
+      const cleanDesc = description.trim().slice(0, 400) || undefined;
+
+      if (
+        prev.bookmarked &&
+        (prev.bookmarkName ?? undefined) === cleanName &&
+        (prev.bookmarkDescription ?? undefined) === cleanDesc
+      ) {
+        return;
+      }
+
       const snap = captureSnapshot();
       if (snap) history.recordBeforeChange(snap);
 
       const nextPages = current.pages.slice();
-      nextPages[idx] = {...nextPages[idx], bookmarked: !nextPages[idx].bookmarked};
+      nextPages[idx] = {
+        ...prev,
+        bookmarked: true,
+        bookmarkName: cleanName,
+        bookmarkDescription: cleanDesc,
+      };
 
       const nextDoc: NotebookDocument = {
         ...current,
@@ -1746,8 +2076,375 @@ export default function App() {
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
     },
+    [bookmarkModal, captureSnapshot, history, scheduleAutosave],
+  );
+
+  const ensureBlockIdAtPos = useCallback(
+    (ed: Editor, pageId: string, blockPos: number): string | null => {
+      if (ed.isDestroyed) return null;
+      const node = ed.state.doc.nodeAt(blockPos);
+      if (!node || !node.isBlock) return null;
+      const existing = node.attrs?.blockId;
+      if (typeof existing === 'string' && existing) return existing;
+
+      const newId = createBlockId();
+      const tr = ed.state.tr
+        .setNodeMarkup(blockPos, undefined, {
+          ...node.attrs,
+          blockId: newId,
+        })
+        .setMeta('ntbBlockIdAssign', true);
+      ed.view.dispatch(tr);
+
+      // Update notebookRef page JSON immediately so TOC resolution finds it right away
+      const current = notebookRef.current;
+      if (current) {
+        const idx = current.pages.findIndex((p) => p.id === pageId);
+        if (idx !== -1) {
+          const nextPages = current.pages.slice();
+          nextPages[idx] = {...nextPages[idx], content: ed.getJSON()};
+          const nextDoc: NotebookDocument = {
+            ...current,
+            meta: {...current.meta, updatedAt: new Date().toISOString()},
+            pages: nextPages,
+          };
+          notebookRef.current = nextDoc;
+          allBlockIdsRef.current.add(newId);
+        }
+      }
+      return newId;
+    },
+    [],
+  );
+
+  const commitTocUpdate = useCallback(
+    (nextToc: TocItem[], recordUndo = true) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      if (recordUndo) {
+        const snap = captureSnapshot();
+        if (snap) history.recordBeforeChange(snap);
+      }
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        toc: nextToc,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
     [captureSnapshot, history, scheduleAutosave],
   );
+
+  const handleCreateTocItem = useCallback(
+    (
+      title: string,
+      parentId: string | null,
+      anchor?: {anchorBlockId?: string; anchorPageId?: string},
+      recordUndo = true,
+    ) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const cleanTitle = title.trim().slice(0, 160);
+      if (!cleanTitle) return;
+      const existingToc = current.toc ?? [];
+      const validParentId =
+        parentId && existingToc.some((i) => i.id === parentId) ? parentId : null;
+      const newItem: TocItem = {
+        id: createTocItemId(),
+        title: cleanTitle,
+        parentId: validParentId,
+        ...(anchor?.anchorBlockId ? {anchorBlockId: anchor.anchorBlockId} : {}),
+        ...(anchor?.anchorPageId ? {anchorPageId: anchor.anchorPageId} : {}),
+      };
+      saveLastTocParentId(current.meta.id, validParentId);
+      commitTocUpdate([...existingToc, newItem], recordUndo);
+    },
+    [commitTocUpdate],
+  );
+
+  const handleRenameTocItem = useCallback(
+    (id: string, rawTitle: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const cleanTitle = rawTitle.trim().slice(0, 160);
+      if (!cleanTitle) return;
+      const existingToc = current.toc ?? [];
+      const target = existingToc.find((i) => i.id === id);
+      if (!target || target.title === cleanTitle) return;
+      commitTocUpdate(
+        existingToc.map((i) => (i.id === id ? {...i, title: cleanTitle} : i)),
+      );
+    },
+    [commitTocUpdate],
+  );
+
+  const performDeleteTocBranch = useCallback(
+    (id: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const existingToc = current.toc ?? [];
+      const toRemove = collectSubtreeIds(existingToc, id);
+      if (toRemove.size === 0) return;
+      commitTocUpdate(existingToc.filter((i) => !toRemove.has(i.id)));
+      showToast(
+        toRemove.size > 1
+          ? `Đã xóa mục lục và ${toRemove.size - 1} mục con. Nhấn Ctrl+Z để hoàn tác.`
+          : 'Đã xóa mục lục. Nhấn Ctrl+Z để hoàn tác.',
+      );
+    },
+    [commitTocUpdate, showToast],
+  );
+
+  const handleDeleteTocItem = useCallback(
+    (id: string, title: string, descendantCount: number) => {
+      if (descendantCount > 0) {
+        setDeleteTocModal({id, title, descendantCount});
+        return;
+      }
+      performDeleteTocBranch(id);
+    },
+    [performDeleteTocBranch],
+  );
+
+  const handleMoveTocItem = useCallback(
+    (draggedId: string, targetId: string | null, position: 'before' | 'after' | 'inside') => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const existingToc = current.toc ?? [];
+      const nextToc = moveTocItemInArray(existingToc, draggedId, targetId, position);
+      if (nextToc === existingToc) return;
+      commitTocUpdate(nextToc);
+    },
+    [commitTocUpdate],
+  );
+
+  const handleAttachTocToCursor = useCallback(
+    (id: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      if (!activeEditor || activeEditor.isDestroyed) {
+        showToast('Hãy đặt con trỏ vào một dòng trong vở trước khi bấm "Gắn vào đây".');
+        return;
+      }
+      const targetPage = current.pages[currentPageIndexRef.current];
+      if (!targetPage) return;
+
+      const {$from} = activeEditor.state.selection;
+      if ($from.depth < 1) {
+        showToast('Hãy đặt con trỏ vào một đoạn văn hoặc khối nội dung.');
+        return;
+      }
+      const blockPos = $from.before(1);
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const blockId = ensureBlockIdAtPos(activeEditor, targetPage.id, blockPos);
+      if (!blockId) return;
+
+      const latest = notebookRef.current;
+      if (!latest) return;
+      const nextToc = (latest.toc ?? []).map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              anchorBlockId: blockId,
+              anchorPageId: undefined,
+              anchorPageNumber: currentPageIndexRef.current + 1,
+            }
+          : item,
+      );
+      commitTocUpdate(nextToc, false);
+      showToast(`Đã gắn vào dòng hiện tại (Trang ${currentPageIndexRef.current + 1}).`);
+    },
+    [activeEditor, captureSnapshot, commitTocUpdate, ensureBlockIdAtPos, history, showToast],
+  );
+
+  const handleAttachTocToPageNumber = useCallback(
+    (id: string, pageNumber: number) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const targetIdx = pageNumber - 1;
+      const targetPage = current.pages[targetIdx];
+      if (!targetPage) {
+        showToast(`Số trang phải nằm trong khoảng 1–${current.pages.length}.`);
+        return;
+      }
+      const nextToc = (current.toc ?? []).map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              anchorBlockId: undefined,
+              anchorPageId: targetPage.id,
+              anchorPageNumber: pageNumber,
+            }
+          : item,
+      );
+      commitTocUpdate(nextToc);
+      showToast(`Đã gắn mục vào Trang ${pageNumber}.`);
+    },
+    [commitTocUpdate, showToast],
+  );
+
+  const handleJumpToTocItem = useCallback(
+    (_item: TocItem, location: ResolvedTocLocation) => {
+      if (location.status === 'missing') {
+        showToast('Mục này bị mất vị trí (đoạn hoặc trang đã bị xóa).');
+        return;
+      }
+      if (location.pageIndex === null) return;
+      const current = notebookRef.current;
+      const targetPage = current?.pages[location.pageIndex];
+      if (!targetPage) return;
+
+      jumpToPage(location.pageIndex, false);
+      if (location.status === 'block' && location.blockId) {
+        flashNonceRef.current += 1;
+        setPendingFlash({
+          pageId: targetPage.id,
+          blockId: location.blockId,
+          nonce: flashNonceRef.current,
+        });
+      }
+    },
+    [jumpToPage, showToast],
+  );
+
+  const openAddToTocForEditor = useCallback(
+    (pageId: string, ed: Editor, clientCoords?: {x: number; y: number}) => {
+      if (ed.isDestroyed || !notebookRef.current) return;
+      const {from, to} = ed.state.selection;
+      const initialTitle = getNonRedactedTextForToc(ed);
+
+      let anchorRect = {left: 160, top: 200, bottom: 224};
+      if (clientCoords) {
+        anchorRect = {
+          left: clientCoords.x,
+          top: clientCoords.y,
+          bottom: clientCoords.y + 4,
+        };
+      } else {
+        try {
+          const coords = ed.view.coordsAtPos(from);
+          anchorRect = {
+            left: coords.left,
+            top: coords.top,
+            bottom: coords.bottom,
+          };
+        } catch {
+          // Keep safe fallback rect
+        }
+      }
+
+      setEditorContextMenu(null);
+      setAddToTocPopup({
+        open: true,
+        pageId,
+        editor: ed,
+        from,
+        to,
+        initialTitle,
+        anchorRect,
+      });
+    },
+    [],
+  );
+
+  const handleOpenEditorContextMenu = useCallback(
+    (pageId: string, ed: Editor, clientX: number, clientY: number) => {
+      const {from, to} = ed.state.selection;
+      setEditorContextMenu({pageId, editor: ed, x: clientX, y: clientY, from, to});
+    },
+    [],
+  );
+
+  const restorePopupSelection = useCallback((ed: Editor, from: number, to: number) => {
+    window.requestAnimationFrame(() => {
+      if (ed.isDestroyed) return;
+      const maxPos = Math.max(1, ed.state.doc.content.size - 1);
+      const safeFrom = Math.max(1, Math.min(maxPos, from));
+      const safeTo = Math.max(safeFrom, Math.min(maxPos, to));
+      try {
+        ed.chain().focus().setTextSelection({from: safeFrom, to: safeTo}).run();
+      } catch {
+        ed.commands.focus();
+      }
+    });
+  }, []);
+
+  const handleSaveAddToTocPopup = useCallback(
+    (title: string, parentId: string | null) => {
+      const popup = addToTocPopup;
+      setAddToTocPopup(null);
+      if (!popup) return;
+
+      const {editor: ed, pageId, from, to} = popup;
+      let anchorBlockId: string | undefined;
+      let recordedUndo = false;
+      if (!ed.isDestroyed) {
+        const snap = captureSnapshot();
+        if (snap) {
+          history.recordBeforeChange(snap);
+          recordedUndo = true;
+        }
+        const safePos = Math.max(1, Math.min(ed.state.doc.content.size - 1, from));
+        const $pos = ed.state.doc.resolve(safePos);
+        if ($pos.depth >= 1) {
+          const bid = ensureBlockIdAtPos(ed, pageId, $pos.before(1));
+          if (bid) anchorBlockId = bid;
+        }
+      }
+
+      handleCreateTocItem(
+        title,
+        parentId,
+        {
+          ...(anchorBlockId ? {anchorBlockId} : {anchorPageId: pageId}),
+        },
+        !recordedUndo,
+      );
+      if (!ed.isDestroyed) {
+        restorePopupSelection(ed, from, to);
+      }
+      showToast('Đã thêm vào mục lục.');
+    },
+    [
+      addToTocPopup,
+      captureSnapshot,
+      ensureBlockIdAtPos,
+      handleCreateTocItem,
+      history,
+      restorePopupSelection,
+      showToast,
+    ],
+  );
+
+  const handleCancelAddToTocPopup = useCallback(() => {
+    const popup = addToTocPopup;
+    setAddToTocPopup(null);
+    if (popup && !popup.editor.isDestroyed) {
+      restorePopupSelection(popup.editor, popup.from, popup.to);
+    }
+  }, [addToTocPopup, restorePopupSelection]);
+
+  // Close editor right-click menu when clicking elsewhere or scrolling
+  useEffect(() => {
+    if (!editorContextMenu) return;
+    const close = () => setEditorContextMenu(null);
+    const timer = window.setTimeout(() => {
+      window.addEventListener('mousedown', close);
+      window.addEventListener('scroll', close, true);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [editorContextMenu]);
 
   const handleStepFontSize = useCallback(
     (delta: 1 | -1) => {
@@ -1831,6 +2528,11 @@ export default function App() {
         showDeletePageModal ||
         showExportPdfModal ||
         showShortcutsModal ||
+        bookmarkModal?.open ||
+        deleteTocModal !== null ||
+        trashModal !== null ||
+        permanentDeleteModal !== null ||
+        addToTocPopup?.open ||
         mathModal.open ||
         pendingAction !== null ||
         overwriteModal !== null
@@ -1986,6 +2688,38 @@ export default function App() {
         return;
       }
 
+      if (
+        notebookRef.current &&
+        mod &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (event.key === '\\' || event.code === 'Backslash')
+      ) {
+        event.preventDefault();
+        handleToggleSidebar();
+        return;
+      }
+
+      // Ctrl+Shift+M adds current selection / line to tree TOC
+      if (
+        notebookRef.current &&
+        mod &&
+        event.shiftKey &&
+        !event.altKey &&
+        key === 'm' &&
+        !isInputFocused
+      ) {
+        if (!activeEditor || activeEditor.isDestroyed) {
+          showToast('Hãy đặt con trỏ vào một dòng trong vở trước khi thêm vào mục lục.');
+          return;
+        }
+        const currentPage = notebookRef.current.pages[currentPageIndexRef.current];
+        if (!currentPage) return;
+        event.preventDefault();
+        openAddToTocForEditor(currentPage.id, activeEditor);
+        return;
+      }
+
       if (notebookRef.current && mod && key === 'f') {
         event.preventDefault();
         setSearchOpen(true);
@@ -2076,12 +2810,19 @@ export default function App() {
     handleZoomIn,
     handleZoomOut,
     handleEnableFitToScreen,
+    handleToggleSidebar,
     jumpToPage,
     requestAction,
     showNewModal,
     showDeletePageModal,
     showExportPdfModal,
     showShortcutsModal,
+    bookmarkModal,
+    deleteTocModal,
+    trashModal,
+    permanentDeleteModal,
+    addToTocPopup,
+    openAddToTocForEditor,
     showToast,
     mathModal.open,
     pendingAction,
@@ -2098,6 +2839,8 @@ export default function App() {
         showDeletePageModal ||
         showExportPdfModal ||
         showShortcutsModal ||
+        trashModal !== null ||
+        permanentDeleteModal !== null ||
         mathModal.open ||
         pendingAction !== null ||
         overwriteModal !== null
@@ -2123,6 +2866,8 @@ export default function App() {
     showDeletePageModal,
     showExportPdfModal,
     showShortcutsModal,
+    trashModal,
+    permanentDeleteModal,
     mathModal.open,
     pendingAction,
     overwriteModal,
@@ -2206,17 +2951,139 @@ export default function App() {
     }));
   }, [updateMeta]);
 
-  const handleChangeLayoutMode = useCallback(
-    (mode: NotebookLayoutMode) => {
-      updateMeta((meta) => ({
-        ...meta,
-        pageSettings: {
-          ...meta.pageSettings,
-          layoutMode: mode,
-        },
-      }));
+  const handleChangeLayoutMode = useCallback((mode: NotebookLayoutMode) => {
+    setViewLayoutMode(mode);
+    viewLayoutModeRef.current = mode;
+    const doc = notebookRef.current;
+    if (!doc) return;
+    const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
+    saveNotebookViewState(doc.meta.id, {
+      pageIndex: clampedIdx,
+      pageId: doc.pages[clampedIdx]?.id,
+      cursorPos: lastKnownCursorPosRef.current,
+      layoutMode: mode,
+    });
+  }, []);
+
+  const handleRequestDeleteNotebook = useCallback((group: StoredNotebookDraftGroup) => {
+    const primary = group.active ?? group.backup;
+    if (!primary) return;
+    setTrashModal({
+      notebookId: group.notebookId,
+      notebookName: primary.document.meta.name,
+      isDirtyFromFile: Boolean(group.active?.isDirtyFromFile),
+      fileName: primary.fileName,
+    });
+  }, []);
+
+  const handleConfirmMoveToTrash = useCallback(async () => {
+    const target = trashModal;
+    if (!target) return;
+    setTrashModal(null);
+    try {
+      await moveNotebookToTrash(target.notebookId);
+      await refreshDrafts();
+      showToast(`Đã chuyển “${target.notebookName}” vào thùng rác`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Không thể chuyển vở vào thùng rác.');
+    }
+  }, [trashModal, refreshDrafts, showToast]);
+
+  const handleRestoreFromTrash = useCallback(
+    async (record: StoredTrashRecord) => {
+      try {
+        const restored = await restoreNotebookFromTrash(record.notebookId);
+        await refreshDrafts();
+        if (restored) {
+          showToast(`Đã khôi phục “${record.document.meta.name}”`);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Không thể khôi phục vở.');
+      }
     },
-    [updateMeta],
+    [refreshDrafts, showToast],
+  );
+
+  const handleRequestPermanentDelete = useCallback((record: StoredTrashRecord) => {
+    setPermanentDeleteModal({
+      notebookId: record.notebookId,
+      notebookName: record.document.meta.name,
+      storedHandle: null,
+      canRemoveDiskFile: false,
+      diskFileName: record.fileName ?? '',
+      isDeleting: false,
+      errorMessage: null,
+    });
+    void loadFileHandleForNotebook(record.notebookId).then((stored) => {
+      if (!stored) return;
+      const canRemove = supportsHandleRemove(stored.handle);
+      setPermanentDeleteModal((prev) => {
+        if (!prev || prev.notebookId !== record.notebookId) return prev;
+        return {
+          ...prev,
+          storedHandle: stored.handle,
+          canRemoveDiskFile: canRemove,
+          diskFileName: stored.handle.name || stored.fileName || prev.diskFileName,
+        };
+      });
+    });
+  }, []);
+
+  const handleConfirmPermanentDelete = useCallback(
+    async (alsoDeleteDiskFile: boolean) => {
+      const target = permanentDeleteModal;
+      if (!target || target.isDeleting) return;
+
+      setPermanentDeleteModal((prev) =>
+        prev ? {...prev, isDeleting: true, errorMessage: null} : prev,
+      );
+
+      if (alsoDeleteDiskFile && target.storedHandle) {
+        const removeRes = await verifyAndRemoveNotebookFile(
+          target.storedHandle,
+          target.notebookId,
+          target.diskFileName,
+        );
+        if (!removeRes.removed) {
+          setPermanentDeleteModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  isDeleting: false,
+                  errorMessage:
+                    removeRes.errorMessage ??
+                    'Không thể xóa tệp .ntb trên máy. Vở vẫn được giữ trong thùng rác.',
+                }
+              : prev,
+          );
+          return;
+        }
+      }
+
+      try {
+        await permanentlyDeleteFromTrash(target.notebookId);
+        clearNotebookViewState(target.notebookId);
+        setPermanentDeleteModal(null);
+        await refreshDrafts();
+        showToast(
+          alsoDeleteDiskFile
+            ? `Đã xóa vĩnh viễn “${target.notebookName}” và tệp trên máy`
+            : `Đã xóa vĩnh viễn “${target.notebookName}”`,
+        );
+      } catch (err) {
+        setPermanentDeleteModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                isDeleting: false,
+                errorMessage:
+                  err instanceof Error ? err.message : 'Không thể xóa vĩnh viễn vở.',
+              }
+            : prev,
+        );
+      }
+    },
+    [permanentDeleteModal, refreshDrafts, showToast],
   );
 
   const handleRenameNotebook = useCallback(
@@ -2230,7 +3097,12 @@ export default function App() {
 
   const searchMatches = useMemo(() => {
     if (!notebook || !searchOpen || !searchQuery) return [];
-    return findAllMatchesInNotebook(notebook.pages, searchQuery, searchSchema);
+    return findAllMatchesInNotebook(
+      notebook.pages,
+      searchQuery,
+      searchSchema,
+      notebook.toc,
+    );
   }, [notebook, searchOpen, searchQuery, searchSchema]);
 
   const safeSearchIndex =
@@ -2250,7 +3122,12 @@ export default function App() {
       setSearchQuery(next);
       setSearchActiveIndex(0);
       if (notebook && next) {
-        const matches = findAllMatchesInNotebook(notebook.pages, next, searchSchema);
+        const matches = findAllMatchesInNotebook(
+          notebook.pages,
+          next,
+          searchSchema,
+          notebook.toc,
+        );
         if (matches.length > 0) {
           jumpToPage(matches[0].pageIndex, false);
         }
@@ -2298,6 +3175,11 @@ export default function App() {
     }
     return [{page: notebook.pages[safeIdx], index: safeIdx, pos: 'single' as const}];
   }, [notebook, currentPageIndex, layoutMode]);
+
+  const visiblePageIndices = useMemo(
+    () => visibleEntries.map((item) => item.index),
+    [visibleEntries],
+  );
 
   const visibleRedactionIds = useMemo(
     () => collectRedactionIds(visibleEntries.map((item) => item.page)),
@@ -2438,6 +3320,7 @@ export default function App() {
       {!notebook ? (
         <StartScreen
           draftGroups={draftGroups}
+          trashRecords={trashRecords}
           isInstalled={isInstalled}
           isInstallable={isInstallable}
           hasUpdate={hasUpdate}
@@ -2449,6 +3332,9 @@ export default function App() {
           onOpenNewModal={() => setShowNewModal(true)}
           onOpenFile={() => void performOpenFile()}
           onResumeDraft={(draft) => void handleResumeDraft(draft)}
+          onRequestDeleteNotebook={handleRequestDeleteNotebook}
+          onRestoreFromTrash={(record) => void handleRestoreFromTrash(record)}
+          onRequestPermanentDelete={handleRequestPermanentDelete}
         />
       ) : (
         <div className="flex h-full flex-col bg-[var(--desk-bg)]">
@@ -2520,108 +3406,138 @@ export default function App() {
             onApplyUpdate={applyUpdate}
           />
 
-          <PageViewport
-            layoutMode={layoutMode}
-            hasTwoSheetsInSpread={layoutMode === 'spread'}
-            fitToScreen={fitToScreen}
-            zoom={effectiveZoom}
-            flipState={pageFlip.flipState}
-            onFitZoomChange={setFitZoom}
-            onWheelZoom={handleSetZoomPreset}
-          >
-            {visibleEntries.map((item) => (
-              <NotebookEditor
-                key={item.page.id}
-                page={item.page}
-                pageIndex={item.index}
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            <NotebookSidebar
+              open={sidebarOpen}
+              notebookId={notebook.meta.id}
+              notebookName={notebook.meta.name}
+              pages={notebook.pages}
+              tocItems={notebook.toc ?? []}
+              currentPageIndex={currentPageIndex}
+              visiblePageIndices={visiblePageIndices}
+              activeSearchMatch={activeSearchMatch}
+              onToggleOpen={handleToggleSidebar}
+              onJumpToPage={(idx) => jumpToPage(idx, true)}
+              onJumpToTocItem={handleJumpToTocItem}
+              onCreateTocItem={handleCreateTocItem}
+              onRenameTocItem={handleRenameTocItem}
+              onDeleteTocItem={handleDeleteTocItem}
+              onMoveTocItem={handleMoveTocItem}
+              onAttachTocToCursor={handleAttachTocToCursor}
+              onAttachTocToPageNumber={handleAttachTocToPageNumber}
+              onEditBookmark={handleOpenEditBookmark}
+              onDeleteBookmark={handleDeleteBookmark}
+            />
+
+            <div className="flex min-w-0 flex-1 flex-col">
+              <PageViewport
+                layoutMode={layoutMode}
+                hasTwoSheetsInSpread={layoutMode === 'spread'}
+                fitToScreen={fitToScreen}
+                zoom={effectiveZoom}
+                flipState={pageFlip.flipState}
+                onFitZoomChange={setFitZoom}
+                onWheelZoom={handleSetZoomPreset}
+              >
+                {visibleEntries.map((item) => (
+                  <NotebookEditor
+                    key={item.page.id}
+                    page={item.page}
+                    pageIndex={item.index}
+                    totalPages={notebook.pages.length}
+                    spreadPosition={item.pos}
+                    isActive={item.index === currentPageIndex}
+                    syncNonce={syncNonce}
+                    notebookName={notebook.meta.name}
+                    coverColor={notebook.meta.coverColor}
+                    showRedMargin={notebook.meta.pageSettings.showRedMargin}
+                    revealedIds={revealedIds}
+                    selectedImageId={
+                      selectedImage && selectedImage.pageId === item.page.id
+                        ? selectedImage.imageId
+                        : null
+                    }
+                    pendingFocus={pendingFocus}
+                    pendingFlash={pendingFlash}
+                    searchQuery={searchOpen ? searchQuery : ''}
+                    activeSearchMatch={activeSearchMatch}
+                    presetMarksRef={presetMarksRef}
+                    getExistingBlockIds={getExistingBlockIds}
+                    getAssetUrl={getAssetUrl}
+                    onSelectImage={handleSelectImage}
+                    onInsertImageFiles={(pageId, files, dropRatio) => {
+                      void handleInsertImageFiles(pageId, files, dropRatio);
+                    }}
+                    onUpdateImageGeometry={handleUpdateImageGeometry}
+                    onToggleImageLayer={handleToggleImageLayer}
+                    onDeleteImage={handleDeleteImage}
+                    onConsumeFocus={handleConsumeFocus}
+                    onConsumeFlash={handleConsumeFlash}
+                    onOpenEditorContextMenu={handleOpenEditorContextMenu}
+                    onActivate={handleActivatePage}
+                    onPageContentChange={handlePageContentChange}
+                    onPageOverflow={handlePageOverflow}
+                    onToggleBookmark={handleToggleBookmark}
+                    onToggleRedactionId={handleToggleRedactionId}
+                    onEditMath={handleEditMath}
+                    onRenameNotebook={handleRenameNotebook}
+                    onSelectionTick={handleSelectionTick}
+                    activeTableCell={
+                      activeTableCell && activeTableCell.pageId === item.page.id
+                        ? activeTableCell
+                        : null
+                    }
+                    selectedTable={
+                      selectedTable && selectedTable.pageId === item.page.id
+                        ? selectedTable
+                        : null
+                    }
+                    onFocusTableCell={handleFocusTableCell}
+                    onSelectTable={handleSelectTable}
+                    onUpdateTableGeometry={handleUpdateTableGeometry}
+                    onUpdateTableCellContent={handleUpdateTableCellContent}
+                    onInsertTableRow={(pageId, tableId, atIndex, tblH) =>
+                      handleInsertTableRow(pageId, tableId, atIndex, tblH, false)
+                    }
+                    onInsertTableCol={handleInsertTableCol}
+                    onDeleteTableRow={handleDeleteTableRow}
+                    onDeleteTableCol={handleDeleteTableCol}
+                    onDeleteTable={handleDeleteTable}
+                    onTabAppendTableRow={handleTabAppendTableRow}
+                    onToast={showToast}
+                  />
+                ))}
+
+                {layoutMode === 'spread' && visibleEntries.length === 1 && (
+                  <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[var(--paper-blank-bg)] text-center">
+                    <p className="text-sm text-[var(--text-secondary)]">Trang cuối của vở</p>
+                    <button
+                      type="button"
+                      onClick={handleAddPage}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+                    >
+                      <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      <span>Thêm trang tiếp theo</span>
+                    </button>
+                  </div>
+                )}
+              </PageViewport>
+
+              <PaginationBar
                 totalPages={notebook.pages.length}
-                spreadPosition={item.pos}
-                isActive={item.index === currentPageIndex}
-                syncNonce={syncNonce}
-                notebookName={notebook.meta.name}
-                coverColor={notebook.meta.coverColor}
-                showRedMargin={notebook.meta.pageSettings.showRedMargin}
-                revealedIds={revealedIds}
-                selectedImageId={
-                  selectedImage && selectedImage.pageId === item.page.id
-                    ? selectedImage.imageId
-                    : null
-                }
-                pendingFocus={pendingFocus}
-                searchQuery={searchOpen ? searchQuery : ''}
-                activeSearchMatch={activeSearchMatch}
-                presetMarksRef={presetMarksRef}
-                getAssetUrl={getAssetUrl}
-                onSelectImage={handleSelectImage}
-                onInsertImageFiles={(pageId, files, dropRatio) => {
-                  void handleInsertImageFiles(pageId, files, dropRatio);
+                currentPageIndex={currentPageIndex}
+                layoutMode={layoutMode}
+                onPrevPage={handlePrevPage}
+                onNextPage={handleNextPage}
+                onJumpToPage={(idx) => jumpToPage(idx, true)}
+                onRequestDeletePage={() => {
+                  if (notebook.pages.length > 1) {
+                    setShowDeletePageModal(true);
+                  }
                 }}
-                onUpdateImageGeometry={handleUpdateImageGeometry}
-                onToggleImageLayer={handleToggleImageLayer}
-                onDeleteImage={handleDeleteImage}
-                onConsumeFocus={handleConsumeFocus}
-                onActivate={handleActivatePage}
-                onPageContentChange={handlePageContentChange}
-                onPageOverflow={handlePageOverflow}
-                onToggleBookmark={handleToggleBookmark}
-                onToggleRedactionId={handleToggleRedactionId}
-                onEditMath={handleEditMath}
-                onRenameNotebook={handleRenameNotebook}
-                onSelectionTick={handleSelectionTick}
-                activeTableCell={
-                  activeTableCell && activeTableCell.pageId === item.page.id
-                    ? activeTableCell
-                    : null
-                }
-                selectedTable={
-                  selectedTable && selectedTable.pageId === item.page.id
-                    ? selectedTable
-                    : null
-                }
-                onFocusTableCell={handleFocusTableCell}
-                onSelectTable={handleSelectTable}
-                onUpdateTableGeometry={handleUpdateTableGeometry}
-                onUpdateTableCellContent={handleUpdateTableCellContent}
-                onInsertTableRow={(pageId, tableId, atIndex, tblH) =>
-                  handleInsertTableRow(pageId, tableId, atIndex, tblH, false)
-                }
-                onInsertTableCol={handleInsertTableCol}
-                onDeleteTableRow={handleDeleteTableRow}
-                onDeleteTableCol={handleDeleteTableCol}
-                onDeleteTable={handleDeleteTable}
-                onTabAppendTableRow={handleTabAppendTableRow}
-                onToast={showToast}
               />
-            ))}
-
-            {layoutMode === 'spread' && visibleEntries.length === 1 && (
-              <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[var(--paper-blank-bg)] text-center">
-                <p className="text-sm text-[var(--text-secondary)]">Trang cuối của vở</p>
-                <button
-                  type="button"
-                  onClick={handleAddPage}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-[var(--chrome-border)] bg-[var(--surface-card)] px-4 py-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
-                >
-                  <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  <span>Thêm trang tiếp theo</span>
-                </button>
-              </div>
-            )}
-          </PageViewport>
-
-          <PaginationBar
-            totalPages={notebook.pages.length}
-            currentPageIndex={currentPageIndex}
-            layoutMode={layoutMode}
-            onPrevPage={handlePrevPage}
-            onNextPage={handleNextPage}
-            onJumpToPage={(idx) => jumpToPage(idx, true)}
-            onRequestDeletePage={() => {
-              if (notebook.pages.length > 1) {
-                setShowDeletePageModal(true);
-              }
-            }}
-          />
+            </div>
+          </div>
 
           <SearchBar
             open={searchOpen}
@@ -2629,6 +3545,7 @@ export default function App() {
             matchCount={searchMatches.length}
             activeIndex={safeSearchIndex}
             focusNonce={searchFocusNonce}
+            activeMetaKind={activeSearchMatch?.metaKind}
             onQueryChange={handleSearchQueryChange}
             onPrev={handleSearchPrev}
             onNext={handleSearchNext}
@@ -2708,6 +3625,92 @@ export default function App() {
         open={showShortcutsModal}
         onClose={() => setShowShortcutsModal(false)}
       />
+
+      <BookmarkModal
+        open={Boolean(bookmarkModal?.open)}
+        mode={bookmarkModal?.mode ?? 'create'}
+        pageNumber={bookmarkModal?.pageNumber ?? 1}
+        initialName={bookmarkModal?.initialName ?? ''}
+        initialDescription={bookmarkModal?.initialDescription ?? ''}
+        onSave={handleSaveBookmark}
+        onCancel={() => setBookmarkModal(null)}
+      />
+
+      <DeleteTocModal
+        open={deleteTocModal !== null}
+        itemTitle={deleteTocModal?.title ?? ''}
+        descendantCount={deleteTocModal?.descendantCount ?? 0}
+        onConfirm={() => {
+          const target = deleteTocModal;
+          setDeleteTocModal(null);
+          if (target) performDeleteTocBranch(target.id);
+        }}
+        onCancel={() => setDeleteTocModal(null)}
+      />
+
+      <TrashNotebookModal
+        open={trashModal !== null}
+        notebookName={trashModal?.notebookName ?? ''}
+        isDirtyFromFile={Boolean(trashModal?.isDirtyFromFile)}
+        fileName={trashModal?.fileName ?? null}
+        onConfirm={() => void handleConfirmMoveToTrash()}
+        onCancel={() => setTrashModal(null)}
+      />
+
+      <PermanentDeleteModal
+        open={permanentDeleteModal !== null}
+        notebookName={permanentDeleteModal?.notebookName ?? ''}
+        canRemoveDiskFile={Boolean(permanentDeleteModal?.canRemoveDiskFile)}
+        diskFileName={permanentDeleteModal?.diskFileName ?? ''}
+        isDeleting={Boolean(permanentDeleteModal?.isDeleting)}
+        errorMessage={permanentDeleteModal?.errorMessage ?? null}
+        onConfirm={(alsoDeleteDiskFile) => void handleConfirmPermanentDelete(alsoDeleteDiskFile)}
+        onCancel={() => {
+          if (!permanentDeleteModal?.isDeleting) setPermanentDeleteModal(null);
+        }}
+      />
+
+      {editorContextMenu && (
+        <div
+          className="fixed z-50 min-w-[205px] rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1 shadow-xl"
+          style={{
+            left: `${Math.min(editorContextMenu.x, window.innerWidth - 220)}px`,
+            top: `${Math.min(editorContextMenu.y, window.innerHeight - 60)}px`,
+          }}
+          role="menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const menu = editorContextMenu;
+              setEditorContextMenu(null);
+              openAddToTocForEditor(menu.pageId, menu.editor, {x: menu.x, y: menu.y});
+            }}
+            className="flex w-full items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+          >
+            <span className="inline-flex items-center gap-2">
+              <FolderTree className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.9} />
+              Thêm vào mục lục
+            </span>
+            <kbd className="text-[10px] text-[var(--text-muted)]">Ctrl+Shift+M</kbd>
+          </button>
+        </div>
+      )}
+
+      {notebook && (
+        <AddToTocPopup
+          open={Boolean(addToTocPopup?.open)}
+          anchorRect={addToTocPopup?.anchorRect ?? {left: 160, top: 200, bottom: 224}}
+          notebookName={notebook.meta.name}
+          tocItems={notebook.toc ?? []}
+          initialTitle={addToTocPopup?.initialTitle ?? ''}
+          initialParentId={getLastTocParentId(notebook.meta.id)}
+          onSave={handleSaveAddToTocPopup}
+          onCancel={handleCancelAddToTocPopup}
+        />
+      )}
 
       <MathEditorModal
         open={mathModal.open}

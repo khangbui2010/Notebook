@@ -1,12 +1,18 @@
-import {FolderOpen, History, Plus, RotateCcw} from 'lucide-react';
+import {FolderOpen, History, Plus, RotateCcw, Trash2} from 'lucide-react';
 import React from 'react';
-import type {StoredDraftRecord, StoredNotebookDraftGroup} from '../../types/notebook';
+import {
+  TRASH_RETENTION_DAYS,
+  type StoredDraftRecord,
+  type StoredNotebookDraftGroup,
+  type StoredTrashRecord,
+} from '../../types/notebook';
 import {NotebookCover} from '../common/NotebookCover';
 import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
 
 interface StartScreenProps {
   draftGroups: StoredNotebookDraftGroup[];
+  trashRecords: StoredTrashRecord[];
   isInstalled: boolean;
   isInstallable: boolean;
   hasUpdate: boolean;
@@ -16,6 +22,9 @@ interface StartScreenProps {
   onOpenNewModal: () => void;
   onOpenFile: () => void;
   onResumeDraft: (draft: StoredDraftRecord) => void;
+  onRequestDeleteNotebook: (group: StoredNotebookDraftGroup) => void;
+  onRestoreFromTrash: (record: StoredTrashRecord) => void;
+  onRequestPermanentDelete: (record: StoredTrashRecord) => void;
 }
 
 function formatSavedTime(iso: string): string {
@@ -36,8 +45,16 @@ function formatSavedTime(iso: string): string {
   }
 }
 
+function getRemainingTrashDays(deletedAtIso: string): number {
+  const deletedMs = Date.parse(deletedAtIso);
+  if (!Number.isFinite(deletedMs)) return TRASH_RETENTION_DAYS;
+  const remainingMs = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000 - (Date.now() - deletedMs);
+  return Math.max(1, Math.ceil(remainingMs / (24 * 60 * 60 * 1000)));
+}
+
 export const StartScreen: React.FC<StartScreenProps> = ({
   draftGroups,
+  trashRecords,
   isInstalled,
   isInstallable,
   hasUpdate,
@@ -47,6 +64,9 @@ export const StartScreen: React.FC<StartScreenProps> = ({
   onOpenNewModal,
   onOpenFile,
   onResumeDraft,
+  onRequestDeleteNotebook,
+  onRestoreFromTrash,
+  onRequestPermanentDelete,
 }) => {
   return (
     <div className="flex min-h-full flex-col bg-[var(--desk-bg)] text-[var(--text-primary)]">
@@ -211,6 +231,88 @@ export const StartScreen: React.FC<StartScreenProps> = ({
                               <span>Tiếp tục viết</span>
                             </>
                           )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRequestDeleteNotebook(group)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-red-500/10 hover:text-[#b91c1c] dark:hover:text-red-300"
+                          title={`Chuyển "${primary.document.meta.name}" vào thùng rác`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                          <span>Xóa</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* In-app 30-day Trash section */}
+        {trashRecords.length > 0 && (
+          <section className="mt-10 border-t border-[var(--chrome-border)] pt-7">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-medium text-[var(--text-secondary)]">
+                <Trash2 className="h-4 w-4" strokeWidth={1.8} />
+                <span>Thùng rác ({trashRecords.length})</span>
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Tự xóa hẳn khỏi ứng dụng sau {TRASH_RETENTION_DAYS} ngày (không xóa tệp .ntb trên máy).
+              </p>
+            </div>
+
+            <div className="mt-4 divide-y divide-[var(--chrome-border)] border-y border-[var(--chrome-border)]">
+              {trashRecords.map((rec) => {
+                const daysLeft = getRemainingTrashDays(rec.deletedAt);
+                return (
+                  <div key={rec.notebookId} className="py-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex min-w-0 items-center gap-4">
+                        <span
+                          className="h-9 w-7 shrink-0 rounded-r-[4px] rounded-l-[2px] border border-black/15 opacity-60"
+                          style={{backgroundColor: rec.document.meta.coverColor}}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium text-[var(--text-primary)]">
+                            {rec.document.meta.name}
+                          </p>
+                          <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--text-secondary)] tabular-nums">
+                            <span>{rec.document.pages.length} trang</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Xóa lúc {formatSavedTime(rec.deletedAt)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>Còn {daysLeft} ngày</span>
+                            {rec.isDirtyFromFile && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-700 dark:text-amber-300">
+                                  Chưa lưu vào tệp
+                                </span>
+                              </>
+                            )}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onRestoreFromTrash(rec)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--chrome-border)] bg-[var(--chrome-bg)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)]"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
+                          <span>Khôi phục</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRequestPermanentDelete(rec)}
+                          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium text-[#b91c1c] transition-colors hover:bg-red-500/10 dark:text-red-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                          <span>Xóa vĩnh viễn</span>
                         </button>
                       </div>
                     </div>

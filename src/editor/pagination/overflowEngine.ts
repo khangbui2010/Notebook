@@ -10,6 +10,7 @@ import {
 } from '../../types/notebook';
 import {LineScale} from '../extensions/lineScale';
 import {renderLatexIntoElement} from '../extensions/math';
+import {dedupeBlockIdsAcrossChunks} from '../../utils/tocTree';
 
 function hydrateMeasureMath(root: HTMLElement, lineSpacing: number): void {
   const inlineEls = root.querySelectorAll<HTMLElement>('.ntb-math-inline');
@@ -293,7 +294,7 @@ export function splitDocIntoA5Pages(
     host.cleanup();
   }
 
-  return result.length > 0 ? result : [createEmptyContent()];
+  return result.length > 0 ? dedupeBlockIdsAcrossChunks(result) : [createEmptyContent()];
 }
 
 /**

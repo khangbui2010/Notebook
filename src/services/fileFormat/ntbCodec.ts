@@ -17,7 +17,9 @@ import {
   createTableCellId,
   createTableId,
   DEFAULT_PAGE_SETTINGS,
+  migratePageTitlesToToc,
   NTB_FORMAT_VERSION,
+  sanitizeTocItems,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
   TABLE_SIDE_PAD_PX,
@@ -31,6 +33,7 @@ import {
   type NotebookPageTable,
   type NotebookPageTableCell,
   type StoredAssetBlob,
+  type TocItem,
 } from '../../types/notebook';
 
 const MANIFEST_ENTRY = 'manifest.json';
@@ -81,6 +84,7 @@ const ALLOWED_IMAGE_MIMES = new Set<AllowedImageMime>([
 
 interface ManifestFileShape extends NotebookMeta {
   pages?: NotebookPageIndexEntry[];
+  toc?: TocItem[];
 }
 
 export interface UnpackedNotebookResult {
@@ -116,6 +120,15 @@ function sanitizeColor(raw: unknown): string | null {
     return trimmed;
   }
   return null;
+}
+
+function sanitizeMetaText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, maxLen);
+  return cleaned || undefined;
 }
 
 function sanitizeFontFamily(raw: unknown): string | null {
@@ -234,13 +247,23 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
           : '';
         const latex = rawLatex.replace(/\0/g, '').slice(0, MAX_LATEX_LENGTH).trim();
         if (!latex) return null;
-        return {type: 'mathBlock', attrs: {latex}};
+        const rawBlockId = isRecord(node.attrs) ? node.attrs.blockId : null;
+        const attrs: Record<string, unknown> = {latex};
+        if (typeof rawBlockId === 'string' && SAFE_ID_RE.test(rawBlockId)) {
+          attrs.blockId = rawBlockId;
+        }
+        return {type: 'mathBlock', attrs};
       }
       case 'codeBlock': {
         const rawLang = isRecord(node.attrs) && typeof node.attrs.language === 'string'
           ? node.attrs.language.toLowerCase()
           : 'plaintext';
         const language = ALLOWED_CODE_LANGUAGES.has(rawLang) ? rawLang : 'plaintext';
+        const rawBlockId = isRecord(node.attrs) ? node.attrs.blockId : null;
+        const attrs: Record<string, unknown> = {language};
+        if (typeof rawBlockId === 'string' && SAFE_ID_RE.test(rawBlockId)) {
+          attrs.blockId = rawBlockId;
+        }
         const children: JSONContent[] = [];
         if (Array.isArray(node.content)) {
           for (const child of node.content) {
@@ -254,7 +277,7 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
             children.push({type: 'text', text: safeText});
           }
         }
-        const block: JSONContent = {type: 'codeBlock', attrs: {language}};
+        const block: JSONContent = {type: 'codeBlock', attrs};
         if (children.length > 0) block.content = children;
         return block;
       }
@@ -264,6 +287,11 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
           typeof rawIndent === 'number' && Number.isFinite(rawIndent)
             ? Math.max(0, Math.min(8, Math.floor(rawIndent)))
             : 0;
+        const rawBlockId = isRecord(node.attrs) ? node.attrs.blockId : null;
+        const blockId =
+          typeof rawBlockId === 'string' && SAFE_ID_RE.test(rawBlockId)
+            ? rawBlockId
+            : null;
         const children: JSONContent[] = [];
         if (Array.isArray(node.content)) {
           for (const child of node.content) {
@@ -279,7 +307,10 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
           }
         }
         const result: JSONContent = {type: 'paragraph'};
-        if (indent > 0) result.attrs = {indent};
+        const attrs: Record<string, unknown> = {};
+        if (indent > 0) attrs.indent = indent;
+        if (blockId) attrs.blockId = blockId;
+        if (Object.keys(attrs).length > 0) result.attrs = attrs;
         if (children.length > 0) result.content = children;
         return result;
       }
@@ -554,11 +585,22 @@ export async function packNotebookToNtb(
     if (activeTables.length > 0) payload.tables = activeTables;
     zip.file(file, JSON.stringify(payload));
 
-    return {
+    const bookmarked = Boolean(page.bookmarked);
+    const title = sanitizeMetaText(page.title, 120);
+    const bookmarkName = bookmarked ? sanitizeMetaText(page.bookmarkName, 120) : undefined;
+    const bookmarkDescription = bookmarked
+      ? sanitizeMetaText(page.bookmarkDescription, 400)
+      : undefined;
+
+    const entry: NotebookPageIndexEntry = {
       id: safeId,
       file,
-      bookmarked: Boolean(page.bookmarked),
+      bookmarked,
     };
+    if (title) entry.title = title;
+    if (bookmarkName) entry.bookmarkName = bookmarkName;
+    if (bookmarkDescription) entry.bookmarkDescription = bookmarkDescription;
+    return entry;
   });
 
   const manifest: ManifestFileShape = {
@@ -573,6 +615,7 @@ export async function packNotebookToNtb(
     },
     assets: manifestAssets,
     pages: pagesIndex,
+    toc: sanitizeTocItems(doc.toc ?? []),
   };
 
   zip.file(MANIFEST_ENTRY, JSON.stringify(manifest, null, 2));
@@ -817,19 +860,38 @@ export async function unpackNotebookFromNtb(
         : [];
       const pageTables = isRecord(parsedPage) ? sanitizePageTables(parsedPage.tables) : [];
 
+      const bookmarked = Boolean(rawEntry.bookmarked);
+      const title = sanitizeMetaText(rawEntry.title, 120);
+      const bookmarkName = bookmarked
+        ? sanitizeMetaText(rawEntry.bookmarkName, 120)
+        : undefined;
+      const bookmarkDescription = bookmarked
+        ? sanitizeMetaText(rawEntry.bookmarkDescription, 400)
+        : undefined;
+
       pages.push({
         id: pageId,
-        bookmarked: Boolean(rawEntry.bookmarked),
+        bookmarked,
+        ...(title ? {title} : {}),
+        ...(bookmarkName ? {bookmarkName} : {}),
+        ...(bookmarkDescription ? {bookmarkDescription} : {}),
         content: sanitizeNotebookContent(parsedPage),
         images: pageImages,
         tables: pageTables,
       });
     }
 
+    const finalPages = pages.length > 0 ? pages : [createBlankPage()];
+    const hasExplicitToc = Array.isArray(rawMeta.toc);
+    const toc = hasExplicitToc
+      ? sanitizeTocItems(rawMeta.toc)
+      : migratePageTitlesToToc(finalPages);
+
     return {
       document: {
         meta,
-        pages: pages.length > 0 ? pages : [createBlankPage()],
+        pages: finalPages,
+        toc,
       },
       assets: assetMap,
     };
@@ -875,4 +937,25 @@ export function sanitizeNtbFileName(name: string): string {
     .replace(/\s+/g, ' ')
     .replace(/\.ntb$/i, '');
   return `${cleaned || 'vo-ghi-chep'}.ntb`;
+}
+
+/**
+ * Lightweight manifest-only check that reads `meta.id` from a `.ntb` file
+ * without decompressing pages or binary image assets.
+ */
+export async function readNotebookIdFromNtbFile(file: Blob): Promise<string | null> {
+  try {
+    const zip = await JSZip.loadAsync(file);
+    const manifestEntry = zip.file(MANIFEST_ENTRY);
+    if (!manifestEntry || manifestEntry.dir) return null;
+    const budget = {remainingBytes: MAX_JSON_ENTRY_BYTES};
+    const text = await readEntryTextWithLimit(manifestEntry, MAX_JSON_ENTRY_BYTES, budget);
+    const parsed = safeJsonParse(text);
+    if (!isRecord(parsed) || typeof parsed.id !== 'string' || !parsed.id.trim()) {
+      return null;
+    }
+    return parsed.id.trim();
+  } catch {
+    return null;
+  }
 }

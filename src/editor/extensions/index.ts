@@ -3,6 +3,7 @@ import Highlight from '@tiptap/extension-highlight';
 import Placeholder from '@tiptap/extension-placeholder';
 import {Color, FontFamily, FontSize, TextStyle} from '@tiptap/extension-text-style';
 import StarterKit from '@tiptap/starter-kit';
+import {BlockId} from './blockId';
 import {NotebookCodeBlock} from './codeBlock';
 import {DarkInk} from './darkInk';
 import {Indent} from './indent';
@@ -15,7 +16,9 @@ import {SearchHighlight} from './searchHighlight';
 /**
  * Central TipTap extension registry.
  */
-export function createNotebookExtensions(): Extensions {
+export function createNotebookExtensions(options?: {
+  getExistingBlockIds?: () => Set<string>;
+}): Extensions {
   return [
     StarterKit.configure({
       // Disabled here because Undo/Redo is managed across all pages by useNotebookHistory
@@ -42,6 +45,9 @@ export function createNotebookExtensions(): Extensions {
     }),
     Placeholder.configure({
       placeholder: 'Bắt đầu ghi chép tại đây...',
+    }),
+    BlockId.configure({
+      getExistingBlockIds: options?.getExistingBlockIds,
     }),
     Indent,
     Redaction,

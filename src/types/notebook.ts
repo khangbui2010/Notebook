@@ -74,7 +74,10 @@ export interface NotebookPageImage {
 export interface NotebookPageIndexEntry {
   id: string;
   file: string; // e.g. "pages/page-abc123.json"
+  title?: string;
   bookmarked?: boolean;
+  bookmarkName?: string;
+  bookmarkDescription?: string;
 }
 
 export interface NotebookPageTableCell {
@@ -97,6 +100,9 @@ export interface NotebookPageTable {
 export interface NotebookPage {
   id: string;
   bookmarked: boolean;
+  title?: string;
+  bookmarkName?: string;
+  bookmarkDescription?: string;
   content: JSONContent;
   images?: NotebookPageImage[];
   tables?: NotebookPageTable[];
@@ -113,9 +119,19 @@ export interface NotebookMeta {
   assets?: NotebookAssetEntry[];
 }
 
+export interface TocItem {
+  id: string;
+  title: string;
+  parentId: string | null;
+  anchorBlockId?: string;
+  anchorPageId?: string;
+  anchorPageNumber?: number;
+}
+
 export interface NotebookDocument {
   meta: NotebookMeta;
   pages: NotebookPage[];
+  toc?: TocItem[];
 }
 
 export type DraftKind = 'active' | 'backup';
@@ -134,6 +150,27 @@ export interface StoredNotebookDraftGroup {
   notebookId: string;
   active: StoredDraftRecord | null;
   backup: StoredDraftRecord | null;
+}
+
+export const TRASH_RETENTION_DAYS = 30;
+
+export interface StoredTrashRecord {
+  notebookId: string;
+  document: NotebookDocument;
+  backupDocument: NotebookDocument | null;
+  backupSavedAt: string | null;
+  fileName: string | null;
+  isDirtyFromFile: boolean;
+  savedAt: string;
+  deletedAt: string;
+}
+
+export interface NotebookViewState {
+  pageIndex: number;
+  pageId?: string;
+  cursorPos: number;
+  layoutMode: NotebookLayoutMode;
+  updatedAt: string;
 }
 
 export const DEFAULT_PAGE_SETTINGS: NotebookPageSettings = {
@@ -159,6 +196,20 @@ export function createImageInstanceId(): string {
     return `img-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
   }
   return `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createTocItemId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `toc-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `toc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function createBlockId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `blk-${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  return `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 export function createEmptyContent(): JSONContent {
@@ -291,6 +342,7 @@ export function createNewNotebook(name: string, coverColor: string): NotebookDoc
       assets: [],
     },
     pages: [createBlankPage()],
+    toc: [],
   };
 }
 
@@ -379,8 +431,102 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
   return {id, x, y, colWidths, rows};
 }
 
+function cleanTocText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function sanitizeTocItems(raw: unknown): TocItem[] {
+  if (!Array.isArray(raw)) return [];
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const seenIds = new Set<string>();
+  const items: TocItem[] = [];
+
+  for (const entry of raw) {
+    if (items.length >= 1000) break;
+    if (typeof entry !== 'object' || entry === null) continue;
+    const obj = entry as Record<string, unknown>;
+    const rawId = typeof obj.id === 'string' && safeIdRe.test(obj.id) ? obj.id : createTocItemId();
+    let id = rawId;
+    while (seenIds.has(id)) {
+      id = createTocItemId();
+    }
+    seenIds.add(id);
+
+    const title = cleanTocText(obj.title, 160) || 'Mục chưa đặt tên';
+    const parentId =
+      typeof obj.parentId === 'string' && safeIdRe.test(obj.parentId) && obj.parentId !== id
+        ? obj.parentId
+        : null;
+    const anchorBlockId =
+      typeof obj.anchorBlockId === 'string' && safeIdRe.test(obj.anchorBlockId)
+        ? obj.anchorBlockId
+        : undefined;
+    const anchorPageId =
+      typeof obj.anchorPageId === 'string' && safeIdRe.test(obj.anchorPageId)
+        ? obj.anchorPageId
+        : undefined;
+    const anchorPageNumber =
+      typeof obj.anchorPageNumber === 'number' &&
+      Number.isInteger(obj.anchorPageNumber) &&
+      obj.anchorPageNumber >= 1
+        ? obj.anchorPageNumber
+        : undefined;
+
+    items.push({
+      id,
+      title,
+      parentId,
+      ...(anchorBlockId ? {anchorBlockId} : {}),
+      ...(anchorPageId ? {anchorPageId} : {}),
+      ...(anchorPageNumber ? {anchorPageNumber} : {}),
+    });
+  }
+
+  // Repair dangling parentIds and break any potential cycles safely
+  const byId = new Map(items.map((item) => [item.id, item]));
+  for (const item of items) {
+    if (item.parentId && !byId.has(item.parentId)) {
+      item.parentId = null;
+      continue;
+    }
+    const visited = new Set<string>([item.id]);
+    let curr = item.parentId;
+    while (curr) {
+      if (visited.has(curr)) {
+        item.parentId = null;
+        break;
+      }
+      visited.add(curr);
+      curr = byId.get(curr)?.parentId ?? null;
+    }
+  }
+
+  return items;
+}
+
+export function migratePageTitlesToToc(pages: NotebookPage[]): TocItem[] {
+  const migrated: TocItem[] = [];
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i];
+    const cleanTitle = cleanTocText(page.title, 160);
+    if (!cleanTitle) continue;
+    migrated.push({
+      id: createTocItemId(),
+      title: cleanTitle,
+      parentId: null,
+      anchorPageId: page.id,
+      anchorPageNumber: i + 1,
+    });
+  }
+  return migrated;
+}
+
 /**
- * Ensures older v1/v2 drafts (without `images` or `assets`) loaded from IndexedDB
+ * Ensures older v1/v2 drafts (without `images`, `assets`, or `toc`) loaded from IndexedDB
  * seamlessly upgrade into the current multi-page structure.
  */
 export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | null {
@@ -441,9 +587,23 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
               .map(sanitizeDraftTable)
               .filter((item): item is NotebookPageTable => item !== null)
           : [];
+        const cleanOptText = (raw: unknown, maxLen: number): string | undefined => {
+          if (typeof raw !== 'string') return undefined;
+          const cleaned = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+          return cleaned || undefined;
+        };
+        const bookmarked = Boolean(p.bookmarked);
+        const title = cleanOptText(p.title, 120);
+        const bookmarkName = bookmarked ? cleanOptText(p.bookmarkName, 120) : undefined;
+        const bookmarkDescription = bookmarked
+          ? cleanOptText(p.bookmarkDescription, 400)
+          : undefined;
         return {
           id: typeof p.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(p.id) ? p.id : createPageId(),
-          bookmarked: Boolean(p.bookmarked),
+          bookmarked,
+          ...(title ? {title} : {}),
+          ...(bookmarkName ? {bookmarkName} : {}),
+          ...(bookmarkDescription ? {bookmarkDescription} : {}),
           content:
             typeof p.content === 'object' && p.content !== null && (p.content as JSONContent).type === 'doc'
               ? (p.content as JSONContent)
@@ -453,7 +613,11 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
         };
       });
     if (pages.length > 0) {
-      return {meta: normalizedMeta, pages};
+      const hasExplicitToc = Array.isArray(obj.toc);
+      const toc = hasExplicitToc
+        ? sanitizeTocItems(obj.toc)
+        : migratePageTitlesToToc(pages);
+      return {meta: normalizedMeta, pages, toc};
     }
   }
 
@@ -465,5 +629,6 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
   return {
     meta: normalizedMeta,
     pages: [{id: createPageId(), bookmarked: false, content: legacyContent, images: []}],
+    toc: [],
   };
 }

@@ -66,7 +66,10 @@ export function createSearchHighlightMeta(
   currentPageId: string,
 ): SearchHighlightState {
   const isOnThisPage =
-    activeMatch && activeMatch.pageId === currentPageId && !activeMatch.tableId;
+    activeMatch &&
+    activeMatch.pageId === currentPageId &&
+    !activeMatch.tableId &&
+    !activeMatch.metaKind;
   return {
     query,
     activeFrom: isOnThisPage ? activeMatch.from : null,

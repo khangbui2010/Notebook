@@ -47,6 +47,12 @@ export interface PendingFocusTarget {
   position: 'start' | 'end' | number;
 }
 
+export interface PendingFlashTarget {
+  pageId: string;
+  blockId: string;
+  nonce: number;
+}
+
 interface NotebookEditorProps {
   page: NotebookPage;
   pageIndex: number;
@@ -60,9 +66,11 @@ interface NotebookEditorProps {
   revealedIds: Set<string>;
   selectedImageId: string | null;
   pendingFocus: PendingFocusTarget | null;
+  pendingFlash: PendingFlashTarget | null;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
   presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
+  getExistingBlockIds: () => Set<string>;
   getAssetUrl: (assetId: string) => string | null;
   onSelectImage: (pageId: string, imageId: string | null) => void;
   onInsertImageFiles: (
@@ -78,6 +86,13 @@ interface NotebookEditorProps {
   onToggleImageLayer: (pageId: string, imageId: string) => void;
   onDeleteImage: (pageId: string, imageId: string) => void;
   onConsumeFocus: () => void;
+  onConsumeFlash: () => void;
+  onOpenEditorContextMenu: (
+    pageId: string,
+    editor: Editor,
+    clientX: number,
+    clientY: number,
+  ) => void;
   onActivate: (pageIndex: number, editor: Editor) => void;
   onPageContentChange: (
     pageId: string,
@@ -305,9 +320,11 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   revealedIds,
   selectedImageId,
   pendingFocus,
+  pendingFlash,
   searchQuery,
   activeSearchMatch,
   presetMarksRef,
+  getExistingBlockIds,
   getAssetUrl,
   onSelectImage,
   onInsertImageFiles,
@@ -315,6 +332,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onToggleImageLayer,
   onDeleteImage,
   onConsumeFocus,
+  onConsumeFlash,
+  onOpenEditorContextMenu,
   onActivate,
   onPageContentChange,
   onPageOverflow,
@@ -403,7 +422,15 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   };
 
   const cover = getCoverOption(coverColor);
-  const extensions = useMemo(() => createNotebookExtensions(), []);
+  const getExistingBlockIdsRef = useRef(getExistingBlockIds);
+  getExistingBlockIdsRef.current = getExistingBlockIds;
+  const extensions = useMemo(
+    () =>
+      createNotebookExtensions({
+        getExistingBlockIds: () => getExistingBlockIdsRef.current(),
+      }),
+    [],
+  );
 
   useEffect(() => {
     setTitleDraft(notebookName);
@@ -590,6 +617,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onUpdate: ({editor: ed, transaction}) => {
       const provMeta = transaction.getMeta(PROVISIONAL_BLANK_LINES_META);
       if (provMeta === 'insert' || provMeta === 'revert') {
+        return;
+      }
+      if (transaction.getMeta('ntbBlockIdAssign')) {
         return;
       }
 
@@ -824,6 +854,34 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     const tr = editor.state.tr.setMeta(searchHighlightPluginKey, meta);
     editor.view.dispatch(tr);
   }, [editor, searchQuery, activeSearchMatch, page.id, syncNonce]);
+
+  useEffect(() => {
+    if (!editor || !pendingFlash || pendingFlash.pageId !== page.id) return;
+    const targetBlockId = pendingFlash.blockId;
+    onConsumeFlash();
+
+    let cleanupTimer: number | null = null;
+    const raf = window.requestAnimationFrame(() => {
+      if (editor.isDestroyed) return;
+      const dom = editor.view.dom as HTMLElement;
+      const el = dom.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(targetBlockId)}"]`,
+      );
+      if (!el) return;
+      el.scrollIntoView({block: 'center', behavior: 'smooth'});
+      el.classList.remove('ntb-toc-flash');
+      void el.offsetWidth; // Force reflow so repeated jumps re-trigger the pulse
+      el.classList.add('ntb-toc-flash');
+      cleanupTimer = window.setTimeout(() => {
+        el.classList.remove('ntb-toc-flash');
+      }, 1600);
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (cleanupTimer !== null) window.clearTimeout(cleanupTimer);
+    };
+  }, [editor, pendingFlash, page.id, onConsumeFlash]);
 
   const redactionRevealCss = useMemo(() => {
     if (revealedIds.size === 0) return '';
@@ -1291,6 +1349,14 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         className="notebook-lined-area shrink-0"
         onMouseDown={handlePointerDown}
         onClick={handleEditorClick}
+        onContextMenu={(e) => {
+          if (!editor || editor.isDestroyed) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('.ntb-table-wrap, button, input, select, textarea')) return;
+          e.preventDefault();
+          onActivate(pageIndex, editor);
+          onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY);
+        }}
       >
         <EditorContent editor={editor} />
       </div>
