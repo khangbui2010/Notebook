@@ -68,6 +68,8 @@ export function createCodeThemeExtension(isDark: boolean): Extension {
       },
       '.cm-line': {
         padding: '0 10px 0 6px',
+        lineHeight: '20px',
+        boxSizing: 'border-box',
       },
       '.cm-gutters': {
         backgroundColor: isDark ? '#1e1e1e' : '#f1ede4',
@@ -79,10 +81,14 @@ export function createCodeThemeExtension(isDark: boolean): Extension {
         padding: '0 6px 0 8px',
         minWidth: '28px',
         fontSize: '11.5px',
+        lineHeight: '20px',
+        boxSizing: 'border-box',
       },
       '.cm-foldGutter .cm-gutterElement': {
         padding: '0 2px',
         fontSize: '11px',
+        lineHeight: '20px',
+        boxSizing: 'border-box',
       },
       '.cm-activeLine': {
         backgroundColor: isDark ? 'rgba(255, 255, 255, 0.055)' : 'rgba(30, 58, 95, 0.06)',

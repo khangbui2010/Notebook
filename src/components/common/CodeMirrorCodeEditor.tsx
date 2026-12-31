@@ -71,6 +71,10 @@ import {
   writeIndentModePref,
   type CodeIndentMode,
 } from '../../editor/code/codeConfig';
+import {
+  isInsideFlipAnimation,
+  registerCodeEditorMeasurer,
+} from '../../editor/code/codeMeasure';
 import {createCodeThemeExtension, rainbowBrackets} from '../../editor/code/codeTheme';
 import {findNormalizedRanges, normalizeViSearch} from '../../editor/search/notebookSearch';
 
@@ -158,6 +162,11 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   const indentCompartmentRef = useRef(new Compartment());
 
   const lastEmittedValueRef = useRef(value);
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const safeLangRef = useRef(safeLang);
+  safeLangRef.current = safeLang;
+  const remeasureRafRef = useRef<number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onHeightChangeRef = useRef(onHeightChange);
@@ -168,6 +177,8 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   onBlurRef.current = onBlur;
 
   const [copied, setCopied] = useState(false);
+  const [viewReady, setViewReady] = useState(false);
+  const [waitingForFlip, setWaitingForFlip] = useState(false);
   const [autocompleteEnabled, setAutocompleteEnabled] = useState<boolean>(() =>
     readBoolPref(AUTOCOMPLETE_PREF_KEY, true),
   );
@@ -185,6 +196,25 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     onHeightChangeRef.current?.(el.offsetHeight);
   }, []);
 
+  const scheduleRemeasure = useCallback(() => {
+    const view = viewRef.current;
+    if (!view || isInsideFlipAnimation(hostRef.current)) return;
+    if (remeasureRafRef.current !== null) {
+      window.cancelAnimationFrame(remeasureRafRef.current);
+      remeasureRafRef.current = null;
+    }
+    view.requestMeasure();
+    remeasureRafRef.current = window.requestAnimationFrame(() => {
+      remeasureRafRef.current = null;
+      if (!viewRef.current || isInsideFlipAnimation(hostRef.current)) return;
+      viewRef.current.requestMeasure();
+      remeasureRafRef.current = window.requestAnimationFrame(() => {
+        remeasureRafRef.current = null;
+        reportHeight();
+      });
+    });
+  }, [reportHeight]);
+
   const buildAutocompleteExt = useCallback(
     (lang: string, enabled: boolean, mode: CodeIndentMode): Extension => {
       if (!enabled) return [];
@@ -197,125 +227,180 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     [],
   );
 
-  // Mount CodeMirror 6 once per code block instance
-  useEffect(() => {
+  // Mount CodeMirror 6 once the sheet is flat (avoids 3D perspective distorting
+  // lineHeight/scaleY measurements during page-turn animations).
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
 
-    const initialDark = detectDarkMode();
-    const initialWrap = readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
-    const initialAuto = readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
-    const initialIndent = readIndentModePref();
+    let cancelled = false;
+    let mountedView: EditorView | null = null;
+    let themeObserver: MutationObserver | null = null;
+    let unregisterMeasurer: (() => void) | null = null;
+    let fallbackTimer: number | null = null;
+    let sheetEl: HTMLElement | null = null;
 
-    const ideKeymap = keymap.of([
-      {key: 'Mod-/', run: toggleComment},
-      {key: 'Alt-ArrowUp', run: moveLineUp},
-      {key: 'Alt-ArrowDown', run: moveLineDown},
-      {key: 'Shift-Alt-ArrowDown', run: copyLineDown},
-      {key: 'Shift-Alt-ArrowUp', run: copyLineUp},
-      {key: 'Mod-d', run: selectNextOccurrence, preventDefault: true},
-      {key: 'Mod-Shift-l', run: selectSelectionMatches, preventDefault: true},
-      {key: 'Mod-Shift-k', run: deleteLine, preventDefault: true},
-      ...closeBracketsKeymap,
-      ...completionKeymap,
-      ...foldKeymap,
-      ...searchKeymap,
-      indentWithTab,
-      ...defaultKeymap,
-      ...historyKeymap,
-    ]);
+    const mountEditor = () => {
+      if (cancelled || mountedView || !hostRef.current) return;
+      setWaitingForFlip(false);
 
-    const state = EditorState.create({
-      doc: value,
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightSpecialChars(),
-        history(),
-        foldGutter(),
-        drawSelection(),
-        dropCursor(),
-        EditorState.allowMultipleSelections.of(true),
-        EditorView.clickAddsSelectionRange.of((e) => e.altKey),
-        rectangularSelection(),
-        crosshairCursor(),
-        indentOnInput(),
-        indentCompartmentRef.current.of(buildIndentExtension(initialIndent)),
-        bracketMatching(),
-        closeBrackets(),
-        highlightActiveLine(),
-        highlightSelectionMatches(),
-        highlightTrailingWhitespace(),
-        rainbowBrackets,
-        cmPlaceholder(placeholder),
-        notebookSearchHighlightField,
-        ideKeymap,
-        langCompartmentRef.current.of([]),
-        themeCompartmentRef.current.of(createCodeThemeExtension(initialDark)),
-        autocompleteCompartmentRef.current.of(
-          buildAutocompleteExt(safeLang, initialAuto, initialIndent),
-        ),
-        wrapCompartmentRef.current.of(initialWrap ? EditorView.lineWrapping : []),
-        EditorView.domEventHandlers({
-          keydown: (event) => {
-            // Keep Ctrl+S / Ctrl+O working at app level; isolate all editor shortcuts inside CodeMirror
-            const mod = event.ctrlKey || event.metaKey;
-            const k = event.key.toLowerCase();
-            if (mod && (k === 's' || k === 'o')) {
+      const initialDoc = valueRef.current;
+      const initialLang = safeLangRef.current;
+      const initialDark = detectDarkMode();
+      const initialWrap = readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
+      const initialAuto = readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
+      const initialIndent = readIndentModePref();
+
+      const ideKeymap = keymap.of([
+        {key: 'Mod-/', run: toggleComment},
+        {key: 'Alt-ArrowUp', run: moveLineUp},
+        {key: 'Alt-ArrowDown', run: moveLineDown},
+        {key: 'Shift-Alt-ArrowDown', run: copyLineDown},
+        {key: 'Shift-Alt-ArrowUp', run: copyLineUp},
+        {key: 'Mod-d', run: selectNextOccurrence, preventDefault: true},
+        {key: 'Mod-Shift-l', run: selectSelectionMatches, preventDefault: true},
+        {key: 'Mod-Shift-k', run: deleteLine, preventDefault: true},
+        ...closeBracketsKeymap,
+        ...completionKeymap,
+        ...foldKeymap,
+        ...searchKeymap,
+        indentWithTab,
+        ...defaultKeymap,
+        ...historyKeymap,
+      ]);
+
+      const state = EditorState.create({
+        doc: initialDoc,
+        extensions: [
+          lineNumbers(),
+          highlightActiveLineGutter(),
+          highlightSpecialChars(),
+          history(),
+          foldGutter(),
+          drawSelection(),
+          dropCursor(),
+          EditorState.allowMultipleSelections.of(true),
+          EditorView.clickAddsSelectionRange.of((e) => e.altKey),
+          rectangularSelection(),
+          crosshairCursor(),
+          indentOnInput(),
+          indentCompartmentRef.current.of(buildIndentExtension(initialIndent)),
+          bracketMatching(),
+          closeBrackets(),
+          highlightActiveLine(),
+          highlightSelectionMatches(),
+          highlightTrailingWhitespace(),
+          rainbowBrackets,
+          cmPlaceholder(placeholder),
+          notebookSearchHighlightField,
+          ideKeymap,
+          langCompartmentRef.current.of([]),
+          themeCompartmentRef.current.of(createCodeThemeExtension(initialDark)),
+          autocompleteCompartmentRef.current.of(
+            buildAutocompleteExt(initialLang, initialAuto, initialIndent),
+          ),
+          wrapCompartmentRef.current.of(initialWrap ? EditorView.lineWrapping : []),
+          EditorView.domEventHandlers({
+            keydown: (event) => {
+              // Keep Ctrl+S / Ctrl+O working at app level; isolate all editor shortcuts inside CodeMirror
+              const mod = event.ctrlKey || event.metaKey;
+              const k = event.key.toLowerCase();
+              if (mod && (k === 's' || k === 'o')) {
+                return false;
+              }
+              event.stopPropagation();
               return false;
+            },
+            focus: () => {
+              onFocusRef.current?.();
+              return false;
+            },
+            blur: () => {
+              onBlurRef.current?.();
+              return false;
+            },
+          }),
+          EditorView.updateListener.of((update) => {
+            if (update.docChanged) {
+              const next = update.state.doc.toString();
+              if (next !== lastEmittedValueRef.current) {
+                lastEmittedValueRef.current = next;
+                onChangeRef.current(next);
+              }
             }
-            event.stopPropagation();
-            return false;
-          },
-          focus: () => {
-            onFocusRef.current?.();
-            return false;
-          },
-          blur: () => {
-            onBlurRef.current?.();
-            return false;
-          },
-        }),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
-            const next = update.state.doc.toString();
-            if (next !== lastEmittedValueRef.current) {
-              lastEmittedValueRef.current = next;
-              onChangeRef.current(next);
+            if (update.docChanged || update.geometryChanged || update.heightChanged) {
+              window.requestAnimationFrame(reportHeight);
             }
-          }
-          if (update.docChanged || update.geometryChanged || update.heightChanged) {
-            window.requestAnimationFrame(reportHeight);
-          }
-        }),
-      ],
-    });
-
-    const view = new EditorView({
-      state,
-      parent: host,
-    });
-    viewRef.current = view;
-    lastEmittedValueRef.current = value;
-    reportHeight();
-
-    // React to light/dark theme toggle dynamically
-    const themeObserver = new MutationObserver(() => {
-      if (!viewRef.current) return;
-      const dark = detectDarkMode();
-      viewRef.current.dispatch({
-        effects: themeCompartmentRef.current.reconfigure(createCodeThemeExtension(dark)),
+          }),
+        ],
       });
-    });
-    themeObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class'],
-    });
+
+      const view = new EditorView({
+        state,
+        parent: hostRef.current,
+      });
+      mountedView = view;
+      viewRef.current = view;
+      lastEmittedValueRef.current = initialDoc;
+      setViewReady(true);
+      reportHeight();
+      scheduleRemeasure();
+
+      unregisterMeasurer = registerCodeEditorMeasurer(scheduleRemeasure);
+
+      // React to light/dark theme toggle dynamically
+      themeObserver = new MutationObserver(() => {
+        if (!viewRef.current) return;
+        const dark = detectDarkMode();
+        viewRef.current.dispatch({
+          effects: themeCompartmentRef.current.reconfigure(createCodeThemeExtension(dark)),
+        });
+        scheduleRemeasure();
+      });
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class'],
+      });
+    };
+
+    const handleAnimationEnd = (e: AnimationEvent) => {
+      if (e.target !== sheetEl) return;
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      sheetEl?.removeEventListener('animationend', handleAnimationEnd);
+      // Defer 1 rAF so the browser clears the CSS animation transform before CodeMirror measures
+      window.requestAnimationFrame(mountEditor);
+    };
+
+    if (isInsideFlipAnimation(host)) {
+      setWaitingForFlip(true);
+      sheetEl = host.closest('.notebook-sheet') as HTMLElement | null;
+      sheetEl?.addEventListener('animationend', handleAnimationEnd);
+      fallbackTimer = window.setTimeout(() => {
+        fallbackTimer = null;
+        sheetEl?.removeEventListener('animationend', handleAnimationEnd);
+        mountEditor();
+      }, 420);
+      reportHeight();
+    } else {
+      mountEditor();
+    }
 
     return () => {
-      themeObserver.disconnect();
-      view.destroy();
+      cancelled = true;
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+      sheetEl?.removeEventListener('animationend', handleAnimationEnd);
+      if (remeasureRafRef.current !== null) {
+        window.cancelAnimationFrame(remeasureRafRef.current);
+        remeasureRafRef.current = null;
+      }
+      unregisterMeasurer?.();
+      themeObserver?.disconnect();
+      mountedView?.destroy();
       viewRef.current = null;
+      setViewReady(false);
     };
     // Intentionally mount once; dynamic props synchronize via effects below
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -323,6 +408,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
 
   // Lazy-load and switch language grammar & completions only when needed
   useEffect(() => {
+    if (!viewReady) return;
     let cancelled = false;
     const view = viewRef.current;
     if (!view) return;
@@ -338,25 +424,28 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       viewRef.current.dispatch({
         effects: langCompartmentRef.current.reconfigure(ext),
       });
+      scheduleRemeasure();
     });
 
     return () => {
       cancelled = true;
     };
-  }, [safeLang, autocompleteEnabled, indentMode, buildAutocompleteExt]);
+  }, [viewReady, safeLang, autocompleteEnabled, indentMode, buildAutocompleteExt, scheduleRemeasure]);
 
   // Reconfigure indentUnit and tabSize only; never rewrite existing code indentation
   useEffect(() => {
+    if (!viewReady) return;
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: indentCompartmentRef.current.reconfigure(buildIndentExtension(indentMode)),
     });
-    window.requestAnimationFrame(reportHeight);
-  }, [indentMode, reportHeight]);
+    scheduleRemeasure();
+  }, [viewReady, indentMode, scheduleRemeasure]);
 
-  // Toggle word wrap cleanly
+  // Toggle word wrap cleanly and re-measure wrapped line heights & gutters
   useEffect(() => {
+    if (!viewReady) return;
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
@@ -364,11 +453,12 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
         wordWrapEnabled ? EditorView.lineWrapping : [],
       ),
     });
-    window.requestAnimationFrame(reportHeight);
-  }, [wordWrapEnabled, reportHeight]);
+    scheduleRemeasure();
+  }, [viewReady, wordWrapEnabled, scheduleRemeasure]);
 
   // Sync external value changes (e.g. Undo/Redo, reload, page sync)
   useEffect(() => {
+    if (!viewReady) return;
     const view = viewRef.current;
     if (!view) return;
     if (value === lastEmittedValueRef.current) return;
@@ -385,17 +475,18 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       changes: {from: 0, to: current.length, insert: value},
       selection: {anchor: prevAnchor, head: prevHead},
     });
-    window.requestAnimationFrame(reportHeight);
-  }, [value, reportHeight]);
+    scheduleRemeasure();
+  }, [viewReady, value, scheduleRemeasure]);
 
   // Sync notebook Ctrl+F query highlight inside CodeMirror
   useEffect(() => {
+    if (!viewReady) return;
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
       effects: setNotebookSearchQueryEffect.of(searchQuery),
     });
-  }, [searchQuery]);
+  }, [viewReady, searchQuery]);
 
   // Observe un-zoomed layout height via ResizeObserver + offsetHeight
   useLayoutEffect(() => {
@@ -558,9 +649,25 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
         </div>
       </div>
 
+      {waitingForFlip && (
+        <div
+          className="ntb-cm-flip-placeholder"
+          aria-hidden="true"
+          style={{tabSize: getTabSize(indentMode)}}
+        >
+          <div className="ntb-cm-flip-gutter">
+            {Array.from({length: Math.max(1, value.split('\n').length)}, (_, i) => i + 1).join('\n')}
+          </div>
+          <pre className={`ntb-cm-flip-code ${wordWrapEnabled ? 'is-wrap' : ''}`}>
+            {value || ' '}
+          </pre>
+        </div>
+      )}
+
       <div
         ref={hostRef}
         className="ntb-cm-host"
+        style={waitingForFlip ? {display: 'none'} : undefined}
         onPointerDown={(e) => {
           // Clicking/selecting/Alt-dragging inside code never drags float block or steals TipTap focus
           e.stopPropagation();

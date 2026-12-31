@@ -729,10 +729,74 @@ html.dark .ntb-cm-indent-btn.ntb-cm-indent-btn-active {
 
 .ntb-cm-host .cm-editor {
   outline: none;
+  height: auto;
 }
 
 .ntb-cm-host .cm-scroller {
   overscroll-behavior: contain;
+  align-items: stretch !important;
+}
+
+/* Override CodeMirror's inline min-height on .cm-gutters so stale heights after
+   3D flips or before deleting lines can never prevent the frame from shrinking */
+.ntb-cm-host .cm-gutters {
+  align-self: stretch !important;
+  height: auto !important;
+  min-height: 0 !important;
+}
+
+/* Lightweight static code + line-number placeholder shown only during active 3D page flip */
+.ntb-cm-flip-placeholder {
+  display: flex;
+  align-items: stretch;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 13px;
+  line-height: 20px;
+  background-color: #f8f6f0;
+  color: #1f242b;
+  overflow: hidden;
+}
+
+html.dark .ntb-cm-flip-placeholder {
+  background-color: #1e1e1e;
+  color: #d4d4d4;
+}
+
+.ntb-cm-flip-gutter {
+  flex-shrink: 0;
+  min-width: 34px;
+  padding: 6px 6px 6px 8px;
+  text-align: right;
+  font-size: 11.5px;
+  line-height: 20px;
+  color: #6e7681;
+  background-color: #f1ede4;
+  border-right: 1px solid #ded6c5;
+  user-select: none;
+  white-space: pre;
+}
+
+html.dark .ntb-cm-flip-gutter {
+  color: #858585;
+  background-color: #1e1e1e;
+  border-right-color: #30363d;
+}
+
+.ntb-cm-flip-code {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 10px 6px 6px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.ntb-cm-flip-code.is-wrap {
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
 }
 
 /* Bracket pair colorization (VS Code Light+ & Dark+) */

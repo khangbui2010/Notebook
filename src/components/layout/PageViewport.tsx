@@ -1,4 +1,5 @@
 import React, {useEffect, useLayoutEffect, useRef} from 'react';
+import {remeasureAllCodeEditors} from '../../editor/code/codeMeasure';
 import type {PageFlipState} from '../../hooks/usePageFlip';
 import {
   A5_PAGE_HEIGHT_PX,
@@ -191,6 +192,36 @@ export const PageViewport: React.FC<PageViewportProps> = ({
       restoringScrollRef.current = false;
     };
   }, [pendingScrollRestore, zoom, layoutMode, fitToScreen, containerRef]);
+
+  // Re-measure all CodeMirror editors whenever the 3D flip finishes
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return;
+    const handleAnimationEnd = (e: AnimationEvent) => {
+      if (e.target instanceof HTMLElement && e.target.classList.contains('notebook-sheet')) {
+        remeasureAllCodeEditors();
+      }
+    };
+    stageEl.addEventListener('animationend', handleAnimationEnd);
+    return () => {
+      stageEl.removeEventListener('animationend', handleAnimationEnd);
+    };
+  }, []);
+
+  // Re-measure CodeMirror when flipState settles back to idle (handles reduced motion / timeout)
+  const prevFlipRef = useRef<PageFlipState | null>(null);
+  useEffect(() => {
+    if (prevFlipRef.current !== null && flipState === null) {
+      remeasureAllCodeEditors();
+    }
+    prevFlipRef.current = flipState;
+  }, [flipState]);
+
+  // Re-measure CodeMirror when zoom or 1/2-page layout mode changes (CSS transform scale changes do not fire ResizeObserver)
+  useLayoutEffect(() => {
+    if (flipState !== null) return;
+    remeasureAllCodeEditors();
+  }, [zoom, layoutMode, hasTwoSheetsInSpread, flipState]);
 
   const scaledW = Math.round(contentW * zoom);
   const scaledH = Math.round(contentH * zoom);
