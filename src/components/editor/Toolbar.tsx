@@ -11,12 +11,14 @@ import {
   EyeOff,
   File,
   FilePlus2,
+  FlipHorizontal2,
   FolderOpen,
   Highlighter,
   ImagePlus,
   IndentDecrease,
   IndentIncrease,
   Italic,
+  Keyboard,
   Maximize2,
   Monitor,
   Moon,
@@ -69,6 +71,8 @@ interface ToolbarProps {
   currentPageBookmarked: boolean;
   layoutMode: NotebookLayoutMode;
   showRedMargin: boolean;
+  pageFlipEnabled: boolean;
+  pageFlipReducedMotion: boolean;
   themePreference: ThemePreference;
   fitToScreen: boolean;
   zoom: number;
@@ -93,6 +97,7 @@ interface ToolbarProps {
   onJumpToPage: (pageIndex: number) => void;
   onChangeLayoutMode: (mode: NotebookLayoutMode) => void;
   onToggleRedMargin: () => void;
+  onTogglePageFlip: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -100,9 +105,11 @@ interface ToolbarProps {
   onEnableFitToScreen: () => void;
   onToggleAllRedactions: () => void;
   onToggleRedactionMark: () => void;
+  onHighlightColorPicked: (color: string) => void;
   onInsertMath: (mode: 'inline' | 'block') => void;
   onInsertCodeBlock: () => void;
   onPickImageFiles: (files: File[]) => void;
+  onOpenShortcuts: () => void;
   onInstall: () => void;
   onShowInstallGuide: () => void;
   onApplyUpdate: () => void;
@@ -128,6 +135,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   currentPageBookmarked,
   layoutMode,
   showRedMargin,
+  pageFlipEnabled,
+  pageFlipReducedMotion,
   themePreference,
   fitToScreen,
   zoom,
@@ -152,6 +161,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onJumpToPage,
   onChangeLayoutMode,
   onToggleRedMargin,
+  onTogglePageFlip,
   onChangeTheme,
   onZoomIn,
   onZoomOut,
@@ -159,9 +169,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onEnableFitToScreen,
   onToggleAllRedactions,
   onToggleRedactionMark,
+  onHighlightColorPicked,
   onInsertMath,
   onInsertCodeBlock,
   onPickImageFiles,
+  onOpenShortcuts,
   onInstall,
   onShowInstallGuide,
   onApplyUpdate,
@@ -215,8 +227,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     };
   }, [bookmarkMenuOpen, updateBookmarkMenuPos]);
 
-  const textStyleAttrs = editor?.getAttributes('textStyle') ?? {};
-  const highlightAttrs = editor?.getAttributes('highlight') ?? {};
+  const storedMarksList =
+    editor && editor.state.selection.empty && editor.state.storedMarks !== null
+      ? editor.state.storedMarks
+      : null;
+
+  const textStyleAttrs = storedMarksList
+    ? (storedMarksList.find((m) => m.type.name === 'textStyle')?.attrs ?? {})
+    : (editor?.getAttributes('textStyle') ?? {});
+  const highlightAttrs = storedMarksList
+    ? (storedMarksList.find((m) => m.type.name === 'highlight')?.attrs ?? {})
+    : (editor?.getAttributes('highlight') ?? {});
 
   const activeFontLabel = (() => {
     const raw = typeof textStyleAttrs.fontFamily === 'string' ? textStyleAttrs.fontFamily : '';
@@ -253,12 +274,12 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const handleFontChange = (label: string) => {
     if (!editor) return;
     const cssFamily = resolveFontCssFamily(label);
-    editor.chain().focus().setFontFamily(cssFamily).run();
+    editor.chain().setFontFamily(cssFamily).focus(undefined, {scrollIntoView: false}).run();
   };
 
   const handleSizeChange = (size: number) => {
     if (!editor) return;
-    editor.chain().focus().setFontSize(`${size}px`).run();
+    editor.chain().setFontSize(`${size}px`).focus(undefined, {scrollIntoView: false}).run();
   };
 
   const iconBtnClass = (active: boolean) =>
@@ -561,7 +582,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onChange={(e) => handleSizeChange(Number.parseInt(e.target.value, 10))}
               className="ml-1 h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
               aria-label="Cỡ chữ"
-              title="Chọn cỡ chữ"
+              title="Chọn cỡ chữ (Ctrl+Shift+< / Ctrl+Shift+>)"
             >
               {FONT_SIZES.map((sz) => (
                 <option key={sz} value={sz}>
@@ -619,8 +640,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               clearLabel="Mặc định"
               onSelect={(color) => {
                 if (!editor) return;
-                if (color) editor.chain().focus().setColor(color).run();
-                else editor.chain().focus().unsetColor().run();
+                if (color) {
+                  editor.chain().setColor(color).focus(undefined, {scrollIntoView: false}).run();
+                } else {
+                  editor.chain().unsetColor().focus(undefined, {scrollIntoView: false}).run();
+                }
               }}
             >
               <span className="flex flex-col items-center leading-none">
@@ -633,15 +657,23 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </ColorPalettePopover>
 
             <ColorPalettePopover
-              label="Bút dạ quang (highlight)"
+              label="Bút dạ quang (highlight · Ctrl+Shift+H)"
               activeColor={activeHighlight}
               swatches={HIGHLIGHT_COLORS}
               allowClear
               clearLabel="Xóa nền"
               onSelect={(color) => {
                 if (!editor) return;
-                if (color) editor.chain().focus().setHighlight({color}).run();
-                else editor.chain().focus().unsetHighlight().run();
+                if (color) {
+                  onHighlightColorPicked(color);
+                  editor
+                    .chain()
+                    .setHighlight({color})
+                    .focus(undefined, {scrollIntoView: false})
+                    .run();
+                } else {
+                  editor.chain().unsetHighlight().focus(undefined, {scrollIntoView: false}).run();
+                }
               }}
             >
               <span className="flex items-center gap-1">
@@ -661,7 +693,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onMouseDown={preventFocusLoss}
               onClick={() => editor?.chain().focus().outdent().run()}
               className={iconBtnClass(false)}
-              title="Lùi đầu dòng (Shift+Tab)"
+              title="Lùi đầu dòng (Shift+Tab; Ctrl+[ để về sát lề)"
               aria-label="Lùi đầu dòng"
             >
               <IndentDecrease className="h-4 w-4" strokeWidth={1.8} />
@@ -689,7 +721,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
                   ? 'bg-[#2f3844] text-white'
                   : 'border border-[var(--chrome-border)] bg-[var(--surface-input)] text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]'
               }`}
-              title="Bôi đen chữ rồi bấm Che để dán băng che; bấm vào băng để hiện hoặc ẩn"
+              title="Bôi đen chữ rồi bấm Che (Alt+C); bấm vào băng để hiện hoặc ẩn"
             >
               <span
                 className="inline-block h-2.5 w-4 rounded-[2px]"
@@ -986,6 +1018,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <span>Lề đỏ</span>
             </button>
 
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onTogglePageFlip}
+              disabled={pageFlipReducedMotion}
+              className={labeledBtnClass(pageFlipEnabled && !pageFlipReducedMotion)}
+              title={
+                pageFlipReducedMotion
+                  ? 'Hệ thống đang bật giảm chuyển động nên hiệu ứng lật trang tự động tắt'
+                  : pageFlipEnabled
+                    ? 'Tắt hiệu ứng lật trang 3D khi chuyển trang'
+                    : 'Bật hiệu ứng lật trang 3D khi chuyển trang'
+              }
+              aria-pressed={pageFlipEnabled && !pageFlipReducedMotion}
+            >
+              <FlipHorizontal2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+              <span>Lật trang</span>
+            </button>
+
             <Divider />
 
             {/* Phóng to / Thu nhỏ */}
@@ -995,7 +1046,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={onZoomOut}
               disabled={!fitToScreen && zoom <= 0.5}
               className={iconBtnClass(false)}
-              title="Thu nhỏ trang"
+              title="Thu nhỏ trang (Ctrl+-)"
               aria-label="Thu nhỏ"
             >
               <ZoomOut className="h-4 w-4" strokeWidth={1.8} />
@@ -1013,7 +1064,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               }}
               className="h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs tabular-nums text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
               aria-label="Mức thu phóng"
-              title="Chọn mức thu phóng trang"
+              title="Chọn mức thu phóng trang (Ctrl+cuộn chuột để phóng to / thu nhỏ)"
             >
               <option value="fit">Vừa ({zoomPercent}%)</option>
               {ZOOM_PRESETS.map((preset) => (
@@ -1032,7 +1083,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onClick={onZoomIn}
               disabled={!fitToScreen && zoom >= 2}
               className={iconBtnClass(false)}
-              title="Phóng to trang"
+              title="Phóng to trang (Ctrl++)"
               aria-label="Phóng to"
             >
               <ZoomIn className="h-4 w-4" strokeWidth={1.8} />
@@ -1043,11 +1094,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               onMouseDown={preventFocusLoss}
               onClick={onEnableFitToScreen}
               className={labeledBtnClass(fitToScreen)}
-              title="Tự động thu phóng để thấy trọn trang mà không cần cuộn"
+              title="Tự động thu phóng để thấy trọn trang mà không cần cuộn (Ctrl+0)"
               aria-pressed={fitToScreen}
             >
               <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.8} />
               <span>Vừa màn hình</span>
+            </button>
+
+            <Divider />
+
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onOpenShortcuts}
+              className={labeledBtnClass(false)}
+              title="Xem bảng phím tắt"
+            >
+              <Keyboard className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Phím tắt</span>
             </button>
 
             <span className="ml-auto hidden shrink-0 whitespace-nowrap pl-3 text-[11px] text-[var(--text-muted)] tabular-nums md:inline">

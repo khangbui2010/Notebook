@@ -8,6 +8,7 @@ import {DarkInk} from './darkInk';
 import {Indent} from './indent';
 import {LineScale} from './lineScale';
 import {MathBlock, MathInline} from './math';
+import {PresetMarks} from './presetMarks';
 import {Redaction} from './redaction';
 import {SearchHighlight} from './searchHighlight';
 
@@ -49,6 +50,7 @@ export function createNotebookExtensions(): Extensions {
     MathInline,
     MathBlock,
     NotebookCodeBlock,
+    PresetMarks,
     SearchHighlight,
   ];
 }

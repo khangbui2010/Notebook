@@ -5,6 +5,12 @@ import {getCoverOption} from '../../constants/covers';
 import {createNotebookExtensions} from '../../editor/extensions';
 import type {MathEditEventDetail} from '../../editor/extensions/math';
 import {
+  deserializePresetMarks,
+  presetMarksPluginKey,
+  serializePresetMarks,
+  type PresetMarkJson,
+} from '../../editor/extensions/presetMarks';
+import {
   createSearchHighlightMeta,
   searchHighlightPluginKey,
 } from '../../editor/extensions/searchHighlight';
@@ -48,6 +54,7 @@ interface NotebookEditorProps {
   pendingFocus: PendingFocusTarget | null;
   searchQuery: string;
   activeSearchMatch: SearchMatch | null;
+  presetMarksRef: React.MutableRefObject<PresetMarkJson[] | null>;
   getAssetUrl: (assetId: string) => string | null;
   onSelectImage: (pageId: string, imageId: string | null) => void;
   onInsertImageFiles: (
@@ -213,6 +220,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   pendingFocus,
   searchQuery,
   activeSearchMatch,
+  presetMarksRef,
   getAssetUrl,
   onSelectImage,
   onInsertImageFiles,
@@ -262,6 +270,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     page,
     pageIndex,
     showRedMargin,
+    presetMarksRef,
     onActivate,
     onPageContentChange,
     onPageOverflow,
@@ -274,6 +283,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     page,
     pageIndex,
     showRedMargin,
+    presetMarksRef,
     onActivate,
     onPageContentChange,
     onPageOverflow,
@@ -388,6 +398,29 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       const currentProps = latestPropsRef.current;
       currentProps.onActivate(currentProps.pageIndex, ed);
       currentProps.onSelectImage(currentProps.page.id, null);
+
+      // Restore preset marks when returning from the ribbon onto an empty paragraph
+      if (
+        !ed.view.composing &&
+        ed.state.selection.empty &&
+        ed.state.selection.$from.parent.content.size === 0 &&
+        !ed.state.storedMarks &&
+        currentProps.presetMarksRef.current &&
+        currentProps.presetMarksRef.current.length > 0
+      ) {
+        const restored = deserializePresetMarks(
+          currentProps.presetMarksRef.current,
+          ed.schema,
+        );
+        if (restored.length > 0) {
+          ed.view.dispatch(
+            ed.state.tr
+              .setStoredMarks(restored)
+              .setMeta(presetMarksPluginKey, {action: 'sync'}),
+          );
+        }
+      }
+      currentProps.onSelectionTick();
     },
     onUpdate: ({editor: ed}) => {
       if (ed.view.composing) {
@@ -411,8 +444,30 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     },
     onTransaction: ({editor: ed, transaction}) => {
       if (ed.view.composing) return;
-      if (transaction.docChanged || transaction.selectionSet) {
-        latestPropsRef.current.onSelectionTick();
+      const currentProps = latestPropsRef.current;
+
+      if (transaction.storedMarksSet && ed.state.selection.empty) {
+        currentProps.presetMarksRef.current =
+          ed.state.storedMarks !== null
+            ? serializePresetMarks(ed.state.storedMarks)
+            : null;
+      } else if (
+        !transaction.docChanged &&
+        transaction.selectionSet &&
+        !transaction.storedMarksSet &&
+        !transaction.getMeta(presetMarksPluginKey) &&
+        ed.state.selection.$from.parent.content.size > 0
+      ) {
+        // Clicking into existing text clears the cross-page preset override
+        currentProps.presetMarksRef.current = null;
+      }
+
+      if (
+        transaction.docChanged ||
+        transaction.selectionSet ||
+        transaction.storedMarksSet
+      ) {
+        currentProps.onSelectionTick();
       }
     },
   });
@@ -504,6 +559,25 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         const maxPos = editor.state.doc.content.size;
         const safePos = Math.max(1, Math.min(maxPos - 1, target));
         editor.chain().focus().setTextSelection(safePos).run();
+      }
+
+      // Carry preset formatting onto a newly opened / overflowed blank page
+      const savedPreset = latestPropsRef.current.presetMarksRef.current;
+      if (
+        savedPreset &&
+        savedPreset.length > 0 &&
+        editor.state.selection.empty &&
+        editor.state.selection.$from.parent.content.size === 0
+      ) {
+        const restored = deserializePresetMarks(savedPreset, editor.schema);
+        if (restored.length > 0) {
+          editor.view.dispatch(
+            editor.state.tr
+              .setStoredMarks(restored)
+              .setMeta(presetMarksPluginKey, {action: 'sync'}),
+          );
+          latestPropsRef.current.onSelectionTick();
+        }
       }
     });
   }, [editor, pendingFocus, page.id, onConsumeFocus]);

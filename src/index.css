@@ -686,6 +686,127 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
+/*
+ * 3D CSS page-turn animations (350ms, pure CSS transform only, zero extra mounted pages).
+ * Alternating A/B keyframe names allow restarting cleanly on rapid consecutive clicks.
+ */
+.ntb-flip-stage {
+  perspective: 1600px;
+  transform-style: preserve-3d;
+}
+
+/* 1-page mode: hinge along left bound spine */
+.ntb-flip-single-next-a .notebook-sheet,
+.ntb-flip-single-next-b .notebook-sheet,
+.ntb-flip-single-prev-a .notebook-sheet,
+.ntb-flip-single-prev-b .notebook-sheet {
+  transform-origin: left center;
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+.ntb-flip-single-next-a .notebook-sheet { animation: ntbFlipSingleNextA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-single-next-b .notebook-sheet { animation: ntbFlipSingleNextB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-single-prev-a .notebook-sheet { animation: ntbFlipSinglePrevA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-single-prev-b .notebook-sheet { animation: ntbFlipSinglePrevB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+/* 2-page spread mode: hinge both pages from center book spine */
+.ntb-flip-spread-next-a .notebook-sheet-left,
+.ntb-flip-spread-next-b .notebook-sheet-left,
+.ntb-flip-spread-prev-a .notebook-sheet-left,
+.ntb-flip-spread-prev-b .notebook-sheet-left {
+  transform-origin: right center;
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+.ntb-flip-spread-next-a .notebook-sheet-right,
+.ntb-flip-spread-next-b .notebook-sheet-right,
+.ntb-flip-spread-prev-a .notebook-sheet-right,
+.ntb-flip-spread-prev-b .notebook-sheet-right {
+  transform-origin: left center;
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+.ntb-flip-spread-next-a .notebook-sheet-right { animation: ntbFlipSpreadRightNextA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-next-b .notebook-sheet-right { animation: ntbFlipSpreadRightNextB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-next-a .notebook-sheet-left { animation: ntbFlipSpreadLeftSettleA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-next-b .notebook-sheet-left { animation: ntbFlipSpreadLeftSettleB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+.ntb-flip-spread-prev-a .notebook-sheet-left { animation: ntbFlipSpreadLeftPrevA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-prev-b .notebook-sheet-left { animation: ntbFlipSpreadLeftPrevB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-prev-a .notebook-sheet-right { animation: ntbFlipSpreadRightSettleA 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+.ntb-flip-spread-prev-b .notebook-sheet-right { animation: ntbFlipSpreadRightSettleB 350ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+@keyframes ntbFlipSingleNextA {
+  from { transform: rotateY(-28deg) translateX(20px); }
+  to { transform: rotateY(0deg) translateX(0); }
+}
+@keyframes ntbFlipSingleNextB {
+  from { transform: rotateY(-28deg) translateX(20px); }
+  to { transform: rotateY(0deg) translateX(0); }
+}
+@keyframes ntbFlipSinglePrevA {
+  from { transform: rotateY(28deg) translateX(-20px); }
+  to { transform: rotateY(0deg) translateX(0); }
+}
+@keyframes ntbFlipSinglePrevB {
+  from { transform: rotateY(28deg) translateX(-20px); }
+  to { transform: rotateY(0deg) translateX(0); }
+}
+
+@keyframes ntbFlipSpreadRightNextA {
+  from { transform: rotateY(-38deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadRightNextB {
+  from { transform: rotateY(-38deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadLeftSettleA {
+  from { transform: rotateY(16deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadLeftSettleB {
+  from { transform: rotateY(16deg); }
+  to { transform: rotateY(0deg); }
+}
+
+@keyframes ntbFlipSpreadLeftPrevA {
+  from { transform: rotateY(38deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadLeftPrevB {
+  from { transform: rotateY(38deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadRightSettleA {
+  from { transform: rotateY(-16deg); }
+  to { transform: rotateY(0deg); }
+}
+@keyframes ntbFlipSpreadRightSettleB {
+  from { transform: rotateY(-16deg); }
+  to { transform: rotateY(0deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ntb-flip-single-next-a .notebook-sheet,
+  .ntb-flip-single-next-b .notebook-sheet,
+  .ntb-flip-single-prev-a .notebook-sheet,
+  .ntb-flip-single-prev-b .notebook-sheet,
+  .ntb-flip-spread-next-a .notebook-sheet-left,
+  .ntb-flip-spread-next-b .notebook-sheet-left,
+  .ntb-flip-spread-prev-a .notebook-sheet-left,
+  .ntb-flip-spread-prev-b .notebook-sheet-left,
+  .ntb-flip-spread-next-a .notebook-sheet-right,
+  .ntb-flip-spread-next-b .notebook-sheet-right,
+  .ntb-flip-spread-prev-a .notebook-sheet-right,
+  .ntb-flip-spread-prev-b .notebook-sheet-right {
+    animation: none !important;
+  }
+}
+
 /* Revealed redaction styling used in PDF export */
 .ntb-print-root .ntb-redaction-revealed {
   background-color: rgba(100, 116, 139, 0.14) !important;

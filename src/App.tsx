@@ -18,6 +18,7 @@ import {
 import {InstallGuideModal} from './components/modals/InstallGuideModal';
 import {MathEditorModal} from './components/modals/MathEditorModal';
 import {NewNotebookModal} from './components/modals/NewNotebookModal';
+import {ShortcutsModal} from './components/modals/ShortcutsModal';
 import {UnsavedChangesModal} from './components/modals/UnsavedChangesModal';
 import {
   PrintDocument,
@@ -25,12 +26,15 @@ import {
 } from './components/print/PrintDocument';
 import {StartScreen} from './components/screens/StartScreen';
 import {createNotebookExtensions} from './editor/extensions';
+import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
+import type {PresetMarkJson} from './editor/extensions/presetMarks';
 import {findAllMatchesInNotebook} from './editor/search/notebookSearch';
 import {
   useNotebookHistory,
   type NotebookHistorySnapshot,
 } from './hooks/useNotebookHistory';
+import {usePageFlip} from './hooks/usePageFlip';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {usePWAUpdate} from './hooks/usePWAUpdate';
 import {useTheme} from './hooks/useTheme';
@@ -92,6 +96,8 @@ export default function App() {
   const {isInstallable, isInstalled, install} = usePWAInstall();
   const {hasUpdate, applyUpdate} = usePWAUpdate();
   const {preference: themePreference, setPreference: setThemePreference} = useTheme();
+  const pageFlip = usePageFlip();
+  const {triggerFlip: triggerPageFlip, clearFlip: clearPageFlip} = pageFlip;
   const history = useNotebookHistory();
 
   const [notebook, setNotebook] = useState<NotebookDocument | null>(null);
@@ -116,6 +122,7 @@ export default function App() {
   const [showDeletePageModal, setShowDeletePageModal] = useState(false);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [showExportPdfModal, setShowExportPdfModal] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [printJob, setPrintJob] = useState<PrintJobOptions | null>(null);
   const [mathModal, setMathModal] = useState<{
     open: boolean;
@@ -151,6 +158,8 @@ export default function App() {
   const fileNameRef = useRef<string | null>(null);
   const isDirtyRef = useRef(false);
   const selectedImageRef = useRef<{pageId: string; imageId: string} | null>(null);
+  const presetMarksRef = useRef<PresetMarkJson[] | null>(null);
+  const lastHighlightColorRef = useRef<string>(HIGHLIGHT_COLORS[0].value);
   const assetStoreRef = useRef<Map<string, StoredAssetBlob>>(new Map());
   const assetUrlsRef = useRef<Map<string, string>>(new Map());
   const autosaveTimerRef = useRef<number | null>(null);
@@ -338,11 +347,13 @@ export default function App() {
       setIsDirty(markDirty);
       isDirtyRef.current = markDirty;
       setRevealedIds(new Set());
+      presetMarksRef.current = null;
       setSearchOpen(false);
       setSearchQuery('');
       setSearchActiveIndex(0);
       setShowExportPdfModal(false);
       setPrintJob(null);
+      clearPageFlip();
       setSyncNonce((n) => n + 1);
       if (doc.pages[0]) {
         setPendingFocus({pageId: doc.pages[0].id, position: 'start'});
@@ -941,11 +952,13 @@ export default function App() {
         setIsDirty(false);
         isDirtyRef.current = false;
         setAutosaveFailed(false);
+        presetMarksRef.current = null;
         setSearchOpen(false);
         setSearchQuery('');
         setSearchActiveIndex(0);
         setShowExportPdfModal(false);
         setPrintJob(null);
+        clearPageFlip();
         history.resetHistory();
         void refreshDrafts();
       } else if (action === 'new') {
@@ -959,17 +972,24 @@ export default function App() {
 
   const layoutMode: NotebookLayoutMode = notebook?.meta.pageSettings.layoutMode ?? 'single';
 
-  const jumpToPage = useCallback((index: number, focus = false) => {
-    const doc = notebookRef.current;
-    if (!doc) return;
-    const clamped = Math.max(0, Math.min(doc.pages.length - 1, index));
-    setCurrentPageIndex(clamped);
-    currentPageIndexRef.current = clamped;
-    setSelectedImage(null);
-    if (focus) {
-      setPendingFocus({pageId: doc.pages[clamped].id, position: 'start'});
-    }
-  }, []);
+  const jumpToPage = useCallback(
+    (index: number, focus = false, animate = true) => {
+      const doc = notebookRef.current;
+      if (!doc) return;
+      const clamped = Math.max(0, Math.min(doc.pages.length - 1, index));
+      const prev = currentPageIndexRef.current;
+      if (animate && clamped !== prev) {
+        triggerPageFlip(clamped > prev ? 'next' : 'prev');
+      }
+      setCurrentPageIndex(clamped);
+      currentPageIndexRef.current = clamped;
+      setSelectedImage(null);
+      if (focus) {
+        setPendingFocus({pageId: doc.pages[clamped].id, position: 'start'});
+      }
+    },
+    [triggerPageFlip],
+  );
 
   const handlePrevPage = useCallback(() => {
     const doc = notebookRef.current;
@@ -1082,7 +1102,56 @@ export default function App() {
     [captureSnapshot, history, scheduleAutosave],
   );
 
-  // Global keyboard shortcuts: Ctrl+S, Ctrl+O, Ctrl+Z, Ctrl+Y, PageUp, PageDown, Delete (selected image)
+  const handleStepFontSize = useCallback(
+    (delta: 1 | -1) => {
+      if (!activeEditor || activeEditor.isDestroyed) return;
+      const storedMarksList =
+        activeEditor.state.selection.empty && activeEditor.state.storedMarks !== null
+          ? activeEditor.state.storedMarks
+          : null;
+      const textStyleAttrs = storedMarksList
+        ? (storedMarksList.find((m) => m.type.name === 'textStyle')?.attrs ?? {})
+        : activeEditor.getAttributes('textStyle');
+      const raw = typeof textStyleAttrs.fontSize === 'string' ? textStyleAttrs.fontSize : '';
+      const match = raw.match(/(\d+)/);
+      const current = match ? Number.parseInt(match[1], 10) : DEFAULT_FONT_SIZE;
+
+      let next = current;
+      if (delta === 1) {
+        const bigger = FONT_SIZES.find((sz) => sz > current);
+        next = bigger ?? FONT_SIZES[FONT_SIZES.length - 1];
+      } else {
+        const smaller = [...FONT_SIZES].reverse().find((sz) => sz < current);
+        next = smaller ?? FONT_SIZES[0];
+      }
+
+      activeEditor
+        .chain()
+        .setFontSize(`${next}px`)
+        .focus(undefined, {scrollIntoView: false})
+        .run();
+    },
+    [activeEditor],
+  );
+
+  const handleToggleHighlight = useCallback(() => {
+    if (!activeEditor || activeEditor.isDestroyed) return;
+    if (activeEditor.isActive('highlight')) {
+      activeEditor
+        .chain()
+        .unsetHighlight()
+        .focus(undefined, {scrollIntoView: false})
+        .run();
+    } else {
+      activeEditor
+        .chain()
+        .setHighlight({color: lastHighlightColorRef.current})
+        .focus(undefined, {scrollIntoView: false})
+        .run();
+    }
+  }, [activeEditor]);
+
+  // Global keyboard shortcuts: Ctrl+S/O/Z/Y/F/Shift+>/Shift+</Shift+H, Alt+=/C/PageUp/PageDown, PageUp/PageDown, Delete
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
@@ -1090,6 +1159,7 @@ export default function App() {
         showNewModal ||
         showDeletePageModal ||
         showExportPdfModal ||
+        showShortcutsModal ||
         mathModal.open ||
         pendingAction !== null
       )
@@ -1127,8 +1197,109 @@ export default function App() {
         return;
       }
 
+      // Alt+C toggles redaction tape ("băng che")
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'c') {
+        if (!notebookRef.current || !activeEditor || isInputFocused) return;
+        event.preventDefault();
+        const {from, to} = activeEditor.state.selection;
+        if (from === to && !activeEditor.isActive('redaction')) {
+          showToast('Hãy bôi đen đoạn chữ trước khi nhấn Alt+C để che.');
+          return;
+        }
+        activeEditor.chain().focus().toggleRedaction().run();
+        return;
+      }
+
+      // Alt+PageUp / Alt+PageDown jumps 10 pages backward / forward
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'PageUp') {
+        const current = notebookRef.current;
+        if (!current) return;
+        event.preventDefault();
+        const target = Math.max(0, currentPageIndexRef.current - 10);
+        jumpToPage(target, true);
+        return;
+      }
+
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'PageDown') {
+        const current = notebookRef.current;
+        if (!current) return;
+        event.preventDefault();
+        const target = Math.min(current.pages.length - 1, currentPageIndexRef.current + 10);
+        jumpToPage(target, true);
+        return;
+      }
+
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
+
+      // Ctrl+Shift+> / Ctrl+Shift+< steps font size up / down
+      if (
+        notebookRef.current &&
+        mod &&
+        event.shiftKey &&
+        !event.altKey &&
+        !isInputFocused &&
+        (event.key === '>' || event.code === 'Period')
+      ) {
+        event.preventDefault();
+        handleStepFontSize(1);
+        return;
+      }
+
+      if (
+        notebookRef.current &&
+        mod &&
+        event.shiftKey &&
+        !event.altKey &&
+        !isInputFocused &&
+        (event.key === '<' || event.code === 'Comma')
+      ) {
+        event.preventDefault();
+        handleStepFontSize(-1);
+        return;
+      }
+
+      // Ctrl+Shift+H toggles highlight using last selected color
+      if (notebookRef.current && mod && event.shiftKey && !event.altKey && key === 'h') {
+        if (isInputFocused) return;
+        event.preventDefault();
+        handleToggleHighlight();
+        return;
+      }
+
+      // Ctrl+Plus / Ctrl+Minus / Ctrl+0 zoom shortcuts (skip when Alt is pressed so Alt+= math is untouched)
+      if (
+        notebookRef.current &&
+        mod &&
+        !event.altKey &&
+        (event.key === '+' || event.key === '=' || event.code === 'NumpadAdd')
+      ) {
+        event.preventDefault();
+        handleZoomIn();
+        return;
+      }
+
+      if (
+        notebookRef.current &&
+        mod &&
+        !event.altKey &&
+        (event.key === '-' || event.key === '_' || event.code === 'NumpadSubtract')
+      ) {
+        event.preventDefault();
+        handleZoomOut();
+        return;
+      }
+
+      if (
+        notebookRef.current &&
+        mod &&
+        !event.altKey &&
+        (event.key === '0' || event.code === 'Numpad0')
+      ) {
+        event.preventDefault();
+        handleEnableFitToScreen();
+        return;
+      }
 
       if (mod && key === 's') {
         if (!notebookRef.current) return;
@@ -1206,10 +1377,18 @@ export default function App() {
     handleDeleteImage,
     handlePrevPage,
     handleNextPage,
+    handleStepFontSize,
+    handleToggleHighlight,
+    handleZoomIn,
+    handleZoomOut,
+    handleEnableFitToScreen,
+    jumpToPage,
     requestAction,
     showNewModal,
     showDeletePageModal,
     showExportPdfModal,
+    showShortcutsModal,
+    showToast,
     mathModal.open,
     pendingAction,
   ]);
@@ -1223,6 +1402,7 @@ export default function App() {
         showNewModal ||
         showDeletePageModal ||
         showExportPdfModal ||
+        showShortcutsModal ||
         mathModal.open ||
         pendingAction !== null
       )
@@ -1601,6 +1781,8 @@ export default function App() {
             currentPageBookmarked={Boolean(currentPageObj?.bookmarked)}
             layoutMode={layoutMode}
             showRedMargin={notebook.meta.pageSettings.showRedMargin}
+            pageFlipEnabled={pageFlip.enabled}
+            pageFlipReducedMotion={pageFlip.prefersReducedMotion}
             themePreference={themePreference}
             fitToScreen={fitToScreen}
             zoom={effectiveZoom}
@@ -1627,6 +1809,7 @@ export default function App() {
             onJumpToPage={(idx) => jumpToPage(idx, true)}
             onChangeLayoutMode={handleChangeLayoutMode}
             onToggleRedMargin={handleToggleRedMargin}
+            onTogglePageFlip={pageFlip.toggleEnabled}
             onChangeTheme={setThemePreference}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
@@ -1634,6 +1817,9 @@ export default function App() {
             onEnableFitToScreen={handleEnableFitToScreen}
             onToggleAllRedactions={handleToggleAllRedactions}
             onToggleRedactionMark={handleToggleRedactionMark}
+            onHighlightColorPicked={(color) => {
+              lastHighlightColorRef.current = color;
+            }}
             onInsertMath={handleOpenInsertMath}
             onInsertCodeBlock={handleInsertCodeBlock}
             onPickImageFiles={(files) => {
@@ -1642,6 +1828,7 @@ export default function App() {
                 void handleInsertImageFiles(targetPage.id, files);
               }
             }}
+            onOpenShortcuts={() => setShowShortcutsModal(true)}
             onInstall={() => {
               void install();
             }}
@@ -1654,7 +1841,9 @@ export default function App() {
             hasTwoSheetsInSpread={layoutMode === 'spread'}
             fitToScreen={fitToScreen}
             zoom={effectiveZoom}
+            flipState={pageFlip.flipState}
             onFitZoomChange={setFitZoom}
+            onWheelZoom={handleSetZoomPreset}
           >
             {visibleEntries.map((item) => (
               <NotebookEditor
@@ -1677,6 +1866,7 @@ export default function App() {
                 pendingFocus={pendingFocus}
                 searchQuery={searchOpen ? searchQuery : ''}
                 activeSearchMatch={activeSearchMatch}
+                presetMarksRef={presetMarksRef}
                 getAssetUrl={getAssetUrl}
                 onSelectImage={handleSelectImage}
                 onInsertImageFiles={(pageId, files, dropRatio) => {
@@ -1774,6 +1964,11 @@ export default function App() {
       <InstallGuideModal
         open={showInstallGuide}
         onClose={() => setShowInstallGuide(false)}
+      />
+
+      <ShortcutsModal
+        open={showShortcutsModal}
+        onClose={() => setShowShortcutsModal(false)}
       />
 
       <MathEditorModal

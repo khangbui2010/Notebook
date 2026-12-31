@@ -1,4 +1,5 @@
-import React, {useEffect, useRef} from 'react';
+import React, {useEffect, useLayoutEffect, useRef} from 'react';
+import type {PageFlipState} from '../../hooks/usePageFlip';
 import {
   A5_PAGE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
@@ -10,26 +11,46 @@ interface PageViewportProps {
   hasTwoSheetsInSpread: boolean;
   fitToScreen: boolean;
   zoom: number;
+  flipState: PageFlipState | null;
   onFitZoomChange: (fitScale: number) => void;
+  onWheelZoom: (nextZoom: number) => void;
   children: React.ReactNode;
+}
+
+interface ZoomAnchor {
+  pageX: number;
+  pageY: number;
+  viewportX: number;
+  viewportY: number;
 }
 
 const VIEWPORT_PAD_X = 32;
 const VIEWPORT_PAD_Y = 24;
 const MIN_FIT_SCALE = 0.35;
 const MAX_FIT_SCALE = 1.65;
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 2;
 
 export const PageViewport: React.FC<PageViewportProps> = ({
   layoutMode,
   hasTwoSheetsInSpread,
   fitToScreen,
   zoom,
+  flipState,
   onFitZoomChange,
+  onWheelZoom,
   children,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const pendingAnchorRef = useRef<ZoomAnchor | null>(null);
+
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const onFitZoomChangeRef = useRef(onFitZoomChange);
   onFitZoomChangeRef.current = onFitZoomChange;
+  const onWheelZoomRef = useRef(onWheelZoom);
+  onWheelZoomRef.current = onWheelZoom;
 
   const sheetCount = layoutMode === 'spread' && hasTwoSheetsInSpread ? 2 : 1;
   const contentW = A5_PAGE_WIDTH_PX * sheetCount;
@@ -54,8 +75,81 @@ export const PageViewport: React.FC<PageViewportProps> = ({
     return () => observer.disconnect();
   }, [contentW, contentH]);
 
+  // Ctrl + wheel / touchpad two-finger pinch zoom anchored at the pointer
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+
+      // Always block browser page zoom over the writing surface
+      event.preventDefault();
+      event.stopPropagation();
+
+      if (event.deltaY === 0) return;
+
+      const currentZoom = zoomRef.current;
+      // Smooth continuous factor for touchpad pinch; crisp ~10-12% notch for mouse wheel
+      const sensitivity =
+        event.deltaMode === 1
+          ? 0.04
+          : Math.abs(event.deltaY) >= 50
+            ? 0.0012
+            : 0.006;
+      const factor = Math.exp(-event.deltaY * sensitivity);
+      const nextZoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, Math.round(currentZoom * factor * 1000) / 1000),
+      );
+
+      if (Math.abs(nextZoom - currentZoom) < 0.001) return;
+
+      const stageEl = stageRef.current;
+      if (stageEl) {
+        const containerRect = el.getBoundingClientRect();
+        const stageRect = stageEl.getBoundingClientRect();
+        pendingAnchorRef.current = {
+          pageX: (event.clientX - stageRect.left) / currentZoom,
+          pageY: (event.clientY - stageRect.top) / currentZoom,
+          viewportX: event.clientX - containerRect.left,
+          viewportY: event.clientY - containerRect.top,
+        };
+      }
+
+      onWheelZoomRef.current(nextZoom);
+    };
+
+    el.addEventListener('wheel', handleWheel, {passive: false});
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
+
+  // Re-align scroll position immediately after React commits the new zoom so the point under cursor stays still
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
+
+    const el = containerRef.current;
+    const stageEl = stageRef.current;
+    if (!el || !stageEl) return;
+
+    const containerRect = el.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+
+    const desiredStageLeft = containerRect.left + anchor.viewportX - anchor.pageX * zoom;
+    const desiredStageTop = containerRect.top + anchor.viewportY - anchor.pageY * zoom;
+
+    el.scrollLeft += stageRect.left - desiredStageLeft;
+    el.scrollTop += stageRect.top - desiredStageTop;
+  }, [zoom]);
+
   const scaledW = Math.round(contentW * zoom);
   const scaledH = Math.round(contentH * zoom);
+
+  const flipClass = flipState
+    ? `ntb-flip-${layoutMode === 'spread' ? 'spread' : 'single'}-${flipState.dir}-${flipState.parity}`
+    : '';
 
   return (
     <div
@@ -64,21 +158,22 @@ export const PageViewport: React.FC<PageViewportProps> = ({
         fitToScreen ? 'overflow-hidden' : 'overflow-auto'
       }`}
     >
-      <div className="flex min-h-full min-w-full items-center justify-center px-4 py-3">
-        {/* Exact scaled layout spacer so zero phantom scrollbars appear */}
+      {/* Using m-auto on the spacer instead of items-center/justify-center guarantees all 4 edges stay scrollable when zoomed in */}
+      <div className={`flex min-h-full min-w-full ${fitToScreen ? 'p-3' : 'w-max min-w-full p-6'}`}>
         <div
-          className="relative shrink-0"
+          className="relative m-auto shrink-0"
           style={{
             width: `${scaledW}px`,
             height: `${scaledH}px`,
           }}
         >
           <div
-            className={
+            ref={stageRef}
+            className={`ntb-flip-stage ${
               layoutMode === 'spread'
                 ? 'notebook-spread flex w-fit items-start'
                 : 'flex w-fit items-start'
-            }
+            } ${flipClass}`}
             style={{
               width: `${contentW}px`,
               height: `${contentH}px`,

@@ -59,7 +59,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
           onClick={onPrevPage}
           disabled={!canGoPrev}
           className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-35"
-          title="Trang trước (Page Up)"
+          title="Trang trước (Page Up · Alt+Page Up lùi 10 trang)"
           aria-label="Trang trước"
         >
           <ChevronLeft className="h-4 w-4" strokeWidth={1.9} />
@@ -94,7 +94,7 @@ export const PaginationBar: React.FC<PaginationBarProps> = ({
           onClick={onNextPage}
           disabled={!canGoNext}
           className="inline-flex h-8 items-center gap-1 whitespace-nowrap rounded px-2 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-35"
-          title="Trang sau (Page Down)"
+          title="Trang sau (Page Down · Alt+Page Down tiến 10 trang)"
           aria-label="Trang sau"
         >
           <span className="hidden sm:inline">Sau</span>
