@@ -653,7 +653,9 @@ html.dark .notebook-lined-area .ProseMirror .ntb-code-block {
 .ntb-code-block .hljs-keyword,
 .ntb-code-block .hljs-selector-tag,
 .ntb-code-block .hljs-subst,
-.ntb-code-block .hljs-built_in { color: var(--tok-keyword); }
+.ntb-code-block .hljs-meta { color: var(--tok-keyword); }
+.ntb-code-block .hljs-built_in,
+.ntb-code-block .hljs-type { color: var(--tok-type, #267f99); }
 .ntb-code-block .hljs-string,
 .ntb-code-block .hljs-doctag,
 .ntb-code-block .hljs-regexp { color: var(--tok-string); }
@@ -666,8 +668,50 @@ html.dark .notebook-lined-area .ProseMirror .ntb-code-block {
 .ntb-code-block .hljs-attr,
 .ntb-code-block .hljs-attribute,
 .ntb-code-block .hljs-variable,
-.ntb-code-block .hljs-params,
-.ntb-code-block .hljs-type { color: var(--tok-attr); }
+.ntb-code-block .hljs-params { color: var(--tok-attr); }
+
+/* CodeMirror 6 wrapper & IDE utilities */
+.ntb-cm-wrapper .ntb-code-copy-btn.ntb-cm-btn-active {
+  background-color: rgba(30, 58, 95, 0.14);
+  color: var(--accent, #1e3a5f);
+  border-color: rgba(30, 58, 95, 0.25);
+}
+
+html.dark .ntb-cm-wrapper .ntb-code-copy-btn.ntb-cm-btn-active {
+  background-color: rgba(147, 197, 253, 0.18);
+  color: #93c5fd;
+  border-color: rgba(147, 197, 253, 0.32);
+}
+
+.ntb-cm-host .cm-editor {
+  outline: none;
+}
+
+.ntb-cm-host .cm-scroller {
+  overscroll-behavior: contain;
+}
+
+/* Bracket pair colorization (VS Code Light+ & Dark+) */
+.ntb-cm-bracket-0 { color: #b8860b !important; }
+.ntb-cm-bracket-1 { color: #8e24aa !important; }
+.ntb-cm-bracket-2 { color: #1565c0 !important; }
+.ntb-cm-bracket-3 { color: #00838f !important; }
+.ntb-cm-bracket-4 { color: #c65102 !important; }
+.ntb-cm-bracket-5 { color: #2e7d32 !important; }
+
+html.dark .ntb-cm-bracket-0 { color: #ffd700 !important; }
+html.dark .ntb-cm-bracket-1 { color: #da70d6 !important; }
+html.dark .ntb-cm-bracket-2 { color: #179fff !important; }
+html.dark .ntb-cm-bracket-3 { color: #4ec9b0 !important; }
+html.dark .ntb-cm-bracket-4 { color: #ff9e64 !important; }
+html.dark .ntb-cm-bracket-5 { color: #9ece6a !important; }
+
+/* Notebook Ctrl+F match highlight inside CodeMirror */
+.ntb-cm-notebook-search {
+  background-color: rgba(250, 204, 21, 0.45);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.45);
+}
 
 /* Ctrl+F Search match highlights (zero line-height drift) */
 .notebook-lined-area .ProseMirror .ntb-search-match {
@@ -1229,17 +1273,18 @@ a:focus-visible {
 
 .ntb-print-root .notebook-lined-area .ProseMirror .ntb-code-block,
 .ntb-print-root .ntb-float-code-block {
-  --code-bg: #f4f1ea !important;
+  --code-bg: #f8f6f0 !important;
   --code-header-bg: #ebe6da !important;
   --code-border: #d5cdbc !important;
   --code-ink: #1f242b !important;
   --code-muted: #5f6773 !important;
-  --tok-comment: #6a737d !important;
-  --tok-keyword: #a626a4 !important;
-  --tok-string: #2b7a38 !important;
-  --tok-number: #b45309 !important;
-  --tok-title: #1d4ed8 !important;
-  --tok-attr: #9a3412 !important;
+  --tok-comment: #008000 !important;
+  --tok-keyword: #0000ff !important;
+  --tok-type: #267f99 !important;
+  --tok-string: #a31515 !important;
+  --tok-number: #098658 !important;
+  --tok-title: #795e26 !important;
+  --tok-attr: #001080 !important;
 }
 
 /* Vector graph theme tokens (light / dark) */

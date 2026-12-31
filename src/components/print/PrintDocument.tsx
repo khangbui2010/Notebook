@@ -148,7 +148,7 @@ const PrintMathBlock: React.FC<{latex: string}> = ({latex}) => {
     const inner = innerRef.current;
     if (!outer || !inner) return;
     renderLatexIntoElement(inner, latex, true);
-    const naturalH = inner.getBoundingClientRect().height;
+    const naturalH = inner.offsetHeight;
     const lines = Math.max(2, Math.ceil((naturalH + 8) / A5_LINE_HEIGHT_PX));
     outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
   }, [latex]);
@@ -217,7 +217,7 @@ const PrintCodeBlock: React.FC<{language: string; code: string}> = ({language, c
     const outer = outerRef.current;
     const inner = innerRef.current;
     if (!outer || !inner) return;
-    const naturalH = inner.getBoundingClientRect().height;
+    const naturalH = inner.offsetHeight;
     const lines = Math.max(2, Math.ceil(naturalH / A5_LINE_HEIGHT_PX));
     outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
   }, [code, safeLang]);

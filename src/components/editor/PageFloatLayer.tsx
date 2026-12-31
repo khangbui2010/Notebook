@@ -1,18 +1,11 @@
-import {
-  Check,
-  Copy,
-  CornerDownLeft,
-  GripHorizontal,
-  Pencil,
-  Trash2,
-} from 'lucide-react';
-import React, {useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import {CornerDownLeft, GripHorizontal, Pencil, Trash2} from 'lucide-react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   ALLOWED_CODE_LANGUAGES,
-  CODE_LANGUAGES,
   lowlight,
 } from '../../editor/extensions/codeBlock';
 import {renderLatexIntoElement} from '../../editor/extensions/math';
+import {CodeMirrorCodeEditor} from '../common/CodeMirrorCodeEditor';
 import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
@@ -118,6 +111,7 @@ interface PageFloatLayerProps {
   pageId: string;
   floats: NotebookPageFloat[];
   selectedFloat: SelectedFloatTarget | null;
+  searchQuery?: string;
   onSelectFloat: (target: SelectedFloatTarget | null) => void;
   onUpdateFloatGeometry: (
     pageId: string,
@@ -156,141 +150,36 @@ export const HighlightedCodeStatic: React.FC<{language: string; code: string}> =
 
 interface CodeFloatBodyProps {
   fl: NotebookPageCodeFloat;
+  searchQuery?: string;
   onUpdateCode: (patch: Partial<Pick<NotebookPageCodeFloat, 'code' | 'language'>>, coalesceKey?: string) => void;
   onHeightChange: (h: number) => void;
 }
 
-const CodeFloatBody: React.FC<CodeFloatBodyProps> = ({fl, onUpdateCode, onHeightChange}) => {
-  const innerRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [copied, setCopied] = useState(false);
-
-  const safeLang = ALLOWED_CODE_LANGUAGES.has(fl.language) ? fl.language : 'plaintext';
-
-  useLayoutEffect(() => {
-    const el = innerRef.current;
-    if (!el) return;
-    const measure = () => {
-      const h = el.getBoundingClientRect().height;
-      const snapped = Math.max(2, Math.ceil((h - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+const CodeFloatBody: React.FC<CodeFloatBodyProps> = ({
+  fl,
+  searchQuery = '',
+  onUpdateCode,
+  onHeightChange,
+}) => {
+  const handleHeightChange = useCallback(
+    (naturalH: number) => {
+      // naturalH comes directly from offsetHeight inside CodeMirrorCodeEditor (zoom-invariant)
+      const snapped = Math.max(2, Math.ceil((naturalH - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
       onHeightChange(snapped);
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [fl.code, fl.width, onHeightChange]);
-
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(fl.code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Fallback
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      e.stopPropagation();
-      const ta = e.currentTarget;
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      if (e.shiftKey) {
-        const before = fl.code.slice(0, start);
-        const lineStart = before.lastIndexOf('\n') + 1;
-        const line = fl.code.slice(lineStart);
-        let remove = 0;
-        if (line.startsWith('  ')) remove = 2;
-        else if (line.startsWith(' ') || line.startsWith('\t')) remove = 1;
-        if (remove > 0) {
-          const next = fl.code.slice(0, lineStart) + fl.code.slice(lineStart + remove);
-          onUpdateCode({code: next}, `fcode:${fl.id}`);
-          window.requestAnimationFrame(() => {
-            ta.selectionStart = Math.max(lineStart, start - remove);
-            ta.selectionEnd = Math.max(lineStart, end - remove);
-          });
-        }
-      } else {
-        const next = fl.code.slice(0, start) + '  ' + fl.code.slice(end);
-        onUpdateCode({code: next}, `fcode:${fl.id}`);
-        window.requestAnimationFrame(() => {
-          ta.selectionStart = start + 2;
-          ta.selectionEnd = start + 2;
-        });
-      }
-    }
-  };
+    },
+    [onHeightChange],
+  );
 
   return (
-    <div ref={innerRef} className="ntb-code-block ntb-float-code-block w-full">
-      <div className="ntb-code-header">
-        <select
-          value={safeLang}
-          onChange={(e) => onUpdateCode({language: e.target.value})}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="ntb-code-lang-select"
-          aria-label="Ngôn ngữ lập trình"
-        >
-          {CODE_LANGUAGES.map((l) => (
-            <option key={l.value} value={l.value}>
-              {l.label}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={handleCopy}
-          className="ntb-code-copy-btn"
-          title="Sao chép mã nguồn"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3 w-3" strokeWidth={2.2} />
-              <span>Đã sao chép</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3 w-3" strokeWidth={1.9} />
-              <span>Sao chép</span>
-            </>
-          )}
-        </button>
-      </div>
-      <div
-        className="ntb-float-code-editor relative"
-        onPointerDown={(e) => {
-          // Clicking/dragging inside code selects text and types — NEVER drags the block!
-          e.stopPropagation();
-        }}
-      >
-        <pre className="ntb-code-pre pointer-events-none select-none overflow-hidden whitespace-pre-wrap break-words" aria-hidden="true">
-          <HighlightedCodeStatic language={safeLang} code={fl.code ? `${fl.code}${fl.code.endsWith('\n') ? ' ' : ''}` : ' '} />
-        </pre>
-        <textarea
-          ref={textareaRef}
-          value={fl.code}
-          onChange={(e) => onUpdateCode({code: e.target.value}, `fcode:${fl.id}`)}
-          onKeyDown={handleKeyDown}
-          spellCheck={false}
-          placeholder="Nhập mã nguồn…"
-          className="ntb-float-code-textarea absolute inset-0 h-full w-full resize-none overflow-hidden bg-transparent text-transparent caret-[var(--code-ink)] outline-none whitespace-pre-wrap break-words"
-          style={{
-            padding: '8px 10px',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-            fontSize: '13px',
-            lineHeight: '20px',
-            tabSize: 2,
-          }}
-        />
-      </div>
-    </div>
+    <CodeMirrorCodeEditor
+      value={fl.code}
+      language={fl.language}
+      onChange={(nextCode) => onUpdateCode({code: nextCode}, `fcode:${fl.id}`)}
+      onLanguageChange={(nextLang) => onUpdateCode({language: nextLang})}
+      onHeightChange={handleHeightChange}
+      searchQuery={searchQuery}
+      isFloat
+    />
   );
 };
 
@@ -309,12 +198,20 @@ const MathFloatBody: React.FC<MathFloatBodyProps> = ({fl, onDoubleClick, onHeigh
     const outer = outerRef.current;
     if (!inner || !outer) return;
     renderLatexIntoElement(inner, fl.latex, true);
-    const raf = window.requestAnimationFrame(() => {
-      const h = inner.getBoundingClientRect().height;
+    const measure = () => {
+      if (!katexRef.current) return;
+      // Measure un-transformed layout height with offsetHeight so zoom never skews frame height
+      const h = katexRef.current.offsetHeight;
       const snapped = Math.max(2, Math.ceil((h + 10) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
       onHeightChange(snapped);
-    });
-    return () => window.cancelAnimationFrame(raf);
+    };
+    const raf = window.requestAnimationFrame(measure);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(inner);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
   }, [fl.latex, fl.width, onHeightChange]);
 
   return (
@@ -336,6 +233,7 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
   pageId,
   floats,
   selectedFloat,
+  searchQuery = '',
   onSelectFloat,
   onUpdateFloatGeometry,
   onUpdateCodeFloat,
@@ -691,6 +589,7 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
             {fl.kind === 'code' ? (
               <CodeFloatBody
                 fl={fl}
+                searchQuery={searchQuery}
                 onUpdateCode={(patch, key) => onUpdateCodeFloat(pageId, fl.id, patch, key)}
                 onHeightChange={(h) => recordHeight(fl.id, h)}
               />

@@ -353,7 +353,7 @@ function isInteractiveEditorTarget(target: HTMLElement | null): boolean {
   if (!target) return false;
   return Boolean(
     target.closest(
-      '.ntb-redaction, .ntb-math-inline, .ntb-math-block, .ntb-code-block-outer, pre, button, input, select, textarea, a',
+      '.ntb-redaction, .ntb-math-inline, .ntb-math-block, .ntb-code-block-outer, .ntb-code-block, .cm-editor, pre, button, input, select, textarea, a',
     ),
   );
 }
@@ -1628,6 +1628,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         pageId={page.id}
         floats={page.floats ?? []}
         selectedFloat={selectedFloat}
+        searchQuery={searchQuery}
         onSelectFloat={onSelectFloat}
         onUpdateFloatGeometry={onUpdateFloatGeometry}
         onUpdateCodeFloat={onUpdateCodeFloat}

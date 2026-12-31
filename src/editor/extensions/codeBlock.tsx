@@ -1,9 +1,11 @@
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
-import {NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps} from '@tiptap/react';
+import {Fragment} from '@tiptap/pm/model';
+import {NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps} from '@tiptap/react';
 import bash from 'highlight.js/lib/languages/bash';
 import c from 'highlight.js/lib/languages/c';
 import cpp from 'highlight.js/lib/languages/cpp';
 import css from 'highlight.js/lib/languages/css';
+import delphi from 'highlight.js/lib/languages/delphi';
 import java from 'highlight.js/lib/languages/java';
 import javascript from 'highlight.js/lib/languages/javascript';
 import json from 'highlight.js/lib/languages/json';
@@ -12,27 +14,19 @@ import sql from 'highlight.js/lib/languages/sql';
 import typescript from 'highlight.js/lib/languages/typescript';
 import xml from 'highlight.js/lib/languages/xml';
 import {createLowlight} from 'lowlight';
-import {Check, Copy} from 'lucide-react';
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {CodeMirrorCodeEditor} from '../../components/common/CodeMirrorCodeEditor';
 import {A5_LINE_HEIGHT_PX} from '../../types/notebook';
+import {
+  ALLOWED_CODE_LANGUAGES,
+  CODE_LABEL_MAP,
+  CODE_LANGUAGES,
+} from '../code/codeConfig';
+import {searchHighlightPluginKey} from './searchHighlight';
 
-export const CODE_LANGUAGES: Array<{value: string; label: string}> = [
-  {value: 'plaintext', label: 'Văn bản thuần'},
-  {value: 'javascript', label: 'JavaScript'},
-  {value: 'typescript', label: 'TypeScript'},
-  {value: 'python', label: 'Python'},
-  {value: 'html', label: 'HTML / XML'},
-  {value: 'css', label: 'CSS'},
-  {value: 'json', label: 'JSON'},
-  {value: 'c', label: 'C'},
-  {value: 'cpp', label: 'C++'},
-  {value: 'java', label: 'Java'},
-  {value: 'sql', label: 'SQL'},
-  {value: 'bash', label: 'Bash / Shell'},
-];
+export {ALLOWED_CODE_LANGUAGES, CODE_LABEL_MAP, CODE_LANGUAGES};
 
-export const ALLOWED_CODE_LANGUAGES = new Set(CODE_LANGUAGES.map((l) => l.value));
-
+// Retained solely for synchronous static syntax highlighting during PDF export (PrintDocument)
 export const lowlight = createLowlight();
 lowlight.register({
   javascript,
@@ -45,109 +39,95 @@ lowlight.register({
   c,
   cpp,
   java,
+  pascal: delphi,
   sql,
   bash,
 });
 
-const CodeBlockNodeView: React.FC<NodeViewProps> = ({node, updateAttributes}) => {
+const CodeBlockNodeView: React.FC<NodeViewProps> = ({
+  node,
+  editor,
+  getPos,
+  updateAttributes,
+}) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
-  const innerRef = useRef<HTMLDivElement>(null);
-  const [copied, setCopied] = useState(false);
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => searchHighlightPluginKey.getState(editor.state)?.query ?? '',
+  );
 
   const language =
     typeof node.attrs.language === 'string' && ALLOWED_CODE_LANGUAGES.has(node.attrs.language)
       ? node.attrs.language
       : 'plaintext';
 
-  // Snap outer wrapper height to an exact multiple of the ruled line height (27px)
-  // so subsequent paragraphs stay perfectly locked on the horizontal notebook lines.
+  const codeText = node.textContent ?? '';
+
+  // Subscribe to notebook Ctrl+F query state so matches highlight inside inline CodeMirror blocks
   useEffect(() => {
-    const outer = wrapperRef.current;
-    const inner = innerRef.current;
-    if (!outer || !inner) return;
-
-    const snap = () => {
-      const naturalH = inner.getBoundingClientRect().height;
-      const lines = Math.max(2, Math.ceil(naturalH / A5_LINE_HEIGHT_PX));
-      const targetH = lines * A5_LINE_HEIGHT_PX;
-      outer.style.height = `${targetH}px`;
+    const syncSearch = () => {
+      if (editor.isDestroyed) return;
+      const next = searchHighlightPluginKey.getState(editor.state)?.query ?? '';
+      setSearchQuery((prev) => (prev === next ? prev : next));
     };
+    syncSearch();
+    editor.on('transaction', syncSearch);
+    return () => {
+      editor.off('transaction', syncSearch);
+    };
+  }, [editor]);
 
-    snap();
-    const observer = new ResizeObserver(snap);
-    observer.observe(inner);
-    return () => observer.disconnect();
+  // Snap outer wrapper height to an exact multiple of the ruled line height (27px)
+  // using offsetHeight (zoom-invariant, never getBoundingClientRect).
+  const handleHeightChange = useCallback((naturalH: number) => {
+    const outer = wrapperRef.current;
+    if (!outer) return;
+    const lines = Math.max(2, Math.ceil((naturalH - 0.5) / A5_LINE_HEIGHT_PX));
+    outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
   }, []);
 
-  const handleCopy = async (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const codeText = node.textContent || '';
-    try {
-      await navigator.clipboard.writeText(codeText);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Fallback copy via temporary textarea
-      const ta = document.createElement('textarea');
-      ta.value = codeText;
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
-      } finally {
-        document.body.removeChild(ta);
-      }
-    }
-  };
+  const handleCodeChange = useCallback(
+    (nextCode: string) => {
+      if (editor.isDestroyed) return;
+      const pos = typeof getPos === 'function' ? getPos() : undefined;
+      if (typeof pos !== 'number') return;
+
+      const currentNode = editor.state.doc.nodeAt(pos);
+      if (!currentNode || currentNode.type.name !== 'codeBlock') return;
+      if (currentNode.textContent === nextCode) return;
+
+      const start = pos + 1;
+      const end = pos + currentNode.nodeSize - 1;
+      const replacement = nextCode.length > 0 ? editor.schema.text(nextCode) : Fragment.empty;
+      const tr = editor.state.tr
+        .replaceWith(start, end, replacement)
+        .setMeta('cmCodeOrigin', true);
+      editor.view.dispatch(tr);
+    },
+    [editor, getPos],
+  );
+
+  const handleLanguageChange = useCallback(
+    (nextLang: string) => {
+      updateAttributes({language: nextLang});
+    },
+    [updateAttributes],
+  );
 
   return (
-    <NodeViewWrapper as="div" ref={wrapperRef} className="ntb-code-block-outer">
-      <div ref={innerRef} className="ntb-code-block">
-        <div className="ntb-code-header" contentEditable={false}>
-          <select
-            value={language}
-            onChange={(e) => updateAttributes({language: e.target.value})}
-            className="ntb-code-lang-select"
-            aria-label="Ngôn ngữ lập trình"
-            title="Chọn ngôn ngữ để tô màu cú pháp"
-          >
-            {CODE_LANGUAGES.map((lang) => (
-              <option key={lang.value} value={lang.value}>
-                {lang.label}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={handleCopy}
-            className="ntb-code-copy-btn"
-            title="Sao chép mã nguồn"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3 w-3" strokeWidth={2.2} />
-                <span>Đã sao chép</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3 w-3" strokeWidth={1.9} />
-                <span>Sao chép</span>
-              </>
-            )}
-          </button>
-        </div>
-
-        <pre className="ntb-code-pre">
-          <NodeViewContent<'code'> as="code" className={`hljs language-${language}`} />
-        </pre>
-      </div>
+    <NodeViewWrapper
+      as="div"
+      ref={wrapperRef}
+      className="ntb-code-block-outer"
+      contentEditable={false}
+    >
+      <CodeMirrorCodeEditor
+        value={codeText}
+        language={language}
+        onChange={handleCodeChange}
+        onLanguageChange={handleLanguageChange}
+        onHeightChange={handleHeightChange}
+        searchQuery={searchQuery}
+      />
     </NodeViewWrapper>
   );
 };
@@ -180,49 +160,16 @@ export const NotebookCodeBlock = CodeBlockLowlight.extend({
     };
   },
 
-  addKeyboardShortcuts() {
-    return {
-      Tab: () => {
-        if (this.editor.view.composing) return false;
-        if (!this.editor.isActive(this.name)) return false;
-        this.editor.commands.insertContent('  ');
-        return true;
-      },
-      'Shift-Tab': () => {
-        if (this.editor.view.composing) return false;
-        if (!this.editor.isActive(this.name)) return false;
-
-        const {state, dispatch} = this.editor.view;
-        const {$from} = state.selection;
-        if (!$from.parent || $from.parent.type.name !== this.name) return false;
-
-        const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\n', '');
-        const lineStartInNode = textBefore.lastIndexOf('\n') + 1;
-        const blockStart = $from.start();
-        const lineStartPos = blockStart + lineStartInNode;
-        const lineTextAfterStart = $from.parent.textBetween(
-          lineStartInNode,
-          $from.parent.content.size,
-          '\n',
-          '',
-        );
-
-        let removeCount = 0;
-        if (lineTextAfterStart.startsWith('  ')) removeCount = 2;
-        else if (lineTextAfterStart.startsWith(' ') || lineTextAfterStart.startsWith('\t')) {
-          removeCount = 1;
-        }
-
-        if (removeCount > 0) {
-          dispatch(state.tr.delete(lineStartPos, lineStartPos + removeCount));
-        }
-        return true;
-      },
-    };
-  },
-
   addNodeView() {
-    return ReactNodeViewRenderer(CodeBlockNodeView);
+    return ReactNodeViewRenderer(CodeBlockNodeView, {
+      stopEvent: ({event}) => {
+        const target = event.target as HTMLElement | null;
+        if (!target) return false;
+        // Let CodeMirror & header controls handle their own events without TipTap interfering
+        return Boolean(target.closest('.ntb-code-block'));
+      },
+      ignoreMutation: () => true,
+    });
   },
 }).configure({
   lowlight,

@@ -3022,12 +3022,15 @@ export default function App() {
         return;
 
       const target = event.target as HTMLElement | null;
+      const isCodeMirrorFocused = Boolean(target?.closest('.cm-editor'));
       const isInputFocused =
-        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        isCodeMirrorFocused;
 
       // Alt+= opens Math formula editor
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === '=') {
-        if (!notebookRef.current || !activeEditor) return;
+        if (!notebookRef.current || !activeEditor || isCodeMirrorFocused) return;
         event.preventDefault();
         const sel = activeEditor.state.selection as {node?: any; from: number};
         if (
@@ -3068,6 +3071,7 @@ export default function App() {
 
       // Alt+PageUp / Alt+PageDown jumps 10 pages backward / forward
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'PageUp') {
+        if (isCodeMirrorFocused) return;
         const current = notebookRef.current;
         if (!current) return;
         event.preventDefault();
@@ -3077,6 +3081,7 @@ export default function App() {
       }
 
       if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'PageDown') {
+        if (isCodeMirrorFocused) return;
         const current = notebookRef.current;
         if (!current) return;
         event.preventDefault();
@@ -3203,6 +3208,7 @@ export default function App() {
       }
 
       if (notebookRef.current && mod && key === 'f') {
+        if (isCodeMirrorFocused) return;
         event.preventDefault();
         setSearchOpen(true);
         setSearchFocusNonce((n) => n + 1);
