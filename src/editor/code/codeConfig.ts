@@ -24,6 +24,25 @@ export const CODE_LABEL_MAP = new Map(CODE_LANGUAGES.map((l) => [l.value, l.labe
 
 export const AUTOCOMPLETE_PREF_KEY = 'ntb-code-autocomplete';
 export const WORD_WRAP_PREF_KEY = 'ntb-code-word-wrap';
+export const INDENT_MODE_PREF_KEY = 'ntb-code-indent-mode';
+
+export type CodeIndentMode = '2' | '4' | 'tab';
+
+export const CODE_INDENT_OPTIONS: Array<{value: CodeIndentMode; label: string; title: string}> = [
+  {value: '2', label: '2', title: 'Thụt lề 2 dấu cách'},
+  {value: '4', label: '4', title: 'Thụt lề 4 dấu cách'},
+  {value: 'tab', label: 'Tab', title: 'Thụt lề bằng ký tự Tab (rộng 4)'},
+];
+
+export function getIndentUnitString(mode: CodeIndentMode): string {
+  if (mode === '2') return '  ';
+  if (mode === 'tab') return '\t';
+  return '    ';
+}
+
+export function getTabSize(mode: CodeIndentMode): number {
+  return mode === '2' ? 2 : 4;
+}
 
 const languageExtensionCache = new Map<string, Extension>();
 
@@ -198,47 +217,57 @@ const LANGUAGE_KEYWORDS: Record<string, string[]> = {
   ],
 };
 
-function getLanguageSnippets(language: string): Completion[] {
+function applySnippetIndent(template: string, unit: string): string {
+  if (unit === '  ') return template;
+  return template
+    .split('\n')
+    .map((line) => line.replace(/^(?:  )+/, (m) => unit.repeat(m.length / 2)))
+    .join('\n');
+}
+
+function getLanguageSnippets(language: string, indentUnitStr: string): Completion[] {
+  const s = (tpl: string, opt: Completion): Completion =>
+    snippetCompletion(applySnippetIndent(tpl, indentUnitStr), opt);
   switch (language) {
     case 'cpp':
       return [
-        snippetCompletion('#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n  ${}\n  return 0;\n}', {
+        s('#include <bits/stdc++.h>\nusing namespace std;\n\nint main() {\n  ${}\n  return 0;\n}', {
           label: 'main',
           detail: 'Khung C++ main',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
+        s('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
           label: 'for',
           detail: 'Vòng lặp for',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if (${condition}) {\n  ${}\n}', {
+        s('if (${condition}) {\n  ${}\n}', {
           label: 'if',
           detail: 'Câu lệnh if',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('if (${condition}) {\n  ${}\n} else {\n  ${}\n}', {
+        s('if (${condition}) {\n  ${}\n} else {\n  ${}\n}', {
           label: 'ifelse',
           detail: 'if / else',
           type: 'snippet',
           boost: 16,
         }),
-        snippetCompletion('while (${condition}) {\n  ${}\n}', {
+        s('while (${condition}) {\n  ${}\n}', {
           label: 'while',
           detail: 'Vòng lặp while',
           type: 'snippet',
           boost: 15,
         }),
-        snippetCompletion('cout << ${value} << "\\n";', {
+        s('cout << ${value} << "\\n";', {
           label: 'cout',
           detail: 'In ra stdout',
           type: 'snippet',
           boost: 14,
         }),
-        snippetCompletion('#include <${iostream}>', {
+        s('#include <${iostream}>', {
           label: '#include',
           detail: 'Nạp thư viện',
           type: 'snippet',
@@ -247,31 +276,31 @@ function getLanguageSnippets(language: string): Completion[] {
       ];
     case 'c':
       return [
-        snippetCompletion('#include <stdio.h>\n\nint main(void) {\n  ${}\n  return 0;\n}', {
+        s('#include <stdio.h>\n\nint main(void) {\n  ${}\n  return 0;\n}', {
           label: 'main',
           detail: 'Khung C main',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
+        s('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
           label: 'for',
           detail: 'Vòng lặp for',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if (${condition}) {\n  ${}\n}', {
+        s('if (${condition}) {\n  ${}\n}', {
           label: 'if',
           detail: 'Câu lệnh if',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('while (${condition}) {\n  ${}\n}', {
+        s('while (${condition}) {\n  ${}\n}', {
           label: 'while',
           detail: 'Vòng lặp while',
           type: 'snippet',
           boost: 15,
         }),
-        snippetCompletion('printf("${%d\\n}", ${x});', {
+        s('printf("${%d\\n}", ${x});', {
           label: 'printf',
           detail: 'In ra màn hình',
           type: 'snippet',
@@ -280,31 +309,31 @@ function getLanguageSnippets(language: string): Completion[] {
       ];
     case 'python':
       return [
-        snippetCompletion('if __name__ == "__main__":\n  ${}', {
+        s('if __name__ == "__main__":\n  ${}', {
           label: 'main',
           detail: 'Điểm vào Python',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for ${i} in range(${n}):\n  ${}', {
+        s('for ${i} in range(${n}):\n  ${}', {
           label: 'for',
           detail: 'Vòng lặp for range',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if ${condition}:\n  ${}', {
+        s('if ${condition}:\n  ${}', {
           label: 'if',
           detail: 'Câu lệnh if',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('def ${name}(${params}):\n  ${pass}', {
+        s('def ${name}(${params}):\n  ${pass}', {
           label: 'def',
           detail: 'Định nghĩa hàm',
           type: 'snippet',
           boost: 16,
         }),
-        snippetCompletion('while ${condition}:\n  ${}', {
+        s('while ${condition}:\n  ${}', {
           label: 'while',
           detail: 'Vòng lặp while',
           type: 'snippet',
@@ -313,25 +342,25 @@ function getLanguageSnippets(language: string): Completion[] {
       ];
     case 'java':
       return [
-        snippetCompletion('public class ${Main} {\n  public static void main(String[] args) {\n    ${}\n  }\n}', {
+        s('public class ${Main} {\n  public static void main(String[] args) {\n    ${}\n  }\n}', {
           label: 'main',
           detail: 'Khung Java main',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
+        s('for (int ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
           label: 'for',
           detail: 'Vòng lặp for',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if (${condition}) {\n  ${}\n}', {
+        s('if (${condition}) {\n  ${}\n}', {
           label: 'if',
           detail: 'Câu lệnh if',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('System.out.println(${x});', {
+        s('System.out.println(${x});', {
           label: 'sout',
           detail: 'System.out.println',
           type: 'snippet',
@@ -340,25 +369,25 @@ function getLanguageSnippets(language: string): Completion[] {
       ];
     case 'pascal':
       return [
-        snippetCompletion('program ${Main};\nbegin\n  ${}\nend.', {
+        s('program ${Main};\nbegin\n  ${}\nend.', {
           label: 'main',
           detail: 'Khung chương trình Pascal',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for ${i} := 1 to ${n} do\nbegin\n  ${}\nend;', {
+        s('for ${i} := 1 to ${n} do\nbegin\n  ${}\nend;', {
           label: 'for',
           detail: 'Vòng lặp for..to..do',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if ${condition} then\nbegin\n  ${}\nend;', {
+        s('if ${condition} then\nbegin\n  ${}\nend;', {
           label: 'if',
           detail: 'Câu lệnh if..then',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('while ${condition} do\nbegin\n  ${}\nend;', {
+        s('while ${condition} do\nbegin\n  ${}\nend;', {
           label: 'while',
           detail: 'Vòng lặp while..do',
           type: 'snippet',
@@ -368,25 +397,25 @@ function getLanguageSnippets(language: string): Completion[] {
     case 'javascript':
     case 'typescript':
       return [
-        snippetCompletion('function ${main}() {\n  ${}\n}', {
+        s('function ${main}() {\n  ${}\n}', {
           label: 'main',
           detail: 'Hàm chính',
           type: 'snippet',
           boost: 20,
         }),
-        snippetCompletion('for (let ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
+        s('for (let ${i} = 0; ${i} < ${n}; ${i}++) {\n  ${}\n}', {
           label: 'for',
           detail: 'Vòng lặp for',
           type: 'snippet',
           boost: 18,
         }),
-        snippetCompletion('if (${condition}) {\n  ${}\n}', {
+        s('if (${condition}) {\n  ${}\n}', {
           label: 'if',
           detail: 'Câu lệnh if',
           type: 'snippet',
           boost: 17,
         }),
-        snippetCompletion('console.log(${value});', {
+        s('console.log(${value});', {
           label: 'log',
           detail: 'console.log',
           type: 'snippet',
@@ -398,13 +427,16 @@ function getLanguageSnippets(language: string): Completion[] {
   }
 }
 
-export function createCodeCompletionSource(language: string) {
+export function createCodeCompletionSource(
+  language: string,
+  indentMode: CodeIndentMode = '4',
+) {
   const safeLang = ALLOWED_CODE_LANGUAGES.has(language) ? language : 'plaintext';
   const keywordOptions: Completion[] = (LANGUAGE_KEYWORDS[safeLang] ?? []).map((kw) => ({
     label: kw,
     type: kw.startsWith('#') ? 'meta' : 'keyword',
   }));
-  const snippetOptions = getLanguageSnippets(safeLang);
+  const snippetOptions = getLanguageSnippets(safeLang, getIndentUnitString(indentMode));
 
   return (context: CompletionContext): CompletionResult | null => {
     const word = context.matchBefore(/[#A-Za-z_][\w]*/);
@@ -465,6 +497,24 @@ export function readBoolPref(key: string, fallback: boolean): boolean {
 export function writeBoolPref(key: string, value: boolean): void {
   try {
     window.localStorage.setItem(key, value ? '1' : '0');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function readIndentModePref(): CodeIndentMode {
+  try {
+    const val = window.localStorage.getItem(INDENT_MODE_PREF_KEY);
+    if (val === '2' || val === '4' || val === 'tab') return val;
+    return '4';
+  } catch {
+    return '4';
+  }
+}
+
+export function writeIndentModePref(mode: CodeIndentMode): void {
+  try {
+    window.localStorage.setItem(INDENT_MODE_PREF_KEY, mode);
   } catch {
     // Ignore storage errors
   }

@@ -572,11 +572,12 @@ html.dark .notebook-lined-area .ProseMirror .ntb-code-block {
 
 .notebook-lined-area .ProseMirror .ntb-code-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  height: 28px;
-  padding: 0 8px;
+  gap: 4px 8px;
+  min-height: 28px;
+  padding: 3px 8px;
   background-color: var(--code-header-bg);
   border-bottom: 1px solid var(--code-border);
   font-family: var(--ui-font);
@@ -627,7 +628,7 @@ html.dark .notebook-lined-area .ProseMirror .ntb-code-block {
   line-height: 20px;
   white-space: pre;
   word-break: normal;
-  tab-size: 2;
+  tab-size: 4;
 }
 
 /* Fallback styling for un-decorated offscreen pagination measurement <pre> */
@@ -681,6 +682,49 @@ html.dark .ntb-cm-wrapper .ntb-code-copy-btn.ntb-cm-btn-active {
   background-color: rgba(147, 197, 253, 0.18);
   color: #93c5fd;
   border-color: rgba(147, 197, 253, 0.32);
+}
+
+.ntb-cm-indent-group {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 1px;
+  border-radius: 4px;
+  border: 1px solid var(--code-border);
+  background-color: var(--surface-input);
+  flex-shrink: 0;
+}
+
+.ntb-cm-indent-btn {
+  height: 16px;
+  min-width: 18px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--code-muted);
+  font-family: var(--ui-font);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ntb-cm-indent-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--chrome-hover);
+}
+
+.ntb-cm-indent-btn.ntb-cm-indent-btn-active {
+  background-color: rgba(30, 58, 95, 0.14);
+  color: var(--accent, #1e3a5f);
+  font-weight: 600;
+}
+
+html.dark .ntb-cm-indent-btn.ntb-cm-indent-btn-active {
+  background-color: rgba(147, 197, 253, 0.22);
+  color: #93c5fd;
 }
 
 .ntb-cm-host .cm-editor {
@@ -1348,11 +1392,12 @@ html.dark .ntb-float-code-block {
 
 .ntb-float-code-block .ntb-code-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  height: 28px;
-  padding: 0 8px 0 18px;
+  gap: 4px 8px;
+  min-height: 28px;
+  padding: 3px 8px 3px 18px;
   background-color: var(--code-header-bg);
   border-bottom: 1px solid var(--code-border);
   font-family: var(--ui-font);
@@ -1398,7 +1443,7 @@ html.dark .ntb-float-code-block {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   font-size: 13px;
   line-height: 20px;
-  tab-size: 2;
+  tab-size: 4;
 }
 
 .ntb-float-code-block .ntb-code-pre code {

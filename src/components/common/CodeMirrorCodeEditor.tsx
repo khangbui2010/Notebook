@@ -58,12 +58,18 @@ import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from '
 import {
   ALLOWED_CODE_LANGUAGES,
   AUTOCOMPLETE_PREF_KEY,
+  CODE_INDENT_OPTIONS,
   CODE_LANGUAGES,
   WORD_WRAP_PREF_KEY,
   createCodeCompletionSource,
+  getIndentUnitString,
+  getTabSize,
   loadCodeLanguageExtension,
   readBoolPref,
+  readIndentModePref,
   writeBoolPref,
+  writeIndentModePref,
+  type CodeIndentMode,
 } from '../../editor/code/codeConfig';
 import {createCodeThemeExtension, rainbowBrackets} from '../../editor/code/codeTheme';
 import {findNormalizedRanges, normalizeViSearch} from '../../editor/search/notebookSearch';
@@ -101,6 +107,13 @@ const notebookSearchHighlightField = StateField.define<DecorationSet>({
 function detectDarkMode(): boolean {
   if (typeof document === 'undefined') return false;
   return document.documentElement.classList.contains('dark');
+}
+
+function buildIndentExtension(mode: CodeIndentMode): Extension {
+  return [
+    indentUnit.of(getIndentUnitString(mode)),
+    EditorState.tabSize.of(getTabSize(mode)),
+  ];
 }
 
 export interface CodeMirrorCodeEditorProps {
@@ -142,6 +155,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   const themeCompartmentRef = useRef(new Compartment());
   const autocompleteCompartmentRef = useRef(new Compartment());
   const wrapCompartmentRef = useRef(new Compartment());
+  const indentCompartmentRef = useRef(new Compartment());
 
   const lastEmittedValueRef = useRef(value);
   const onChangeRef = useRef(onChange);
@@ -160,6 +174,9 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   const [wordWrapEnabled, setWordWrapEnabled] = useState<boolean>(() =>
     readBoolPref(WORD_WRAP_PREF_KEY, isFloat),
   );
+  const [indentMode, setIndentMode] = useState<CodeIndentMode>(() =>
+    readIndentModePref(),
+  );
 
   const reportHeight = useCallback(() => {
     const el = rootRef.current;
@@ -169,10 +186,10 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   }, []);
 
   const buildAutocompleteExt = useCallback(
-    (lang: string, enabled: boolean): Extension => {
+    (lang: string, enabled: boolean, mode: CodeIndentMode): Extension => {
       if (!enabled) return [];
       return autocompletion({
-        override: [createCodeCompletionSource(lang)],
+        override: [createCodeCompletionSource(lang, mode)],
         activateOnTyping: true,
         maxRenderedOptions: 14,
       });
@@ -188,6 +205,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     const initialDark = detectDarkMode();
     const initialWrap = readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
     const initialAuto = readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
+    const initialIndent = readIndentModePref();
 
     const ideKeymap = keymap.of([
       {key: 'Mod-/', run: toggleComment},
@@ -222,8 +240,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
         rectangularSelection(),
         crosshairCursor(),
         indentOnInput(),
-        indentUnit.of('  '),
-        EditorState.tabSize.of(2),
+        indentCompartmentRef.current.of(buildIndentExtension(initialIndent)),
         bracketMatching(),
         closeBrackets(),
         highlightActiveLine(),
@@ -235,7 +252,9 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
         ideKeymap,
         langCompartmentRef.current.of([]),
         themeCompartmentRef.current.of(createCodeThemeExtension(initialDark)),
-        autocompleteCompartmentRef.current.of(buildAutocompleteExt(safeLang, initialAuto)),
+        autocompleteCompartmentRef.current.of(
+          buildAutocompleteExt(safeLang, initialAuto, initialIndent),
+        ),
         wrapCompartmentRef.current.of(initialWrap ? EditorView.lineWrapping : []),
         EditorView.domEventHandlers({
           keydown: (event) => {
@@ -310,7 +329,7 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
 
     view.dispatch({
       effects: autocompleteCompartmentRef.current.reconfigure(
-        buildAutocompleteExt(safeLang, autocompleteEnabled),
+        buildAutocompleteExt(safeLang, autocompleteEnabled, indentMode),
       ),
     });
 
@@ -324,7 +343,17 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [safeLang, autocompleteEnabled, buildAutocompleteExt]);
+  }, [safeLang, autocompleteEnabled, indentMode, buildAutocompleteExt]);
+
+  // Reconfigure indentUnit and tabSize only; never rewrite existing code indentation
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: indentCompartmentRef.current.reconfigure(buildIndentExtension(indentMode)),
+    });
+    window.requestAnimationFrame(reportHeight);
+  }, [indentMode, reportHeight]);
 
   // Toggle word wrap cleanly
   useEffect(() => {
@@ -431,21 +460,53 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       contentEditable={false}
     >
       <div className="ntb-code-header">
-        <select
-          value={safeLang}
-          onChange={(e) => onLanguageChange(e.target.value)}
-          onPointerDown={(e) => e.stopPropagation()}
-          onMouseDown={(e) => e.stopPropagation()}
-          className="ntb-code-lang-select"
-          aria-label="Ngôn ngữ lập trình"
-          title="Chọn ngôn ngữ để tô màu cú pháp"
-        >
-          {CODE_LANGUAGES.map((lang) => (
-            <option key={lang.value} value={lang.value}>
-              {lang.label}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <select
+            value={safeLang}
+            onChange={(e) => onLanguageChange(e.target.value)}
+            onPointerDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="ntb-code-lang-select"
+            aria-label="Ngôn ngữ lập trình"
+            title="Chọn ngôn ngữ để tô màu cú pháp"
+          >
+            {CODE_LANGUAGES.map((lang) => (
+              <option key={lang.value} value={lang.value}>
+                {lang.label}
+              </option>
+            ))}
+          </select>
+
+          <div
+            className="ntb-cm-indent-group"
+            role="group"
+            aria-label="Chế độ thụt lề"
+            title="Thụt lề cho Tab, Shift+Tab, Enter và độ rộng ký tự Tab"
+          >
+            {CODE_INDENT_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIndentMode(opt.value);
+                  writeIndentModePref(opt.value);
+                }}
+                className={`ntb-cm-indent-btn ${indentMode === opt.value ? 'ntb-cm-indent-btn-active' : ''}`}
+                title={opt.title}
+                aria-pressed={indentMode === opt.value}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="flex items-center gap-1">
           <button
