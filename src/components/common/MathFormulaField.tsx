@@ -253,14 +253,6 @@ export const MathFormulaField: React.FC<MathFormulaFieldProps> = ({
     if (placeholder) {
       mf.setAttribute('placeholder', placeholder);
     }
-    mf.smartFence = true;
-    mf.smartSuperscript = true;
-    mf.mathVirtualKeyboardPolicy = 'manual';
-    mf.inlineShortcuts = {
-      ...mf.inlineShortcuts,
-      ...MATH_INLINE_SHORTCUTS,
-    };
-    mf.value = value;
 
     const handleInput = () => {
       isInternalChangeRef.current = true;
@@ -286,8 +278,20 @@ export const MathFormulaField: React.FC<MathFormulaFieldProps> = ({
     mf.addEventListener('focus', handleFocus);
     mf.addEventListener('keydown', handleKeyDown);
 
+    // Mount into the DOM first: MathLive 0.112+ throws "Mathfield not mounted"
+    // if getters like `mf.inlineShortcuts` are accessed before connectedCallback runs.
     host.innerHTML = '';
     host.appendChild(mf);
+
+    mf.smartFence = true;
+    mf.smartSuperscript = true;
+    mf.mathVirtualKeyboardPolicy = 'manual';
+    mf.inlineShortcuts = {
+      ...mf.inlineShortcuts,
+      ...MATH_INLINE_SHORTCUTS,
+    };
+    mf.value = value;
+
     mfRef.current = mf;
     onRegisterRefRef.current?.(mf);
 
