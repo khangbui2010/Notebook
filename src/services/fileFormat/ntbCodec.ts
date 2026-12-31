@@ -19,8 +19,13 @@ import {
   DEFAULT_PAGE_SETTINGS,
   migratePageTitlesToToc,
   NTB_FORMAT_VERSION,
+  sanitizeOptionalPaperStyle,
+  sanitizePageCornell,
   sanitizePageFloat,
   sanitizePageGraph,
+  sanitizePaperStyle,
+  sanitizeTableCellStyleFields,
+  sanitizeTableStyleFields,
   sanitizeTocItems,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
@@ -39,6 +44,7 @@ import {
   type StoredAssetBlob,
   type TocItem,
 } from '../../types/notebook';
+import {normalizeTableMerges} from '../../utils/tableOps';
 
 const MANIFEST_ENTRY = 'manifest.json';
 const LEGACY_CONTENT_ENTRY = 'content.json';
@@ -431,12 +437,14 @@ function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
           const paragraphs = Array.isArray(cellContent.content)
             ? cellContent.content.filter((n) => n.type === 'paragraph')
             : [];
+          const cellStyle = sanitizeTableCellStyleFields(rawCell);
           return {
             id: cellId,
             content: {
               type: 'doc',
               content: paragraphs.length > 0 ? paragraphs : [{type: 'paragraph'}],
             },
+            ...cellStyle,
           };
         }),
       );
@@ -451,8 +459,9 @@ function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
     const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
     const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
     const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+    const tableStyle = sanitizeTableStyleFields(item);
 
-    results.push({id, x, y, colWidths, rows});
+    results.push(normalizeTableMerges({id, x, y, colWidths, rows, ...tableStyle}));
   }
 
   return results;
@@ -601,6 +610,10 @@ export async function packNotebookToNtb(
     // Keep TipTap `type: 'doc'` + `content` intact at root level for backwards compatibility,
     // attaching `images`, `tables`, `graphs`, and `floats` cleanly only when present.
     const payload: Record<string, unknown> = {...page.content};
+    if (page.paperStyle) payload.paperStyle = page.paperStyle;
+    if (page.cornell && (page.cornell.cueText || page.cornell.summaryText || page.cornell.notesHidden)) {
+      payload.cornell = page.cornell;
+    }
     if (activeImages.length > 0) payload.images = activeImages;
     if (activeTables.length > 0) payload.tables = activeTables;
     if (activeGraphs.length > 0) payload.graphs = activeGraphs;
@@ -831,6 +844,7 @@ export async function unpackNotebookFromNtb(
           ? Math.max(12, Math.min(48, Math.round(rawSettings.defaultFontSize)))
           : DEFAULT_PAGE_SETTINGS.defaultFontSize,
       layoutMode: rawSettings.layoutMode === 'spread' ? 'spread' : 'single',
+      paperStyle: sanitizePaperStyle(rawSettings.paperStyle),
       theme: 'light',
     },
     assets: validManifestAssets,
@@ -907,12 +921,21 @@ export async function unpackNotebookFromNtb(
         ? sanitizeMetaText(rawEntry.bookmarkDescription, 400)
         : undefined;
 
+      const pagePaperStyle = isRecord(parsedPage)
+        ? sanitizeOptionalPaperStyle(parsedPage.paperStyle)
+        : undefined;
+      const pageCornell = isRecord(parsedPage)
+        ? sanitizePageCornell(parsedPage.cornell)
+        : undefined;
+
       pages.push({
         id: pageId,
         bookmarked,
         ...(title ? {title} : {}),
         ...(bookmarkName ? {bookmarkName} : {}),
         ...(bookmarkDescription ? {bookmarkDescription} : {}),
+        ...(pagePaperStyle ? {paperStyle: pagePaperStyle} : {}),
+        ...(pageCornell ? {cornell: pageCornell} : {}),
         content: sanitizeNotebookContent(parsedPage),
         images: pageImages,
         tables: pageTables,

@@ -20,9 +20,20 @@ import {
   type NotebookPageImage,
   type NotebookPageTable,
 } from '../../types/notebook';
+import {
+  CORNELL_GEOMETRY,
+  resolvePagePaperStyle,
+} from '../../utils/paperStyles';
+import {
+  getCellSpan,
+  getReadableCellInkColor,
+} from '../../utils/tableOps';
 import {GraphSvg} from './../editor/GraphSvg';
 import {HighlightedCodeStatic} from './../editor/PageFloatLayer';
-import {renderStaticTableCellNodes} from '../editor/PageTableLayer';
+import {
+  computeTableGeometryLayout,
+  renderStaticTableCellNodes,
+} from '../editor/PageTableLayer';
 
 export interface PrintJobOptions {
   fromPage: number; // 1-based inclusive
@@ -359,9 +370,14 @@ function renderPageBlocks(
           )
         : null;
 
+      const blockId =
+        typeof block.attrs?.blockId === 'string' && block.attrs.blockId
+          ? block.attrs.blockId
+          : undefined;
       return (
         <p
           key={key}
+          data-block-id={blockId}
           data-indent={indent ? String(indent) : undefined}
           data-line-span={doubleSpan ? '2' : undefined}
         >
@@ -425,6 +441,9 @@ const PrintTableItem: React.FC<{
     const nextHeights = table.rows.map((row) => {
       let maxH = A5_LINE_HEIGHT_PX;
       for (const cell of row) {
+        if (!cell || cell.mergedInto) continue;
+        const {rowSpan} = getCellSpan(cell);
+        if (rowSpan > 1) continue;
         const el = measureRefs.current.get(cell.id);
         if (el) {
           const h = el.offsetHeight;
@@ -433,6 +452,21 @@ const PrintTableItem: React.FC<{
       }
       return Math.max(1, Math.ceil((maxH - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
     });
+    for (let r = 0; r < table.rows.length; r += 1) {
+      for (const cell of table.rows[r]) {
+        if (!cell || cell.mergedInto) continue;
+        const {rowSpan} = getCellSpan(cell);
+        if (rowSpan <= 1) continue;
+        const el = measureRefs.current.get(cell.id);
+        if (!el) continue;
+        const endR = Math.min(table.rows.length - 1, r + rowSpan - 1);
+        let spanSum = 0;
+        for (let rr = r; rr <= endR; rr += 1) spanSum += nextHeights[rr];
+        const needed =
+          Math.max(1, Math.ceil((el.offsetHeight - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+        if (needed > spanSum) nextHeights[endR] += needed - spanSum;
+      }
+    }
     setRowHeights((prev) =>
       prev.length === nextHeights.length && prev.every((v, i) => v === nextHeights[i])
         ? prev
@@ -440,56 +474,98 @@ const PrintTableItem: React.FC<{
     );
   }, [table]);
 
-  const totalW = table.colWidths.reduce((s, w) => s + w, 0);
-  const totalH = rowHeights.reduce((s, h) => s + h, 0);
+  const layout = computeTableGeometryLayout(table.colWidths, rowHeights);
+  const borderStyle = table.borderStyle ?? 'all';
+  const borderColor = table.borderColor ?? undefined;
+  const borderWidth = table.borderWidth ?? 1;
   const maxY = Math.max(
     0,
-    Math.floor((A5_CONTENT_HEIGHT_PX - totalH) / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
+    Math.floor((A5_CONTENT_HEIGHT_PX - layout.totalHeight) / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
   );
   const safeY = Math.max(0, Math.min(maxY, table.y));
 
   return (
     <div
       className="ntb-table-wrap absolute"
-      style={{left: `${table.x}px`, top: `${safeY}px`, width: `${totalW}px`}}
+      style={{left: `${table.x}px`, top: `${safeY}px`, width: `${layout.totalWidth}px`}}
     >
-      <div className="ntb-table-grid">
-        {table.rows.map((row, rIdx) => (
-          <div
-            key={row[0]?.id ?? `pr-${rIdx}`}
-            className="ntb-table-row flex"
-            style={{height: `${rowHeights[rIdx] ?? A5_LINE_HEIGHT_PX}px`}}
-          >
-            {row.map((cell, cIdx) => {
-              const colW = table.colWidths[cIdx] ?? 44;
-              return (
+      <div
+        className={`ntb-table-grid border-${borderStyle}`}
+        style={{
+          position: 'relative',
+          width: `${layout.totalWidth}px`,
+          height: `${layout.totalHeight}px`,
+          ...(borderColor ? ({'--ntb-table-border-color': borderColor} as React.CSSProperties) : {}),
+          ...(borderWidth !== 1
+            ? ({'--ntb-table-border-width': `${borderWidth}px`} as React.CSSProperties)
+            : {}),
+        }}
+      >
+        {table.rows.map((row, rIdx) =>
+          row.map((cell, cIdx) => {
+            if (!cell || cell.mergedInto) return null;
+            const {colSpan, rowSpan} = getCellSpan(cell);
+            const cEnd = Math.min(table.colWidths.length - 1, cIdx + colSpan - 1);
+            const rEnd = Math.min(table.rows.length - 1, rIdx + rowSpan - 1);
+            let cellW = 0;
+            for (let cc = cIdx; cc <= cEnd; cc += 1) cellW += table.colWidths[cc] ?? 44;
+            let cellH = 0;
+            for (let rr = rIdx; rr <= rEnd; rr += 1) cellH += rowHeights[rr] ?? A5_LINE_HEIGHT_PX;
+            const isHeaderCell = Boolean(table.headerRow && rIdx === 0);
+            const isRightEdge = cEnd === table.colWidths.length - 1;
+            const isBottomEdge = rEnd === table.rows.length - 1;
+            const readableInk = getReadableCellInkColor(cell.bgColor);
+            const justifyContent =
+              cell.verticalAlign === 'middle'
+                ? 'center'
+                : cell.verticalAlign === 'bottom'
+                  ? 'flex-end'
+                  : 'flex-start';
+            return (
+              <div
+                key={cell.id}
+                data-cell-bg={cell.bgColor ? 'true' : undefined}
+                className={`ntb-table-cell ${isHeaderCell ? 'ntb-table-header-cell' : ''}`}
+                style={{
+                  position: 'absolute',
+                  left: `${layout.colLefts[cIdx]}px`,
+                  top: `${layout.rowTops[rIdx]}px`,
+                  width: `${cellW}px`,
+                  height: `${cellH}px`,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent,
+                  textAlign: cell.textAlign ?? 'left',
+                  backgroundColor: cell.bgColor ?? undefined,
+                  color: readableInk,
+                  borderRight:
+                    borderStyle === 'all' && !isRightEdge
+                      ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
+                      : 'none',
+                  borderBottom:
+                    borderStyle === 'all' && !isBottomEdge
+                      ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
+                      : 'none',
+                }}
+              >
                 <div
-                  key={cell.id}
-                  className="ntb-table-cell"
-                  style={{
-                    width: `${colW}px`,
-                    minWidth: `${colW}px`,
-                    maxWidth: `${colW}px`,
+                  ref={(node) => {
+                    if (node) measureRefs.current.set(cell.id, node);
+                    else measureRefs.current.delete(cell.id);
                   }}
+                  className="ntb-table-cell-measure"
+                  style={readableInk ? {color: readableInk} : undefined}
                 >
-                  <div
-                    ref={(node) => {
-                      if (node) measureRefs.current.set(cell.id, node);
-                      else measureRefs.current.delete(cell.id);
-                    }}
-                    className="ntb-table-cell-measure"
-                  >
-                    <div className="ntb-table-cell-static">
-                      {renderStaticTableCellNodes(cell.content, {
-                        revealAllRedactions: revealRedactions,
-                      })}
-                    </div>
+                  <div className="ntb-table-cell-static">
+                    {renderStaticTableCellNodes(cell.content, {
+                      revealAllRedactions: revealRedactions,
+                    })}
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        ))}
+              </div>
+            );
+          }),
+        )}
       </div>
     </div>
   );
@@ -622,6 +698,7 @@ interface PrintSheetProps {
   notebookName: string;
   coverColor: string;
   showRedMargin: boolean;
+  defaultPaperStyle?: NotebookDocument['meta']['pageSettings']['paperStyle'];
   revealRedactions: boolean;
   todayFormatted: string;
   metrics: BaselineMetrics;
@@ -635,6 +712,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
   notebookName,
   coverColor,
   showRedMargin,
+  defaultPaperStyle,
   revealRedactions,
   todayFormatted,
   metrics,
@@ -642,6 +720,35 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
 }) => {
   const cover = getCoverOption(coverColor);
   const pageImages = page.images ?? [];
+  const paperStyle = resolvePagePaperStyle(page, {paperStyle: defaultPaperStyle});
+  const isCornell = paperStyle === 'cornell';
+  const cornellNotesRef = useRef<HTMLDivElement>(null);
+  const [cueOffsets, setCueOffsets] = useState<Array<{id: string; top: number; text: string}>>([]);
+
+  useLayoutEffect(() => {
+    if (!isCornell) return;
+    const cues = page.cornell?.cues ?? [];
+    if (cues.length === 0) {
+      setCueOffsets([]);
+      return;
+    }
+    const container = cornellNotesRef.current;
+    if (!container) return;
+    const baseRect = container.getBoundingClientRect();
+    let prevBottom = 2;
+    const next: Array<{id: string; top: number; text: string}> = [];
+    for (const cue of cues) {
+      const target = container.querySelector<HTMLElement>(
+        `[data-block-id="${cue.anchorBlockId.replace(/"/g, '\\"')}"]`,
+      );
+      const rawTop = target ? target.getBoundingClientRect().top - baseRect.top : prevBottom;
+      const clampedTop = Math.max(prevBottom, Math.min(CORNELL_GEOMETRY.bodyHeightPx - 24, rawTop));
+      next.push({id: cue.id, top: clampedTop, text: cue.text});
+      prevBottom = clampedTop + 22;
+    }
+    setCueOffsets(next);
+  }, [isCornell, page.cornell?.cues, page.content]);
+
   const sheetStyle = {
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
     '--lines-per-page': String(A5_LINES_PER_PAGE),
@@ -651,7 +758,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
 
   return (
     <article
-      className={`notebook-sheet ntb-print-page ${showRedMargin ? '' : 'no-margin'}`}
+      className={`notebook-sheet ntb-print-page paper-${paperStyle} ${showRedMargin && !isCornell ? '' : 'no-margin'}`}
       style={sheetStyle}
     >
       <PrintImageLayer images={pageImages} layer="below" getAssetUrl={getAssetUrl} />
@@ -662,7 +769,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
         style={{backgroundColor: cover.cover}}
       />
 
-      {showRedMargin && <div className="notebook-margin-line" />}
+      {showRedMargin && !isCornell && <div className="notebook-margin-line" />}
 
       {page.bookmarked && (
         <div className="absolute -top-0.5 right-5 z-[10] flex h-7 w-5 items-start justify-center pt-0.5 text-[#b91c1c]">
@@ -673,7 +780,7 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       <header
         className="relative z-[2] flex h-[32px] shrink-0 items-end justify-between gap-3 pb-1 pt-1.5"
         style={{
-          paddingLeft: showRedMargin ? '78px' : '36px',
+          paddingLeft: showRedMargin && !isCornell ? '78px' : '36px',
           paddingRight: '52px',
           borderBottom: '1px solid var(--paper-rule-header)',
         }}
@@ -705,9 +812,62 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
 
       <div className="relative z-[2] h-[5px] shrink-0" />
 
-      <div className="notebook-lined-area shrink-0">
-        <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
-      </div>
+      {isCornell ? (
+        <div
+          className="ntb-cornell-shell relative z-[2] flex shrink-0 flex-col"
+          style={{height: `${A5_CONTENT_HEIGHT_PX}px`}}
+        >
+          <div
+            className="flex shrink-0"
+            style={{height: `${CORNELL_GEOMETRY.bodyHeightPx}px`}}
+          >
+            <div
+              className="ntb-cornell-cue-col relative shrink-0 overflow-hidden"
+              style={{width: `${CORNELL_GEOMETRY.cueWidthPx}px`}}
+            >
+              <div className="ntb-cornell-label">Câu hỏi / Từ khóa</div>
+              {cueOffsets.map((cue) => (
+                <div
+                  key={cue.id}
+                  className="ntb-cornell-cue-item"
+                  style={{top: `${cue.top}px`}}
+                >
+                  <span className="ntb-cornell-cue-dot" />
+                  <span className="ntb-cornell-cue-text">{cue.text}</span>
+                </div>
+              ))}
+              {page.cornell?.cueText ? (
+                <div className="ntb-cornell-legacy-cue">{page.cornell.cueText}</div>
+              ) : null}
+            </div>
+
+            <div
+              ref={cornellNotesRef}
+              className="ntb-cornell-notes-area notebook-lined-area relative flex-1 overflow-hidden"
+              style={{height: `${CORNELL_GEOMETRY.bodyHeightPx}px`}}
+            >
+              <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
+              {page.cornell?.notesHidden && !revealRedactions && (
+                <div className="ntb-cornell-notes-mask">
+                  <span>Đã che cột ghi chú để ôn tập</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div
+            className="ntb-cornell-summary-box relative shrink-0 border-t"
+            style={{height: `${CORNELL_GEOMETRY.summaryHeightPx}px`}}
+          >
+            <div className="ntb-cornell-label">Tóm tắt</div>
+            <div className="ntb-cornell-summary-print">{page.cornell?.summaryText ?? ''}</div>
+          </div>
+        </div>
+      ) : (
+        <div className="notebook-lined-area shrink-0">
+          <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
+        </div>
+      )}
 
       <footer
         className="relative z-[2] mt-auto flex h-[24px] shrink-0 items-center justify-between px-9 text-[11px] text-[var(--text-muted)] tabular-nums"
@@ -827,6 +987,7 @@ export const PrintDocument: React.FC<PrintDocumentProps> = ({
           notebookName={notebook.meta.name}
           coverColor={notebook.meta.coverColor}
           showRedMargin={notebook.meta.pageSettings.showRedMargin}
+          defaultPaperStyle={notebook.meta.pageSettings.paperStyle}
           revealRedactions={job.revealRedactions}
           todayFormatted={todayFormatted}
           metrics={metrics}

@@ -15,11 +15,13 @@ import type {
   ActiveTableCellTarget,
   SelectedTableTarget,
 } from './components/editor/PageTableLayer';
+import {PaperStylePickerPanel} from './components/editor/PaperStylePicker';
 import {SearchBar} from './components/editor/SearchBar';
 import {Toolbar} from './components/editor/Toolbar';
 import {NotebookSidebar} from './components/layout/NotebookSidebar';
 import {PageViewport, type PendingScrollRestore} from './components/layout/PageViewport';
 import {BookmarkModal} from './components/modals/BookmarkModal';
+import {ConfirmPaperStyleAllModal} from './components/modals/ConfirmPaperStyleAllModal';
 import {DeletePageModal} from './components/modals/DeletePageModal';
 import {DeleteTocModal} from './components/modals/DeleteTocModal';
 import {
@@ -121,17 +123,43 @@ import {
   type NotebookLayoutMode,
   type NotebookPage,
   type NotebookPageCodeFloat,
+  type NotebookPageCornell,
   type NotebookPageGraph,
   type NotebookPageImage,
   type NotebookPageMathFloat,
+  type NotebookPageTable,
+  type NotebookPaperStyle,
   type NotebookRibbonTab,
   type NotebookSidebarTab,
+  type NotebookTableBorderStyle,
   type StoredAssetBlob,
   type StoredDraftRecord,
   type StoredNotebookDraftGroup,
   type StoredTrashRecord,
   type TocItem,
 } from './types/notebook';
+import {
+  applyPaperStyleToDocument,
+  getPaperWritingHeightPx,
+  remapCornellCuesAcrossPages,
+  remapTocAfterPageReflow,
+  resolvePagePaperStyle,
+  type ApplyPaperStyleResult,
+  type PaperStyleScope,
+} from './utils/paperStyles';
+import {
+  applyCellStyleToRect,
+  distributeTableColWidths,
+  expandSelectionToMerges,
+  findAnchorCoord,
+  mergeTableCells,
+  normalizeTableMerges,
+  splitTableCell,
+  TABLE_TEMPLATES,
+  updateTableStyleOptions,
+  type TableCellStylePatch,
+  type TableSelectionRange,
+} from './utils/tableOps';
 import {
   collectAllBlockIdsInPages,
   collectSubtreeIds,
@@ -283,6 +311,17 @@ export default function App() {
     from: number;
     to: number;
     inflowBlock?: InflowBlockContextTarget;
+  } | null>(null);
+  const [contextMenuPaperSubOpen, setContextMenuPaperSubOpen] = useState(false);
+  const [tableCellSelection, setTableCellSelection] = useState<{
+    pageId: string;
+    tableId: string;
+    range: TableSelectionRange;
+  } | null>(null);
+  const [pendingPaperStyleAll, setPendingPaperStyleAll] = useState<{
+    style: NotebookPaperStyle;
+    addedPageCount: number;
+    previewResult: ApplyPaperStyleResult;
   } | null>(null);
   const [addToTocPopup, setAddToTocPopup] = useState<{
     open: boolean;
@@ -688,6 +727,7 @@ export default function App() {
       activePageIndex: currentPageIndexRef.current,
       notebookName: doc.meta.name,
       toc: doc.toc ?? [],
+      defaultPaperStyle: doc.meta.pageSettings.paperStyle ?? 'lined',
     };
   }, []);
 
@@ -720,29 +760,36 @@ export default function App() {
         let didReflow = false;
         const reflowedPages: NotebookPage[] = [];
         for (const pg of doc.pages) {
+          const pgStyle = resolvePagePaperStyle(pg, doc.meta.pageSettings);
           const chunks = splitDocIntoA5Pages(
             pg.content,
             schema,
             doc.meta.pageSettings.showRedMargin,
+            A5_LINE_HEIGHT_PX,
+            getPaperWritingHeightPx(pgStyle),
+            pgStyle,
           );
           if (chunks.length > 1) {
             didReflow = true;
-            chunks.forEach((chunk, chunkIdx) => {
-              reflowedPages.push({
-                id: chunkIdx === 0 ? pg.id : createBlankPage().id,
-                bookmarked: chunkIdx === 0 ? pg.bookmarked : false,
-                ...(chunkIdx === 0 && pg.title ? {title: pg.title} : {}),
-                ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkName
-                  ? {bookmarkName: pg.bookmarkName}
-                  : {}),
-                ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkDescription
-                  ? {bookmarkDescription: pg.bookmarkDescription}
-                  : {}),
-                content: chunk,
-                images: chunkIdx === 0 ? pg.images : [],
-                tables: chunkIdx === 0 ? (pg.tables ?? []) : [],
-              });
-            });
+            const splitChunkPages: NotebookPage[] = chunks.map((chunk, chunkIdx) => ({
+              id: chunkIdx === 0 ? pg.id : createBlankPage(undefined, pgStyle).id,
+              bookmarked: chunkIdx === 0 ? pg.bookmarked : false,
+              ...(pg.paperStyle ? {paperStyle: pg.paperStyle} : {}),
+              ...(chunkIdx === 0 && pg.cornell ? {cornell: pg.cornell} : {}),
+              ...(chunkIdx === 0 && pg.title ? {title: pg.title} : {}),
+              ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkName
+                ? {bookmarkName: pg.bookmarkName}
+                : {}),
+              ...(chunkIdx === 0 && pg.bookmarked && pg.bookmarkDescription
+                ? {bookmarkDescription: pg.bookmarkDescription}
+                : {}),
+              content: chunk,
+              images: chunkIdx === 0 ? pg.images : [],
+              tables: chunkIdx === 0 ? (pg.tables ?? []) : [],
+              graphs: chunkIdx === 0 ? (pg.graphs ?? []) : [],
+              floats: chunkIdx === 0 ? (pg.floats ?? []) : [],
+            }));
+            reflowedPages.push(...remapCornellCuesAcrossPages(pg.cornell, splitChunkPages));
           } else {
             reflowedPages.push(pg);
           }
@@ -751,6 +798,7 @@ export default function App() {
           normalizedDoc = {
             ...doc,
             pages: reflowedPages,
+            toc: remapTocAfterPageReflow(doc.toc, reflowedPages),
           };
         }
       } catch {
@@ -1107,6 +1155,20 @@ export default function App() {
       setSelectedGraph(null);
       setSelectedFloat(null);
       setSelectedTable(null);
+      setTableCellSelection((prev) => {
+        if (prev && prev.pageId === target.pageId && prev.tableId === target.tableId) {
+          return prev;
+        }
+        return {
+          pageId: target.pageId,
+          tableId: target.tableId,
+          range: {
+            anchor: {row: target.rowIndex, col: target.colIndex},
+            focus: {row: target.rowIndex, col: target.colIndex},
+          },
+        };
+      });
+      setRibbonTab('table');
       const doc = notebookRef.current;
       if (doc) {
         const idx = doc.pages.findIndex((p) => p.id === target.pageId);
@@ -1125,6 +1187,7 @@ export default function App() {
       setSelectedGraph(null);
       setSelectedFloat(null);
       setActiveTableCell(null);
+      setRibbonTab('table');
       const doc = notebookRef.current;
       if (doc) {
         const idx = doc.pages.findIndex((p) => p.id === target.pageId);
@@ -1133,8 +1196,16 @@ export default function App() {
           currentPageIndexRef.current = idx;
         }
       }
+    } else {
+      setTableCellSelection(null);
     }
   }, []);
+
+  useEffect(() => {
+    if (!selectedTable && !activeTableCell && ribbonTab === 'table') {
+      setRibbonTab('home');
+    }
+  }, [selectedTable, activeTableCell, ribbonTab]);
 
   const navigateToInsertedPage = useCallback(
     (fromIdx: number, toIdx: number) => {
@@ -1297,6 +1368,12 @@ export default function App() {
         colIndex: 0,
         focusEdge: 'start',
       });
+      setTableCellSelection({
+        pageId: destPage.id,
+        tableId: newTable.id,
+        range: {anchor: {row: 0, col: 0}, focus: {row: 0, col: 0}},
+      });
+      setRibbonTab('table');
       setPendingInsert({
         nonce: ++insertNonceRef.current,
         pageId: destPage.id,
@@ -1456,7 +1533,7 @@ export default function App() {
       nextRows.splice(safeInsertAt, 0, newRow);
 
       const nextTables = tables.slice();
-      nextTables[tIdx] = {...table, y: nextY, rows: nextRows};
+      nextTables[tIdx] = normalizeTableMerges({...table, y: nextY, rows: nextRows});
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1555,12 +1632,12 @@ export default function App() {
       });
 
       const nextTables = tables.slice();
-      nextTables[tIdx] = {
+      nextTables[tIdx] = normalizeTableMerges({
         ...table,
         x: nextX,
         colWidths: nextColWidths,
         rows: nextRows,
-      };
+      });
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1596,7 +1673,7 @@ export default function App() {
 
       const nextRows = table.rows.filter((_, r) => r !== rowIndex);
       const nextTables = tables.slice();
-      nextTables[tIdx] = {...table, rows: nextRows};
+      nextTables[tIdx] = normalizeTableMerges({...table, rows: nextRows});
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1638,7 +1715,7 @@ export default function App() {
       const nextColWidths = table.colWidths.filter((_, c) => c !== colIndex);
       const nextRows = table.rows.map((row) => row.filter((_, c) => c !== colIndex));
       const nextTables = tables.slice();
-      nextTables[tIdx] = {...table, colWidths: nextColWidths, rows: nextRows};
+      nextTables[tIdx] = normalizeTableMerges({...table, colWidths: nextColWidths, rows: nextRows});
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1694,12 +1771,300 @@ export default function App() {
       setSelectedTable((prev) =>
         prev && prev.pageId === pageId && prev.tableId === tableId ? null : prev,
       );
+      setTableCellSelection((prev) =>
+        prev && prev.pageId === pageId && prev.tableId === tableId ? null : prev,
+      );
       setIsDirty(true);
       isDirtyRef.current = true;
       scheduleAutosave(nextDoc, true);
       showToast('Đã xóa bảng. Nhấn Ctrl+Z để hoàn tác.');
     },
     [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const getActiveTableContext = useCallback((): {
+    doc: NotebookDocument;
+    pageIdx: number;
+    page: NotebookPage;
+    tableIdx: number;
+    table: NotebookPageTable;
+    range: TableSelectionRange;
+  } | null => {
+    const doc = notebookRef.current;
+    if (!doc) return null;
+    const targetPageId = activeTableCell?.pageId ?? selectedTable?.pageId ?? tableCellSelection?.pageId;
+    const targetTableId = activeTableCell?.tableId ?? selectedTable?.tableId ?? tableCellSelection?.tableId;
+    if (!targetPageId || !targetTableId) return null;
+    const pageIdx = doc.pages.findIndex((p) => p.id === targetPageId);
+    if (pageIdx === -1) return null;
+    const page = doc.pages[pageIdx];
+    const tableIdx = (page.tables ?? []).findIndex((t) => t.id === targetTableId);
+    if (tableIdx === -1) return null;
+    const table = (page.tables ?? [])[tableIdx];
+    const range: TableSelectionRange =
+      tableCellSelection &&
+      tableCellSelection.pageId === targetPageId &&
+      tableCellSelection.tableId === targetTableId
+        ? tableCellSelection.range
+        : activeTableCell &&
+            activeTableCell.pageId === targetPageId &&
+            activeTableCell.tableId === targetTableId
+          ? {
+              anchor: {row: activeTableCell.rowIndex, col: activeTableCell.colIndex},
+              focus: {row: activeTableCell.rowIndex, col: activeTableCell.colIndex},
+            }
+          : {
+              anchor: {row: 0, col: 0},
+              focus: {row: 0, col: 0},
+            };
+    return {doc, pageIdx, page, tableIdx, table, range};
+  }, [activeTableCell, selectedTable, tableCellSelection]);
+
+  const commitTableTransform = useCallback(
+    (
+      ctx: {
+        doc: NotebookDocument;
+        pageIdx: number;
+        page: NotebookPage;
+        tableIdx: number;
+      },
+      nextTable: NotebookPageTable,
+    ) => {
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+      const nextTables = (ctx.page.tables ?? []).slice();
+      nextTables[ctx.tableIdx] = nextTable;
+      const nextPages = ctx.doc.pages.slice();
+      nextPages[ctx.pageIdx] = {...ctx.page, tables: nextTables};
+      const nextDoc: NotebookDocument = {
+        ...ctx.doc,
+        meta: {...ctx.doc.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      setSyncNonce((n) => n + 1);
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleTableCellStyleChange = useCallback(
+    (patch: TableCellStylePatch) => {
+      const ctx = getActiveTableContext();
+      if (!ctx) return;
+      const rect = expandSelectionToMerges(ctx.table, {
+        r1: ctx.range.anchor.row,
+        c1: ctx.range.anchor.col,
+        r2: ctx.range.focus.row,
+        c2: ctx.range.focus.col,
+      });
+      const updated = applyCellStyleToRect(ctx.table, rect, patch);
+      commitTableTransform(ctx, updated);
+    },
+    [commitTableTransform, getActiveTableContext],
+  );
+
+  const handleTableStyleOptionsChange = useCallback(
+    (patch: {
+      headerRow?: boolean;
+      borderStyle?: NotebookTableBorderStyle;
+      borderColor?: string | null;
+      borderWidth?: number;
+    }) => {
+      const ctx = getActiveTableContext();
+      if (!ctx) return;
+      const updated = updateTableStyleOptions(ctx.table, patch);
+      commitTableTransform(ctx, updated);
+    },
+    [commitTableTransform, getActiveTableContext],
+  );
+
+  const handleMergeTableCells = useCallback(() => {
+    const ctx = getActiveTableContext();
+    if (!ctx) return;
+    const rect = expandSelectionToMerges(ctx.table, {
+      r1: ctx.range.anchor.row,
+      c1: ctx.range.anchor.col,
+      r2: ctx.range.focus.row,
+      c2: ctx.range.focus.col,
+    });
+    const result = mergeTableCells(ctx.table, rect);
+    if (!result) {
+      showToast('Hãy chọn ít nhất 2 ô để gộp.');
+      return;
+    }
+    commitTableTransform(ctx, result.table);
+    setTableCellSelection({
+      pageId: ctx.page.id,
+      tableId: ctx.table.id,
+      range: {anchor: result.anchor, focus: result.anchor},
+    });
+    setActiveTableCell({
+      pageId: ctx.page.id,
+      tableId: ctx.table.id,
+      rowIndex: result.anchor.row,
+      colIndex: result.anchor.col,
+      focusEdge: 'end',
+    });
+  }, [commitTableTransform, getActiveTableContext, showToast]);
+
+  const handleSplitTableCell = useCallback(() => {
+    const ctx = getActiveTableContext();
+    if (!ctx) return;
+    const anchor = findAnchorCoord(ctx.table, ctx.range.anchor.row, ctx.range.anchor.col);
+    if (!anchor) return;
+    const updated = splitTableCell(ctx.table, anchor);
+    if (!updated) {
+      showToast('Ô đang chọn không phải ô đã gộp.');
+      return;
+    }
+    commitTableTransform(ctx, updated);
+  }, [commitTableTransform, getActiveTableContext, showToast]);
+
+  const handleDistributeTableCols = useCallback(() => {
+    const ctx = getActiveTableContext();
+    if (!ctx) return;
+    const nextWidths = distributeTableColWidths(ctx.table);
+    commitTableTransform(ctx, {...ctx.table, colWidths: nextWidths});
+  }, [commitTableTransform, getActiveTableContext]);
+
+  const handleTableContextAction = useCallback(
+    (
+      action: 'merge' | 'split' | 'toggleHeaderRow' | 'distributeCols',
+      _pageId: string,
+      _tableId: string,
+    ) => {
+      switch (action) {
+        case 'merge':
+          handleMergeTableCells();
+          break;
+        case 'split':
+          handleSplitTableCell();
+          break;
+        case 'toggleHeaderRow': {
+          const ctx = getActiveTableContext();
+          if (ctx) {
+            handleTableStyleOptionsChange({headerRow: !ctx.table.headerRow});
+          }
+          break;
+        }
+        case 'distributeCols':
+          handleDistributeTableCols();
+          break;
+      }
+    },
+    [
+      getActiveTableContext,
+      handleDistributeTableCols,
+      handleMergeTableCells,
+      handleSplitTableCell,
+      handleTableStyleOptionsChange,
+    ],
+  );
+
+  const handleInsertTableTemplate = useCallback(
+    (templateId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const tpl = TABLE_TEMPLATES.find((t) => t.id === templateId);
+      if (!tpl) return;
+      const idx = currentPageIndexRef.current;
+      const targetPage = current.pages[idx];
+      if (!targetPage) return;
+
+      const newTable = tpl.build();
+      const blockWidth = newTable.colWidths.reduce((s, w) => s + w, 0);
+      const blockHeight = estimateTableHeightPx(newTable);
+      const preferredY = getPreferredInsertY({
+        pageId: targetPage.id,
+        blockHeight,
+        activeEditor,
+        viewportEl: viewportContainerRef.current,
+      });
+      const placement = resolveSmartPlacement({
+        pages: current.pages,
+        startPageIndex: idx,
+        x: newTable.x,
+        width: blockWidth,
+        height: blockHeight,
+        preferredY,
+        viewportEl: viewportContainerRef.current,
+      });
+
+      const nextPages = current.pages.slice();
+      if (placement.needsNewPage) {
+        nextPages.splice(
+          placement.targetPageIndex,
+          0,
+          createBlankPage(undefined, current.meta.pageSettings.paperStyle),
+        );
+      }
+      const destPage = nextPages[placement.targetPageIndex];
+      if (!destPage) return;
+      const destTables = destPage.tables ?? [];
+      if (destTables.length >= 20) {
+        showToast('Mỗi trang chỉ hỗ trợ tối đa 20 bảng.');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      newTable.y = placement.y;
+      nextPages[placement.targetPageIndex] = {
+        ...destPage,
+        tables: [...destTables, newTable],
+      };
+
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      navigateToInsertedPage(idx, placement.targetPageIndex);
+      setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
+      setSelectedTable({pageId: destPage.id, tableId: newTable.id});
+      setActiveTableCell({
+        pageId: destPage.id,
+        tableId: newTable.id,
+        rowIndex: 0,
+        colIndex: 0,
+        focusEdge: 'start',
+      });
+      setTableCellSelection({
+        pageId: destPage.id,
+        tableId: newTable.id,
+        range: {anchor: {row: 0, col: 0}, focus: {row: 0, col: 0}},
+      });
+      setRibbonTab('table');
+      setPendingInsert({
+        nonce: ++insertNonceRef.current,
+        pageId: destPage.id,
+        kind: 'table',
+        itemId: newTable.id,
+      });
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast(`Đã chèn mẫu "${tpl.label}".`);
+    },
+    [
+      activeEditor,
+      captureSnapshot,
+      history,
+      navigateToInsertedPage,
+      scheduleAutosave,
+      showToast,
+    ],
   );
 
   // Insert one or more images (toolbar button, drag-and-drop, or Ctrl+V paste)
@@ -2101,13 +2466,18 @@ export default function App() {
       const snap = captureSnapshot();
       if (snap) history.recordBeforeChange(snap);
 
+      const sourcePage = current.pages[idx];
+      const sourceStyle = resolvePagePaperStyle(sourcePage, current.meta.pageSettings);
+      const defaultStyle = current.meta.pageSettings.paperStyle ?? 'lined';
+
       const nextPages = current.pages.slice();
-      nextPages[idx] = {...nextPages[idx], content: chunks[0]};
+      const updatedPrimary: NotebookPage = {...sourcePage, content: chunks[0]};
 
       const overflowChunks = chunks.slice(1);
       let targetPageIndex = idx;
       let targetPageId = pageId;
       let focusPos: PendingFocusTarget['position'] = 'end';
+      let remappedBatch: NotebookPage[];
 
       if (
         !isPaste &&
@@ -2117,29 +2487,48 @@ export default function App() {
           nextPages[idx + 1].content,
           nextPages[idx + 1].images,
           nextPages[idx + 1].tables,
+          nextPages[idx + 1].graphs,
+          nextPages[idx + 1].floats,
+          nextPages[idx + 1].cornell,
         )
       ) {
-        nextPages[idx + 1] = {
+        const nextEmpty: NotebookPage = {
           ...nextPages[idx + 1],
           content: overflowChunks[0],
         };
+        remappedBatch = remapCornellCuesAcrossPages(sourcePage.cornell, [
+          updatedPrimary,
+          nextEmpty,
+        ]);
+        nextPages[idx] = remappedBatch[0];
+        nextPages[idx + 1] = remappedBatch[1];
         targetPageIndex = idx + 1;
         targetPageId = nextPages[idx + 1].id;
         focusPos = isPageEmpty(overflowChunks[0]) ? 'start' : 'end';
       } else {
-        const insertedPages: NotebookPage[] = overflowChunks.map((chunk) => ({
-          ...createBlankPage(),
-          content: chunk,
-        }));
-        nextPages.splice(idx + 1, 0, ...insertedPages);
+        const insertedPages: NotebookPage[] = overflowChunks.map((chunk) => {
+          const blank = createBlankPage(undefined, sourceStyle);
+          return {
+            ...blank,
+            ...(sourceStyle !== defaultStyle ? {paperStyle: sourceStyle} : {}),
+            content: chunk,
+          };
+        });
+        remappedBatch = remapCornellCuesAcrossPages(sourcePage.cornell, [
+          updatedPrimary,
+          ...insertedPages,
+        ]);
+        nextPages[idx] = remappedBatch[0];
+        const finalInserted = remappedBatch.slice(1);
+        nextPages.splice(idx + 1, 0, ...finalInserted);
 
         if (isPaste) {
-          targetPageIndex = idx + insertedPages.length;
-          targetPageId = insertedPages[insertedPages.length - 1].id;
+          targetPageIndex = idx + finalInserted.length;
+          targetPageId = finalInserted[finalInserted.length - 1].id;
           focusPos = 'end';
         } else if (moveCursorToNext) {
           targetPageIndex = idx + 1;
-          targetPageId = insertedPages[0].id;
+          targetPageId = finalInserted[0].id;
           focusPos = isPageEmpty(overflowChunks[0]) ? 'start' : 'end';
         }
       }
@@ -2148,6 +2537,7 @@ export default function App() {
         ...current,
         meta: {...current.meta, updatedAt: new Date().toISOString()},
         pages: nextPages,
+        toc: remapTocAfterPageReflow(current.toc, nextPages),
       };
       docRevisionRef.current += 1;
       notebookRef.current = nextDoc;
@@ -2184,6 +2574,12 @@ export default function App() {
         meta: {
           ...current.meta,
           name: snapshot.notebookName,
+          pageSettings: {
+            ...current.meta.pageSettings,
+            ...(snapshot.defaultPaperStyle !== undefined
+              ? {paperStyle: snapshot.defaultPaperStyle}
+              : {}),
+          },
           updatedAt: new Date().toISOString(),
         },
         pages: snapshot.pages,
@@ -2200,6 +2596,7 @@ export default function App() {
       setSelectedFloat(null);
       setActiveTableCell(null);
       setSelectedTable(null);
+      setTableCellSelection(null);
       setPendingInsert(null);
       setFlashingInsert(null);
       setPendingCodeFocus(null);
@@ -2540,7 +2937,7 @@ export default function App() {
     const snap = captureSnapshot();
     if (snap) history.recordBeforeChange(snap);
 
-    const newPage = createBlankPage();
+    const newPage = createBlankPage(undefined, current.meta.pageSettings.paperStyle);
     const insertAt = currentPageIndexRef.current + 1;
     const nextPages = current.pages.slice();
     nextPages.splice(insertAt, 0, newPage);
@@ -2560,11 +2957,162 @@ export default function App() {
     setSelectedFloat(null);
     setActiveTableCell(null);
     setSelectedTable(null);
+    setTableCellSelection(null);
     setIsDirty(true);
     isDirtyRef.current = true;
     setPendingFocus({pageId: newPage.id, position: 'start'});
     scheduleAutosave(nextDoc, true);
   }, [captureSnapshot, history, scheduleAutosave]);
+
+  const handleUpdateCornell = useCallback(
+    (pageId: string, patch: Partial<NotebookPageCornell>, coalesceKey?: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const snap = captureSnapshot();
+      if (snap) {
+        if (coalesceKey) {
+          history.recordBeforeChange(snap, coalesceKey);
+        } else {
+          history.recordBeforeChange(snap);
+        }
+      }
+
+      const existing: NotebookPageCornell = current.pages[idx].cornell ?? {
+        cueText: '',
+        summaryText: '',
+      };
+      const cornell: NotebookPageCornell = {...existing, ...patch};
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], cornell};
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [captureSnapshot, history, scheduleAutosave],
+  );
+
+  const handleToggleCornellNotesHidden = useCallback(
+    (pageId: string) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+      const existing = current.pages[idx].cornell ?? {cueText: '', summaryText: ''};
+      const nextCornell: NotebookPageCornell = {
+        ...existing,
+        notesHidden: existing.notesHidden ? undefined : true,
+      };
+      if (!nextCornell.notesHidden) delete nextCornell.notesHidden;
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {...nextPages[idx], cornell: nextCornell};
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+    },
+    [scheduleAutosave],
+  );
+
+  const commitPaperStyleResult = useCallback(
+    (result: ApplyPaperStyleResult, style: NotebookPaperStyle, scope: PaperStyleScope) => {
+      if (!result.changed) return;
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const nextDoc: NotebookDocument = {
+        ...result.document,
+        meta: {...result.document.meta, updatedAt: new Date().toISOString()},
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setSelectedImage(null);
+      setSelectedGraph(null);
+      setSelectedFloat(null);
+      setActiveTableCell(null);
+      setSelectedTable(null);
+      setTableCellSelection(null);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      setSyncNonce((n) => n + 1);
+      scheduleAutosave(nextDoc, true);
+
+      const label = style === 'cornell' ? 'Cornell' : style === 'blank' ? 'Trơn' : 'Kẻ ngang';
+      if (result.pushedPageCount > 0) {
+        showToast(
+          `Đã đổi sang giấy ${label} (${scope === 'all' ? 'cả vở' : 'trang này'}) và thêm ${result.pushedPageCount} trang để không mất nội dung.`,
+        );
+      } else {
+        showToast(`Đã đổi sang giấy ${label} (${scope === 'all' ? 'cả vở' : 'trang này'}).`);
+      }
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleApplyPaperStyle = useCallback(
+    (style: NotebookPaperStyle, scope: PaperStyleScope) => {
+      const current = notebookRef.current;
+      if (!current) return;
+      const schema = getSchema(createNotebookExtensions());
+      const result = applyPaperStyleToDocument({
+        doc: current,
+        scope,
+        pageIndex: currentPageIndexRef.current,
+        style,
+        splitOverflow: (content) =>
+          splitDocIntoA5Pages(
+            content,
+            schema,
+            current.meta.pageSettings.showRedMargin,
+            A5_LINE_HEIGHT_PX,
+            getPaperWritingHeightPx(style),
+            style,
+          ),
+      });
+
+      if (!result.changed) {
+        showToast('Trang đang dùng kiểu giấy này.');
+        return;
+      }
+
+      if (scope === 'all') {
+        setPendingPaperStyleAll({
+          style,
+          addedPageCount: result.pushedPageCount,
+          previewResult: result,
+        });
+        return;
+      }
+
+      commitPaperStyleResult(result, style, 'page');
+    },
+    [commitPaperStyleResult, showToast],
+  );
+
+  const handleConfirmPaperStyleAll = useCallback(() => {
+    const pending = pendingPaperStyleAll;
+    setPendingPaperStyleAll(null);
+    if (!pending) return;
+    commitPaperStyleResult(pending.previewResult, pending.style, 'all');
+  }, [commitPaperStyleResult, pendingPaperStyleAll]);
 
   const handleConfirmDeletePage = useCallback(() => {
     setShowDeletePageModal(false);
@@ -3057,6 +3605,7 @@ export default function App() {
       inflowBlock?: InflowBlockContextTarget,
     ) => {
       const {from, to} = ed.state.selection;
+      setContextMenuPaperSubOpen(false);
       setEditorContextMenu({
         pageId,
         editor: ed,
@@ -3142,7 +3691,10 @@ export default function App() {
   // Close editor right-click menu when clicking elsewhere or scrolling
   useEffect(() => {
     if (!editorContextMenu) return;
-    const close = () => setEditorContextMenu(null);
+    const close = () => {
+      setEditorContextMenu(null);
+      setContextMenuPaperSubOpen(false);
+    };
     const timer = window.setTimeout(() => {
       window.addEventListener('mousedown', close);
       window.addEventListener('scroll', close, true);
@@ -4918,6 +5470,7 @@ export default function App() {
             onInsertMath={handleOpenInsertMath}
             onInsertCodeBlock={handleInsertCodeBlock}
             onInsertTable={handleInsertTable}
+            onInsertTableTemplate={handleInsertTableTemplate}
             onInsertGraph={handleOpenInsertGraph}
             onPickImageFiles={(files) => {
               const targetPage = notebook.pages[currentPageIndexRef.current];
@@ -4931,6 +5484,60 @@ export default function App() {
             }}
             onShowInstallGuide={() => setShowInstallGuide(true)}
             onApplyUpdate={applyUpdate}
+            paperStyle={resolvePagePaperStyle(currentPageObj, notebook.meta.pageSettings)}
+            onApplyPaperStyle={handleApplyPaperStyle}
+            hasSelectedTable={Boolean(activeTableCell || selectedTable)}
+            selectedTableData={(() => {
+              const pId = activeTableCell?.pageId ?? selectedTable?.pageId;
+              const tId = activeTableCell?.tableId ?? selectedTable?.tableId;
+              if (!pId || !tId) return null;
+              const pg = notebook.pages.find((p) => p.id === pId);
+              return pg?.tables?.find((t) => t.id === tId) ?? null;
+            })()}
+            selectedTableSelection={
+              tableCellSelection &&
+              tableCellSelection.tableId === (activeTableCell?.tableId ?? selectedTable?.tableId)
+                ? tableCellSelection.range
+                : null
+            }
+            onTableCellStyleChange={handleTableCellStyleChange}
+            onTableStyleOptionsChange={handleTableStyleOptionsChange}
+            onMergeTableCells={handleMergeTableCells}
+            onSplitTableCell={handleSplitTableCell}
+            onDistributeTableCols={handleDistributeTableCols}
+            onTableInsertRow={(dir) => {
+              const ctx = getActiveTableContext();
+              if (!ctx) return;
+              const rowIdx = dir === 'above' ? ctx.range.anchor.row : ctx.range.focus.row + 1;
+              handleInsertTableRow(
+                ctx.page.id,
+                ctx.table.id,
+                rowIdx,
+                estimateTableHeightPx(ctx.table),
+                false,
+              );
+            }}
+            onTableInsertCol={(dir) => {
+              const ctx = getActiveTableContext();
+              if (!ctx) return;
+              const colIdx = dir === 'left' ? ctx.range.anchor.col : ctx.range.focus.col + 1;
+              handleInsertTableCol(ctx.page.id, ctx.table.id, colIdx);
+            }}
+            onTableDeleteRow={() => {
+              const ctx = getActiveTableContext();
+              if (!ctx) return;
+              handleDeleteTableRow(ctx.page.id, ctx.table.id, ctx.range.anchor.row);
+            }}
+            onTableDeleteCol={() => {
+              const ctx = getActiveTableContext();
+              if (!ctx) return;
+              handleDeleteTableCol(ctx.page.id, ctx.table.id, ctx.range.anchor.col);
+            }}
+            onTableDelete={() => {
+              const ctx = getActiveTableContext();
+              if (!ctx) return;
+              handleDeleteTable(ctx.page.id, ctx.table.id);
+            }}
           />
 
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -4984,6 +5591,9 @@ export default function App() {
                     notebookName={notebook.meta.name}
                     coverColor={notebook.meta.coverColor}
                     showRedMargin={notebook.meta.pageSettings.showRedMargin}
+                    paperStyle={resolvePagePaperStyle(item.page, notebook.meta.pageSettings)}
+                    onUpdateCornell={handleUpdateCornell}
+                    onToggleCornellNotesHidden={handleToggleCornellNotesHidden}
                     revealedIds={revealedIds}
                     selectedImageId={
                       selectedImage && selectedImage.pageId === item.page.id
@@ -5025,8 +5635,15 @@ export default function App() {
                         ? selectedTable
                         : null
                     }
+                    tableCellSelection={
+                      tableCellSelection && tableCellSelection.pageId === item.page.id
+                        ? tableCellSelection.range
+                        : null
+                    }
                     onFocusTableCell={handleFocusTableCell}
                     onSelectTable={handleSelectTable}
+                    onSelectTableCellRange={setTableCellSelection}
+                    onTableContextAction={handleTableContextAction}
                     onUpdateTableGeometry={handleUpdateTableGeometry}
                     onUpdateTableCellContent={handleUpdateTableCellContent}
                     onInsertTableRow={(pageId, tableId, atIndex, tblH) =>
@@ -5232,8 +5849,14 @@ export default function App() {
         <div
           className="fixed z-50 min-w-[205px] rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1 shadow-xl"
           style={{
-            left: `${Math.min(editorContextMenu.x, window.innerWidth - 220)}px`,
-            top: `${Math.min(editorContextMenu.y, window.innerHeight - 60)}px`,
+            left: `${Math.min(
+              editorContextMenu.x,
+              window.innerWidth - (contextMenuPaperSubOpen ? 290 : 220),
+            )}px`,
+            top: `${Math.min(
+              editorContextMenu.y,
+              window.innerHeight - (contextMenuPaperSubOpen ? 320 : 120),
+            )}px`,
           }}
           role="menu"
           onMouseDown={(e) => e.stopPropagation()}
@@ -5276,8 +5899,56 @@ export default function App() {
               </button>
             </>
           )}
+          {!editorContextMenu.inflowBlock && notebook && (
+            <>
+              <div className="my-1 h-px bg-[var(--chrome-border)]" />
+              <button
+                type="button"
+                role="menuitem"
+                aria-expanded={contextMenuPaperSubOpen}
+                onClick={() => setContextMenuPaperSubOpen((open) => !open)}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+              >
+                <span>Kiểu giấy</span>
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  {contextMenuPaperSubOpen ? '▾' : '▸'}
+                </span>
+              </button>
+              {contextMenuPaperSubOpen && (
+                <div className="mt-1 border-t border-[var(--chrome-border)] pt-1">
+                  <PaperStylePickerPanel
+                    currentStyle={resolvePagePaperStyle(
+                      notebook.pages.find((p) => p.id === editorContextMenu.pageId),
+                      notebook.meta.pageSettings,
+                    )}
+                    onApply={(style, scope) => {
+                      const targetIdx = notebook.pages.findIndex(
+                        (p) => p.id === editorContextMenu.pageId,
+                      );
+                      if (targetIdx >= 0) {
+                        currentPageIndexRef.current = targetIdx;
+                        setCurrentPageIndex(targetIdx);
+                      }
+                      setEditorContextMenu(null);
+                      setContextMenuPaperSubOpen(false);
+                      handleApplyPaperStyle(style, scope);
+                    }}
+                  />
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
+
+      <ConfirmPaperStyleAllModal
+        open={pendingPaperStyleAll !== null}
+        targetStyle={pendingPaperStyleAll?.style ?? 'lined'}
+        totalPagesBefore={notebook?.pages.length ?? 0}
+        addedPageCount={pendingPaperStyleAll?.addedPageCount ?? 0}
+        onConfirm={handleConfirmPaperStyleAll}
+        onCancel={() => setPendingPaperStyleAll(null)}
+      />
 
       {notebook && (
         <AddToTocPopup

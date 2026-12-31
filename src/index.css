@@ -872,13 +872,22 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
 .ntb-table-grid {
   box-sizing: border-box;
   background-color: var(--table-bg);
-  border-top: 1px solid var(--table-border);
-  border-left: 1px solid var(--table-border);
+  border: var(--ntb-table-border-width, 1px) solid
+    var(--ntb-table-border-color, var(--table-border));
+}
+
+.ntb-table-grid.border-none {
+  border-color: transparent;
+}
+
+.ntb-table-wrap:hover .ntb-table-grid.border-none,
+.ntb-table-wrap.is-active .ntb-table-grid.border-none,
+.ntb-table-wrap.is-selected .ntb-table-grid.border-none {
+  outline: 1px dashed color-mix(in srgb, var(--table-border-active) 55%, transparent);
 }
 
 .ntb-table-wrap.is-active .ntb-table-grid,
 .ntb-table-wrap.is-selected .ntb-table-grid {
-  border-color: var(--table-border-active);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--table-border-active) 35%, transparent);
 }
 
@@ -936,8 +945,6 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
 
 .ntb-table-cell {
   box-sizing: border-box;
-  height: 100%;
-  border-right: 1px solid var(--table-border);
   padding: 0 6px;
   cursor: text;
   overflow-x: hidden;
@@ -947,9 +954,21 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
   z-index: 3;
 }
 
-.ntb-table-wrap.is-active .ntb-table-cell,
-.ntb-table-wrap.is-selected .ntb-table-cell {
-  border-right-color: color-mix(in srgb, var(--table-border-active) 65%, var(--table-border));
+.ntb-table-cell.ntb-table-header-cell .ProseMirror p,
+.ntb-table-cell.ntb-table-header-cell .ntb-table-cell-static p {
+  font-weight: 700;
+}
+
+.ntb-table-cell.is-cell-selected {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.ntb-table-cell.is-cell-selected::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none;
 }
 
 .ntb-table-cell.is-cell-focused {
@@ -957,8 +976,50 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
   box-shadow: inset 0 0 0 1.5px var(--accent);
 }
 
+.ntb-table-cell[data-cell-bg="true"].is-cell-focused {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
 .ntb-table-cell.is-cell-search-active {
   box-shadow: inset 0 0 0 1.5px #ea580c;
+}
+
+html.dark .ntb-table-cell[data-cell-bg="true"] .ProseMirror,
+html.dark .ntb-table-cell[data-cell-bg="true"] .ntb-table-cell-static,
+html.dark .ntb-table-cell[data-cell-bg="true"] span[data-dark-ink] {
+  color: inherit !important;
+}
+
+.ntb-table-col-select {
+  position: absolute;
+  top: -8px;
+  height: 7px;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  cursor: s-resize;
+  z-index: 6;
+  transition: background-color 120ms ease;
+}
+
+.ntb-table-col-select:hover {
+  background: color-mix(in srgb, var(--accent) 72%, transparent);
+}
+
+.ntb-table-row-select {
+  position: absolute;
+  left: -8px;
+  width: 7px;
+  border-radius: 2px 0 0 2px;
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  cursor: e-resize;
+  z-index: 6;
+  transition: background-color 120ms ease;
+}
+
+.ntb-table-row-select:hover {
+  background: color-mix(in srgb, var(--accent) 72%, transparent);
 }
 
 .ntb-table-cell-measure {
@@ -1649,3 +1710,282 @@ html.dark {
   pointer-events: none;
 }
 
+/* ================================================================
+ * Paper Styles: Blank & Cornell (fixed 620x877, 27px line grid)
+ * ================================================================ */
+.notebook-sheet.paper-blank .notebook-lined-area {
+  background-image: none;
+}
+
+.notebook-sheet.paper-cornell .notebook-margin-line {
+  display: none;
+}
+
+.ntb-cornell-cue-col {
+  border-right: 1.5px solid var(--paper-margin);
+  background: color-mix(in srgb, var(--paper-bg) 95%, var(--paper-rule-header));
+  padding: 0 8px;
+}
+
+.ntb-cornell-label {
+  position: relative;
+  z-index: 2;
+  padding: 4px 2px 2px;
+  font-family: var(--ui-font);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--paper-header-muted);
+  user-select: none;
+  pointer-events: none;
+}
+
+.ntb-cornell-cue-col-empty-hint {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 26px;
+  font-family: var(--ui-font);
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.ntb-cornell-cue-item {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--paper-bg));
+  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  font-family: var(--notebook-default-font);
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--paper-ink);
+  z-index: 3;
+}
+
+.ntb-cornell-cue-dot {
+  margin-top: 5px;
+  height: 5px;
+  width: 5px;
+  flex-shrink: 0;
+  border-radius: 9999px;
+  background-color: var(--paper-margin);
+}
+
+.ntb-cornell-cue-text {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: break-word;
+  white-space: pre-wrap;
+}
+
+.ntb-cornell-cue-input {
+  min-width: 0;
+  flex: 1;
+  resize: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-family: var(--notebook-default-font);
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--paper-ink);
+  outline: none;
+}
+
+.ntb-cornell-cue-del {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.ntb-cornell-cue-item:hover .ntb-cornell-cue-del,
+.ntb-cornell-cue-item:focus-within .ntb-cornell-cue-del {
+  opacity: 1;
+}
+
+.ntb-cornell-cue-del:hover {
+  color: #b91c1c;
+}
+
+.ntb-cornell-legacy-cue {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+  border-top: 1px dashed var(--paper-rule-header);
+  padding-top: 4px;
+  font-family: var(--notebook-default-font);
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--paper-ink);
+  white-space: pre-wrap;
+}
+
+.ntb-cornell-notes-area .ProseMirror {
+  padding-left: 16px;
+  padding-right: 24px;
+  min-height: 100%;
+}
+
+.ntb-cornell-toggle-btn {
+  position: absolute;
+  right: 10px;
+  top: 4px;
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 5px;
+  border: 1px solid var(--chrome-border);
+  background: color-mix(in srgb, var(--surface-card) 92%, transparent);
+  padding: 2px 7px;
+  font-family: var(--ui-font);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ntb-cornell-toggle-btn:hover {
+  background: var(--chrome-hover);
+  color: var(--text-primary);
+}
+
+.ntb-cornell-notes-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: repeating-linear-gradient(
+      -45deg,
+      rgba(47, 56, 68, 0.08),
+      rgba(47, 56, 68, 0.08) 10px,
+      rgba(47, 56, 68, 0.03) 10px,
+      rgba(47, 56, 68, 0.03) 20px
+    ),
+    rgba(248, 250, 252, 0.94);
+  backdrop-filter: blur(4px);
+  font-family: var(--ui-font);
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  text-align: center;
+  padding: 16px;
+}
+
+html.dark .ntb-cornell-notes-mask {
+  background: repeating-linear-gradient(
+      -45deg,
+      rgba(148, 163, 184, 0.08),
+      rgba(148, 163, 184, 0.08) 10px,
+      rgba(15, 23, 42, 0.08) 10px,
+      rgba(15, 23, 42, 0.08) 20px
+    ),
+    rgba(24, 30, 38, 0.95);
+  color: #cbd5e1;
+}
+
+.ntb-cornell-summary-box {
+  border-top-color: var(--paper-rule-header);
+  background: color-mix(in srgb, var(--paper-bg) 96%, var(--accent) 4%);
+  padding: 0 12px 6px;
+  display: flex;
+  flex-direction: column;
+}
+
+.ntb-cornell-summary-input,
+.ntb-cornell-summary-print {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  resize: none;
+  border: none;
+  background: transparent;
+  padding: 2px 2px 4px;
+  font-family: var(--notebook-default-font);
+  font-size: 13.5px;
+  line-height: 22px;
+  color: var(--paper-ink);
+  outline: none;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.ntb-cornell-summary-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+html.dark .ntb-cornell-cue-col {
+  background: color-mix(in srgb, var(--paper-bg) 90%, #0f172a 10%);
+}
+
+html.dark .ntb-cornell-summary-box {
+  background: color-mix(in srgb, var(--paper-bg) 92%, #0f172a 8%);
+}
+
+html.dark .ntb-cornell-cue-item {
+  background: color-mix(in srgb, var(--accent) 16%, var(--paper-bg));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.ntb-print-root .ntb-cornell-toggle-btn,
+.ntb-print-root .ntb-cornell-cue-del,
+.ntb-print-root .ntb-table-col-select,
+.ntb-print-root .ntb-table-row-select {
+  display: none !important;
+}
+
+.ntb-print-root .ntb-table-grid.border-none {
+  outline: none !important;
+  border-color: transparent !important;
+}
+
+.ntb-print-root .ntb-table-cell[data-cell-bg="true"] .ntb-table-cell-static,
+.ntb-print-root .ntb-table-cell[data-cell-bg="true"] span[data-dark-ink] {
+  color: inherit !important;
+}
+
+.ntb-print-root .ntb-cornell-notes-mask {
+  background: repeating-linear-gradient(
+      -45deg,
+      rgba(47, 56, 68, 0.08),
+      rgba(47, 56, 68, 0.08) 10px,
+      rgba(47, 56, 68, 0.03) 10px,
+      rgba(47, 56, 68, 0.03) 20px
+    ),
+    rgba(248, 250, 252, 0.96) !important;
+  color: #334155 !important;
+}
+
+.ntb-print-root .ntb-cornell-cue-col {
+  background: rgba(248, 246, 240, 0.85) !important;
+}
+
+.ntb-print-root .ntb-cornell-summary-box {
+  background: rgba(248, 246, 240, 0.65) !important;
+}

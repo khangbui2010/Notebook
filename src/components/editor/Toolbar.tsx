@@ -1,35 +1,56 @@
 import type {Editor} from '@tiptap/react';
 import {
   AlertCircle,
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  AlignVerticalJustifyCenter,
+  AlignVerticalJustifyEnd,
+  AlignVerticalJustifyStart,
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  Bold,
   Bookmark,
   BookOpen,
   Check,
   ChevronDown,
   ChevronLeft,
   Code2,
+  Columns2,
   Eye,
   EyeOff,
   File,
   FilePlus2,
   FlipHorizontal2,
   FolderOpen,
+  Grid3x3,
+  Heading,
   Highlighter,
   ImagePlus,
   IndentDecrease,
   IndentIncrease,
   Italic,
   Keyboard,
+  LayoutTemplate,
   LineChart,
   Maximize2,
+  Merge,
   Monitor,
   Moon,
+  PaintBucket,
   Printer,
   Redo2,
+  Rows2,
   Save,
   SaveAll,
   Sigma,
+  Split,
+  Square,
   Sun,
-  Bold,
+  Table2,
+  Trash2,
   Underline as UnderlineIcon,
   Undo2,
   ZoomIn,
@@ -50,12 +71,30 @@ import {
   A5_LINES_PER_PAGE,
   type NotebookLayoutMode,
   type NotebookPage,
+  type NotebookPageTable,
+  type NotebookPaperStyle,
   type NotebookRibbonTab,
+  type NotebookTableBorderStyle,
+  type NotebookTableHAlign,
+  type NotebookTableVAlign,
 } from '../../types/notebook';
 import type {ThemePreference} from '../../hooks/useTheme';
+import type {PaperStyleScope} from '../../utils/paperStyles';
+import {
+  canMergeRect,
+  canSplitCell,
+  expandSelectionToMerges,
+  findAnchorCoord,
+  TABLE_BORDER_COLOR_SWATCHES,
+  TABLE_CELL_BG_SWATCHES,
+  TABLE_TEMPLATES,
+  type TableCellStylePatch,
+  type TableSelectionRange,
+} from '../../utils/tableOps';
 import {ColorPalettePopover} from '../common/ColorPalettePopover';
 import {PWAInstallButton} from '../common/PWAInstallButton';
 import {PWAUpdateButton} from '../common/PWAUpdateButton';
+import {PaperStylePickerButton} from './PaperStylePicker';
 import {TableGridPicker} from './TableGridPicker';
 
 type RibbonTab = NotebookRibbonTab;
@@ -120,6 +159,27 @@ interface ToolbarProps {
   onInstall: () => void;
   onShowInstallGuide: () => void;
   onApplyUpdate: () => void;
+  paperStyle?: NotebookPaperStyle;
+  onApplyPaperStyle?: (style: NotebookPaperStyle, scope: PaperStyleScope) => void;
+  hasSelectedTable?: boolean;
+  selectedTableData?: NotebookPageTable | null;
+  selectedTableSelection?: TableSelectionRange | null;
+  onTableCellStyleChange?: (patch: TableCellStylePatch) => void;
+  onTableStyleOptionsChange?: (patch: {
+    headerRow?: boolean;
+    borderStyle?: NotebookTableBorderStyle;
+    borderColor?: string | null;
+    borderWidth?: number;
+  }) => void;
+  onMergeTableCells?: () => void;
+  onSplitTableCell?: () => void;
+  onDistributeTableCols?: () => void;
+  onInsertTableTemplate?: (templateId: string) => void;
+  onTableInsertRow?: (dir: 'above' | 'below') => void;
+  onTableInsertCol?: (dir: 'left' | 'right') => void;
+  onTableDeleteRow?: () => void;
+  onTableDeleteCol?: () => void;
+  onTableDelete?: () => void;
 }
 
 const Divider: React.FC = () => (
@@ -188,6 +248,22 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onInstall,
   onShowInstallGuide,
   onApplyUpdate,
+  paperStyle = 'lined',
+  onApplyPaperStyle,
+  hasSelectedTable = false,
+  selectedTableData = null,
+  selectedTableSelection = null,
+  onTableCellStyleChange,
+  onTableStyleOptionsChange,
+  onMergeTableCells,
+  onSplitTableCell,
+  onDistributeTableCols,
+  onInsertTableTemplate,
+  onTableInsertRow,
+  onTableInsertCol,
+  onTableDeleteRow,
+  onTableDeleteCol,
+  onTableDelete,
 }) => {
   const [internalActiveTab, setInternalActiveTab] = useState<RibbonTab>('home');
   const activeTab = controlledActiveTab ?? internalActiveTab;
@@ -205,10 +281,54 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     top: 0,
     left: 0,
   });
+  const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [templateCoords, setTemplateCoords] = useState<{top: number; left: number}>({
+    top: 0,
+    left: 0,
+  });
+  const templateTriggerRef = useRef<HTMLButtonElement>(null);
+  const templatePanelRef = useRef<HTMLDivElement>(null);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const bookmarkTriggerRef = useRef<HTMLButtonElement>(null);
   const bookmarkPanelRef = useRef<HTMLDivElement>(null);
+
+  const updateTemplateMenuPos = useCallback(() => {
+    const el = templateTriggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = 240;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.left));
+    const top = Math.min(window.innerHeight - 240, rect.bottom + 6);
+    setTemplateCoords({top, left});
+  }, []);
+
+  useEffect(() => {
+    if (!templateMenuOpen) return;
+    updateTemplateMenuPos();
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        !templateTriggerRef.current?.contains(target) &&
+        !templatePanelRef.current?.contains(target)
+      ) {
+        setTemplateMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTemplateMenuOpen(false);
+    };
+    window.addEventListener('resize', updateTemplateMenuPos);
+    window.addEventListener('scroll', updateTemplateMenuPos, true);
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('resize', updateTemplateMenuPos);
+      window.removeEventListener('scroll', updateTemplateMenuPos, true);
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [templateMenuOpen, updateTemplateMenuPos]);
 
   const updateBookmarkMenuPos = useCallback(() => {
     const el = bookmarkTriggerRef.current;
@@ -321,8 +441,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     {id: 'file', label: 'Tệp', title: 'Thao tác tệp vở (.ntb) và cài đặt ứng dụng'},
     {id: 'home', label: 'Trang chủ', title: 'Định dạng chữ, thụt lề và băng che'},
     {id: 'insert', label: 'Chèn', title: 'Chèn ảnh, thêm trang và đánh dấu trang'},
-    {id: 'view', label: 'Xem', title: 'Chế độ 1/2 trang, lề đỏ và thu phóng'},
+    {id: 'view', label: 'Xem', title: 'Chế độ 1/2 trang, kiểu giấy, lề đỏ và thu phóng'},
   ];
+  if (hasSelectedTable) {
+    tabs.push({
+      id: 'table',
+      label: 'Bảng',
+      title: 'Định dạng bảng, gộp ô, viền và mẫu bảng',
+    });
+  }
 
   const zoomPercent = Math.round(zoom * 100);
 
@@ -837,6 +964,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             <TableGridPicker onSelect={onInsertTable} />
 
+            {onInsertTableTemplate && (
+              <button
+                ref={templateTriggerRef}
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => {
+                  if (!templateMenuOpen) updateTemplateMenuPos();
+                  setTemplateMenuOpen((o) => !o);
+                }}
+                className={labeledBtnClass(templateMenuOpen)}
+                title="Chèn bảng từ mẫu có sẵn"
+                aria-expanded={templateMenuOpen}
+              >
+                <LayoutTemplate className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+                <span>Mẫu bảng</span>
+                <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+            )}
+
             <button
               type="button"
               onMouseDown={preventFocusLoss}
@@ -1037,6 +1183,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
             <Divider />
 
+            {onApplyPaperStyle && (
+              <>
+                <PaperStylePickerButton
+                  currentStyle={paperStyle}
+                  onApply={onApplyPaperStyle}
+                />
+                <Divider />
+              </>
+            )}
+
             {/* Lề đỏ */}
             <button
               type="button"
@@ -1160,7 +1316,377 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             </span>
           </>
         )}
+
+        {activeTab === 'table' && hasSelectedTable && selectedTableData && (() => {
+          const activeSelRect = selectedTableSelection
+            ? expandSelectionToMerges(selectedTableData, {
+                r1: selectedTableSelection.anchor.row,
+                c1: selectedTableSelection.anchor.col,
+                r2: selectedTableSelection.focus.row,
+                c2: selectedTableSelection.focus.col,
+              })
+            : {r1: 0, c1: 0, r2: 0, c2: 0};
+          const anchorCoord = findAnchorCoord(
+            selectedTableData,
+            activeSelRect.r1,
+            activeSelRect.c1,
+          );
+          const anchorCell = anchorCoord
+            ? selectedTableData.rows[anchorCoord.row]?.[anchorCoord.col]
+            : null;
+          const canMerge = canMergeRect(selectedTableData, activeSelRect);
+          const canSplit = anchorCoord ? canSplitCell(selectedTableData, anchorCoord) : false;
+          const cellBg = anchorCell?.bgColor ?? null;
+          const cellHAlign: NotebookTableHAlign = anchorCell?.textAlign ?? 'left';
+          const cellVAlign: NotebookTableVAlign = anchorCell?.verticalAlign ?? 'top';
+          const borderStyle: NotebookTableBorderStyle = selectedTableData.borderStyle ?? 'all';
+          const borderColor = selectedTableData.borderColor ?? '#7a8fa6';
+          const borderWidth = selectedTableData.borderWidth ?? 1;
+          const headerRow = Boolean(selectedTableData.headerRow);
+
+          return (
+            <>
+              {/* Màu nền ô */}
+              <ColorPalettePopover
+                label="Màu nền ô"
+                activeColor={cellBg}
+                swatches={TABLE_CELL_BG_SWATCHES.filter((s) => s.color).map((s) => ({
+                  label: s.label,
+                  value: s.color as string,
+                }))}
+                allowClear
+                clearLabel="Không màu"
+                onSelect={(color) => onTableCellStyleChange?.({bgColor: color})}
+              >
+                <span className="flex flex-col items-center leading-none">
+                  <PaintBucket className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  <span
+                    className="mt-0.5 h-[3px] w-4 rounded-full border border-black/15"
+                    style={{backgroundColor: cellBg || 'transparent'}}
+                  />
+                </span>
+              </ColorPalettePopover>
+
+              <Divider />
+
+              {/* Căn ngang */}
+              <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Căn ngang ô">
+                {(
+                  [
+                    {id: 'left', label: 'Căn trái', icon: AlignLeft},
+                    {id: 'center', label: 'Căn giữa', icon: AlignCenter},
+                    {id: 'right', label: 'Căn phải', icon: AlignRight},
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseDown={preventFocusLoss}
+                      onClick={() => onTableCellStyleChange?.({textAlign: item.id})}
+                      className={iconBtnClass(cellHAlign === item.id)}
+                      title={item.label}
+                      aria-label={item.label}
+                      aria-pressed={cellHAlign === item.id}
+                    >
+                      <Icon className="h-4 w-4" strokeWidth={1.8} />
+                    </button>
+                  );
+                })}
+              </div>
+
+              <Divider />
+
+              {/* Căn dọc */}
+              <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Căn dọc ô">
+                {(
+                  [
+                    {id: 'top', label: 'Căn trên', icon: AlignVerticalJustifyStart},
+                    {id: 'middle', label: 'Căn giữa dọc', icon: AlignVerticalJustifyCenter},
+                    {id: 'bottom', label: 'Căn dưới', icon: AlignVerticalJustifyEnd},
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseDown={preventFocusLoss}
+                      onClick={() => onTableCellStyleChange?.({verticalAlign: item.id})}
+                      className={iconBtnClass(cellVAlign === item.id)}
+                      title={item.label}
+                      aria-label={item.label}
+                      aria-pressed={cellVAlign === item.id}
+                    >
+                      <Icon className="h-4 w-4" strokeWidth={1.8} />
+                    </button>
+                  );
+                })}
+              </div>
+
+              <Divider />
+
+              {/* Gộp / Tách ô */}
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onMergeTableCells?.()}
+                disabled={!canMerge}
+                className={labeledBtnClass(false)}
+                title="Gộp các ô đang chọn thành một ô"
+              >
+                <Merge className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.8} />
+                <span>Gộp ô</span>
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onSplitTableCell?.()}
+                disabled={!canSplit}
+                className={labeledBtnClass(false)}
+                title="Tách ô đang gộp thành các ô riêng lẻ"
+              >
+                <Split className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.8} />
+                <span>Tách ô</span>
+              </button>
+
+              <Divider />
+
+              {/* Hàng tiêu đề in đậm */}
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableStyleOptionsChange?.({headerRow: !headerRow})}
+                className={labeledBtnClass(headerRow)}
+                title="In đậm hàng đầu tiên làm hàng tiêu đề"
+                aria-pressed={headerRow}
+              >
+                <Heading className="h-3.5 w-3.5" strokeWidth={1.8} />
+                <span>Tiêu đề đậm</span>
+              </button>
+
+              <Divider />
+
+              {/* Kiểu viền */}
+              <div className="flex shrink-0 items-center gap-0.5" role="group" aria-label="Kiểu viền bảng">
+                {(
+                  [
+                    {id: 'all', label: 'Tất cả viền', icon: Grid3x3},
+                    {id: 'outer', label: 'Chỉ viền ngoài', icon: Square},
+                    {id: 'none', label: 'Không viền', icon: Table2},
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseDown={preventFocusLoss}
+                      onClick={() => onTableStyleOptionsChange?.({borderStyle: item.id})}
+                      className={iconBtnClass(borderStyle === item.id)}
+                      title={item.label}
+                      aria-label={item.label}
+                      aria-pressed={borderStyle === item.id}
+                    >
+                      <Icon className="h-4 w-4" strokeWidth={1.8} />
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Màu viền */}
+              <ColorPalettePopover
+                label="Màu viền bảng"
+                activeColor={borderColor}
+                swatches={TABLE_BORDER_COLOR_SWATCHES.map((s) => ({
+                  label: s.label,
+                  value: s.color,
+                }))}
+                allowCustom
+                allowClear
+                clearLabel="Mặc định"
+                onSelect={(color) => onTableStyleOptionsChange?.({borderColor: color})}
+              >
+                <span className="flex flex-col items-center leading-none">
+                  <span className="h-3.5 w-3.5 rounded-[2px] border-2" style={{borderColor}} />
+                  <span className="mt-0.5 h-[2px] w-4 rounded-full" style={{backgroundColor: borderColor}} />
+                </span>
+              </ColorPalettePopover>
+
+              {/* Độ dày viền */}
+              <select
+                value={borderWidth}
+                onChange={(e) =>
+                  onTableStyleOptionsChange?.({borderWidth: Number.parseInt(e.target.value, 10)})
+                }
+                className="ml-0.5 h-8 shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-1.5 text-xs tabular-nums text-[var(--text-primary)] outline-none"
+                aria-label="Độ dày viền"
+                title="Độ dày đường viền bảng"
+              >
+                <option value={1}>1px</option>
+                <option value={2}>2px</option>
+                <option value={3}>3px</option>
+                <option value={4}>4px</option>
+              </select>
+
+              <Divider />
+
+              {/* Chia đều cột */}
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onDistributeTableCols?.()}
+                disabled={selectedTableData.colWidths.length <= 1}
+                className={labeledBtnClass(false)}
+                title="Chia đều độ rộng tất cả các cột"
+              >
+                <Columns2 className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.8} />
+                <span>Chia đều cột</span>
+              </button>
+
+              <Divider />
+
+              {/* Chèn/xóa nhanh hàng/cột/bảng */}
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableInsertRow?.('above')}
+                className={iconBtnClass(false)}
+                title="Thêm hàng lên trên"
+                aria-label="Thêm hàng lên trên"
+              >
+                <ArrowUpToLine className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableInsertRow?.('below')}
+                className={iconBtnClass(false)}
+                title="Thêm hàng xuống dưới"
+                aria-label="Thêm hàng xuống dưới"
+              >
+                <ArrowDownToLine className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableInsertCol?.('left')}
+                className={iconBtnClass(false)}
+                title="Thêm cột bên trái"
+                aria-label="Thêm cột bên trái"
+              >
+                <ArrowLeftToLine className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableInsertCol?.('right')}
+                className={iconBtnClass(false)}
+                title="Thêm cột bên phải"
+                aria-label="Thêm cột bên phải"
+              >
+                <ArrowRightToLine className="h-3.5 w-3.5" strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableDeleteRow?.()}
+                disabled={selectedTableData.rows.length <= 1}
+                className={iconBtnClass(false)}
+                title="Xóa hàng đang chọn"
+                aria-label="Xóa hàng"
+              >
+                <Rows2 className="h-3.5 w-3.5 text-[var(--surface-danger-ink)]" strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableDeleteCol?.()}
+                disabled={selectedTableData.colWidths.length <= 1}
+                className={iconBtnClass(false)}
+                title="Xóa cột đang chọn"
+                aria-label="Xóa cột"
+              >
+                <Columns2 className="h-3.5 w-3.5 text-[var(--surface-danger-ink)]" strokeWidth={1.8} />
+              </button>
+
+              {onInsertTableTemplate && (
+                <>
+                  <Divider />
+                  <button
+                    ref={templateTriggerRef}
+                    type="button"
+                    onMouseDown={preventFocusLoss}
+                    onClick={() => {
+                      if (!templateMenuOpen) updateTemplateMenuPos();
+                      setTemplateMenuOpen((o) => !o);
+                    }}
+                    className={labeledBtnClass(templateMenuOpen)}
+                    title="Chèn thêm bảng từ mẫu có sẵn"
+                    aria-expanded={templateMenuOpen}
+                  >
+                    <LayoutTemplate className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.8} />
+                    <span>Mẫu bảng</span>
+                    <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  </button>
+                </>
+              )}
+
+              <Divider />
+
+              <button
+                type="button"
+                onMouseDown={preventFocusLoss}
+                onClick={() => onTableDelete?.()}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded px-2 text-xs font-medium text-[var(--surface-danger-ink)] transition-colors hover:bg-[var(--surface-danger-bg)]"
+                title="Xóa cả bảng (có thể hoàn tác bằng Ctrl+Z)"
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />
+                <span>Xóa bảng</span>
+              </button>
+            </>
+          );
+        })()}
       </div>
+
+      {templateMenuOpen &&
+        onInsertTableTemplate &&
+        createPortal(
+          <div
+            ref={templatePanelRef}
+            className="fixed z-[110] w-60 rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1.5 shadow-xl"
+            style={{top: templateCoords.top, left: templateCoords.left}}
+            role="menu"
+            aria-label="Mẫu bảng có sẵn"
+            onMouseDown={preventFocusLoss}
+          >
+            <p className="px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+              Chọn mẫu bảng có sẵn
+            </p>
+            <div className="mt-0.5 space-y-0.5">
+              {TABLE_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={preventFocusLoss}
+                  onClick={() => {
+                    onInsertTableTemplate(tpl.id);
+                    setTemplateMenuOpen(false);
+                  }}
+                  className="flex w-full flex-col rounded px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--chrome-hover)]"
+                >
+                  <span className="text-xs font-medium text-[var(--text-primary)]">
+                    {tpl.label}
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">{tpl.description}</span>
+                </button>
+              ))}
+            </div>
+          </div>,
+          document.body,
+        )}
     </header>
   );
 };

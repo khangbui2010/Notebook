@@ -7,7 +7,10 @@ import {
   ArrowUpToLine,
   Columns2,
   GripHorizontal,
+  Heading,
+  Merge,
   Rows2,
+  Split,
   Trash2,
 } from 'lucide-react';
 import React, {
@@ -48,6 +51,69 @@ import {
   type NotebookPageTable,
   type NotebookPageTableCell,
 } from '../../types/notebook';
+import {
+  canMergeRect,
+  canSplitCell,
+  expandSelectionToMerges,
+  findAnchorCoord,
+  getCellSpan,
+  getNormalizedSelectionRect,
+  getReadableCellInkColor,
+  type NormalizedTableRect,
+  type TableCellCoord,
+  type TableSelectionRange,
+} from '../../utils/tableOps';
+
+export interface TableGeometryLayout {
+  colLefts: number[];
+  rowTops: number[];
+  totalWidth: number;
+  totalHeight: number;
+}
+
+/**
+ * Shared absolute-coordinate layout helper for merged/spanning cells.
+ * Reused by both interactive FloatingTable and PrintDocument PDF export.
+ */
+export function computeTableGeometryLayout(
+  colWidths: number[],
+  rowHeights: number[],
+): TableGeometryLayout {
+  const colLefts: number[] = [];
+  let cx = 0;
+  for (let c = 0; c < colWidths.length; c += 1) {
+    colLefts.push(cx);
+    cx += colWidths[c] ?? TABLE_MIN_COL_WIDTH_PX;
+  }
+  const rowTops: number[] = [];
+  let ry = 0;
+  for (let r = 0; r < rowHeights.length; r += 1) {
+    rowTops.push(ry);
+    ry += rowHeights[r] ?? A5_LINE_HEIGHT_PX;
+  }
+  return {colLefts, rowTops, totalWidth: cx, totalHeight: ry};
+}
+
+function getNextVisibleCell(
+  table: NotebookPageTable,
+  fromRow: number,
+  fromCol: number,
+  direction: 1 | -1,
+): TableCellCoord | null {
+  const rowCount = table.rows.length;
+  const colCount = table.colWidths.length;
+  const startIdx = fromRow * colCount + fromCol;
+  const total = rowCount * colCount;
+  for (let i = startIdx + direction; i >= 0 && i < total; i += direction) {
+    const r = Math.floor(i / colCount);
+    const c = i % colCount;
+    const cell = table.rows[r]?.[c];
+    if (cell && !cell.mergedInto) {
+      return {row: r, col: c};
+    }
+  }
+  return null;
+}
 
 export interface ActiveTableCellTarget {
   pageId: string;
@@ -77,6 +143,7 @@ interface PageTableLayerProps {
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
   selectedTable: SelectedTableTarget | null;
+  tableCellSelection?: TableSelectionRange | null;
   flashingTableId?: string | null;
   revealedIds: Set<string>;
   searchQuery: string;
@@ -85,6 +152,14 @@ interface PageTableLayerProps {
   onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
   onFocusCell: (target: ActiveTableCellTarget) => void;
   onSelectTable: (target: SelectedTableTarget | null) => void;
+  onSelectCellRange?: (
+    target: {pageId: string; tableId: string; range: TableSelectionRange} | null,
+  ) => void;
+  onTableContextAction?: (
+    action: 'merge' | 'split' | 'toggleHeaderRow' | 'distributeCols',
+    pageId: string,
+    tableId: string,
+  ) => void;
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
@@ -627,6 +702,7 @@ interface FloatingTableProps {
   syncNonce: number;
   activeCell: ActiveTableCellTarget | null;
   selectedTable: SelectedTableTarget | null;
+  tableCellSelection?: TableSelectionRange | null;
   isFlashing?: boolean;
   revealedIds: Set<string>;
   searchQuery: string;
@@ -637,6 +713,9 @@ interface FloatingTableProps {
   onActivateCellEditor: (pageIndex: number, editor: Editor) => void;
   onFocusCell: (target: ActiveTableCellTarget) => void;
   onSelectTable: (target: SelectedTableTarget | null) => void;
+  onSelectCellRange?: (
+    target: {pageId: string; tableId: string; range: TableSelectionRange} | null,
+  ) => void;
   onDeleteTable: (pageId: string, tableId: string) => void;
   onUpdateTableGeometry: (
     pageId: string,
@@ -668,6 +747,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   syncNonce,
   activeCell,
   selectedTable,
+  tableCellSelection = null,
   isFlashing = false,
   revealedIds,
   searchQuery,
@@ -678,6 +758,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   onActivateCellEditor,
   onFocusCell,
   onSelectTable,
+  onSelectCellRange,
   onDeleteTable,
   onUpdateTableGeometry,
   onUpdateCellContent,
@@ -739,11 +820,19 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     ),
   );
 
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const cellDragAnchorRef = useRef<TableCellCoord | null>(null);
+  const cellDragMovedRef = useRef(false);
+
   // Measure natural height of every inner cell wrapper & snap each row to multiples of 27px
+  // First pass handles rowSpan === 1; second pass expands the last row of taller merged cells.
   const measureRows = useCallback(() => {
     const nextHeights = table.rows.map((row) => {
       let maxH = A5_LINE_HEIGHT_PX;
       for (const cell of row) {
+        if (!cell || cell.mergedInto) continue;
+        const {rowSpan} = getCellSpan(cell);
+        if (rowSpan > 1) continue;
         const el = innerMeasureRefs.current.get(cell.id);
         if (el) {
           const h = el.offsetHeight;
@@ -752,6 +841,27 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
       }
       return Math.max(1, Math.ceil((maxH - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
     });
+
+    for (let r = 0; r < table.rows.length; r += 1) {
+      const row = table.rows[r];
+      for (const cell of row) {
+        if (!cell || cell.mergedInto) continue;
+        const {rowSpan} = getCellSpan(cell);
+        if (rowSpan <= 1) continue;
+        const el = innerMeasureRefs.current.get(cell.id);
+        if (!el) continue;
+        const endR = Math.min(table.rows.length - 1, r + rowSpan - 1);
+        let spanSum = 0;
+        for (let rr = r; rr <= endR; rr += 1) {
+          spanSum += nextHeights[rr];
+        }
+        const needed =
+          Math.max(1, Math.ceil((el.offsetHeight - 0.5) / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+        if (needed > spanSum) {
+          nextHeights[endR] += needed - spanSum;
+        }
+      }
+    }
 
     setRowHeights((prev) => {
       if (
@@ -1129,24 +1239,19 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
   const handleCellTab = (rowIndex: number, colIndex: number): boolean => {
     const tbl = lastTableRef.current;
-    const colCount = tbl.colWidths.length;
-    if (colIndex + 1 < colCount) {
+    const next = getNextVisibleCell(tbl, rowIndex, colIndex, 1);
+    if (next) {
       onFocusCell({
         pageId,
         tableId: tbl.id,
-        rowIndex,
-        colIndex: colIndex + 1,
+        rowIndex: next.row,
+        colIndex: next.col,
         focusEdge: 'end',
       });
-      return true;
-    }
-    if (rowIndex + 1 < tbl.rows.length) {
-      onFocusCell({
+      onSelectCellRange?.({
         pageId,
         tableId: tbl.id,
-        rowIndex: rowIndex + 1,
-        colIndex: 0,
-        focusEdge: 'end',
+        range: {anchor: next, focus: next},
       });
       return true;
     }
@@ -1156,23 +1261,19 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
   const handleCellShiftTab = (rowIndex: number, colIndex: number): boolean => {
     const tbl = lastTableRef.current;
-    if (colIndex > 0) {
+    const prev = getNextVisibleCell(tbl, rowIndex, colIndex, -1);
+    if (prev) {
       onFocusCell({
         pageId,
         tableId: tbl.id,
-        rowIndex,
-        colIndex: colIndex - 1,
+        rowIndex: prev.row,
+        colIndex: prev.col,
         focusEdge: 'end',
       });
-      return true;
-    }
-    if (rowIndex > 0) {
-      onFocusCell({
+      onSelectCellRange?.({
         pageId,
         tableId: tbl.id,
-        rowIndex: rowIndex - 1,
-        colIndex: tbl.colWidths.length - 1,
-        focusEdge: 'end',
+        range: {anchor: prev, focus: prev},
       });
       return true;
     }
@@ -1192,6 +1293,54 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     runningX += displayColWidths[c];
     colRightOffsets.push(runningX);
   }
+
+  const layout = computeTableGeometryLayout(displayColWidths, rowHeights);
+  const borderStyle = table.borderStyle ?? 'all';
+  const borderColor = table.borderColor ?? undefined;
+  const borderWidth = table.borderWidth ?? 1;
+
+  const selectionRect: NormalizedTableRect | null = tableCellSelection
+    ? getNormalizedSelectionRect(table, tableCellSelection)
+    : null;
+  const isMultiCellSelected =
+    selectionRect !== null &&
+    (selectionRect.r2 > selectionRect.r1 || selectionRect.c2 > selectionRect.c1);
+
+  const handleCellPointerEnter = (r: number, c: number) => {
+    const anchor = cellDragAnchorRef.current;
+    if (!anchor || !onSelectCellRange) return;
+    if (anchor.row !== r || anchor.col !== c) {
+      cellDragMovedRef.current = true;
+      onSelectCellRange({
+        pageId,
+        tableId: table.id,
+        range: {anchor, focus: {row: r, col: c}},
+      });
+    }
+  };
+
+  useEffect(() => {
+    const clearDrag = () => {
+      cellDragAnchorRef.current = null;
+      cellDragMovedRef.current = false;
+    };
+    window.addEventListener('pointerup', clearDrag);
+    window.addEventListener('pointercancel', clearDrag);
+    return () => {
+      window.removeEventListener('pointerup', clearDrag);
+      window.removeEventListener('pointercancel', clearDrag);
+    };
+  }, []);
+
+  const gridStyle: React.CSSProperties = {
+    position: 'relative',
+    width: `${layout.totalWidth}px`,
+    height: `${layout.totalHeight}px`,
+    ...(borderColor ? ({'--ntb-table-border-color': borderColor} as React.CSSProperties) : {}),
+    ...(borderWidth !== 1
+      ? ({'--ntb-table-border-width': `${borderWidth}px`} as React.CSSProperties)
+      : {}),
+  };
 
   return (
     <div
@@ -1272,126 +1421,274 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
         <span className="ntb-table-frame-left" />
       </div>
 
-      {/* Grid rows */}
-      <div className="ntb-table-grid">
-        {table.rows.map((row, rowIndex) => {
-          const snappedH = rowHeights[rowIndex] ?? A5_LINE_HEIGHT_PX;
-          return (
-            <div
-              key={row[0]?.id ?? `r-${rowIndex}`}
-              className="ntb-table-row flex"
-              style={{height: `${snappedH}px`}}
-            >
-              {row.map((cell, colIndex) => {
-                const colW = displayColWidths[colIndex] ?? TABLE_MIN_COL_WIDTH_PX;
-                const isCellFocused =
-                  isTableActive &&
-                  activeCell?.rowIndex === rowIndex &&
-                  activeCell?.colIndex === colIndex;
-                const isCellActiveSearchMatch =
-                  Boolean(activeSearchMatch) &&
-                  activeSearchMatch?.pageId === pageId &&
-                  activeSearchMatch?.tableId === table.id &&
-                  activeSearchMatch?.rowIndex === rowIndex &&
-                  activeSearchMatch?.colIndex === colIndex;
+      {/* Column select strips (top edge) */}
+      {onSelectCellRange &&
+        showHandle &&
+        displayColWidths.map((colW, colIdx) => (
+          <button
+            key={`col-sel-${colIdx}`}
+            type="button"
+            data-col-select={colIdx}
+            className="ntb-table-col-select"
+            style={{left: `${layout.colLefts[colIdx]}px`, width: `${colW}px`}}
+            title={`Chọn cả cột ${colIdx + 1}`}
+            aria-label={`Chọn cột ${colIdx + 1}`}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onSelectTable({pageId, tableId: table.id});
+              onSelectCellRange({
+                pageId,
+                tableId: table.id,
+                range: {
+                  anchor: {row: 0, col: colIdx},
+                  focus: {row: table.rows.length - 1, col: colIdx},
+                },
+              });
+            }}
+          />
+        ))}
 
-                return (
-                  <div
-                    key={cell.id}
-                    className={`ntb-table-cell ${
-                      isCellFocused ? 'is-cell-focused' : ''
-                    } ${isCellActiveSearchMatch ? 'is-cell-search-active' : ''}`}
-                    style={{
-                      width: `${colW}px`,
-                      minWidth: `${colW}px`,
-                      maxWidth: `${colW}px`,
-                    }}
-                    onMouseDown={(e) => {
-                      if (e.button !== 0) return;
-                      if (!isCellFocused) {
-                        onFocusCell({
-                          pageId,
-                          tableId: table.id,
-                          rowIndex,
-                          colIndex,
-                          focusEdge: 'end',
-                        });
-                      }
-                    }}
-                    onClick={(e) => {
-                      if (isCellFocused) return;
-                      const sel = window.getSelection();
-                      if (sel && !sel.isCollapsed) return;
-                      const target = e.target as HTMLElement | null;
-                      const redactionEl = target?.closest(
-                        '.ntb-redaction',
-                      ) as HTMLElement | null;
-                      if (redactionEl) {
-                        e.stopPropagation();
-                        const id = redactionEl.getAttribute('data-redaction-id');
-                        if (id) onToggleRedactionId(id);
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onOpenContextMenu({
+      {/* Row select strips (left edge) */}
+      {onSelectCellRange &&
+        showHandle &&
+        rowHeights.map((rowH, rowIdx) => (
+          <button
+            key={`row-sel-${rowIdx}`}
+            type="button"
+            data-row-select={rowIdx}
+            className="ntb-table-row-select"
+            style={{top: `${layout.rowTops[rowIdx]}px`, height: `${rowH}px`}}
+            title={`Chọn cả hàng ${rowIdx + 1}`}
+            aria-label={`Chọn hàng ${rowIdx + 1}`}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onSelectTable({pageId, tableId: table.id});
+              onSelectCellRange({
+                pageId,
+                tableId: table.id,
+                range: {
+                  anchor: {row: rowIdx, col: 0},
+                  focus: {row: rowIdx, col: table.colWidths.length - 1},
+                },
+              });
+            }}
+          />
+        ))}
+
+      {/* Merged-capable positioned grid */}
+      <div
+        ref={gridRef}
+        className={`ntb-table-grid border-${borderStyle}`}
+        style={gridStyle}
+      >
+        {table.rows.map((row, rowIndex) =>
+          row.map((cell, colIndex) => {
+            if (!cell || cell.mergedInto) return null;
+            const {colSpan, rowSpan} = getCellSpan(cell);
+            const cEnd = Math.min(displayColWidths.length - 1, colIndex + colSpan - 1);
+            const rEnd = Math.min(table.rows.length - 1, rowIndex + rowSpan - 1);
+            let cellW = 0;
+            for (let cc = colIndex; cc <= cEnd; cc += 1) {
+              cellW += displayColWidths[cc] ?? TABLE_MIN_COL_WIDTH_PX;
+            }
+            let cellH = 0;
+            for (let rr = rowIndex; rr <= rEnd; rr += 1) {
+              cellH += rowHeights[rr] ?? A5_LINE_HEIGHT_PX;
+            }
+
+            const isCellFocused =
+              isTableActive &&
+              !isMultiCellSelected &&
+              activeCell?.rowIndex === rowIndex &&
+              activeCell?.colIndex === colIndex;
+            const isCellSelected =
+              selectionRect !== null &&
+              rowIndex <= selectionRect.r2 &&
+              rEnd >= selectionRect.r1 &&
+              colIndex <= selectionRect.c2 &&
+              cEnd >= selectionRect.c1;
+            const isCellActiveSearchMatch =
+              Boolean(activeSearchMatch) &&
+              activeSearchMatch?.pageId === pageId &&
+              activeSearchMatch?.tableId === table.id &&
+              activeSearchMatch?.rowIndex === rowIndex &&
+              activeSearchMatch?.colIndex === colIndex;
+            const isHeaderCell = Boolean(table.headerRow && rowIndex === 0);
+            const isRightEdge = cEnd === displayColWidths.length - 1;
+            const isBottomEdge = rEnd === table.rows.length - 1;
+            const readableInk = getReadableCellInkColor(cell.bgColor);
+            const justifyContent =
+              cell.verticalAlign === 'middle'
+                ? 'center'
+                : cell.verticalAlign === 'bottom'
+                  ? 'flex-end'
+                  : 'flex-start';
+
+            const borderRightVal =
+              borderStyle === 'all' && !isRightEdge
+                ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
+                : 'none';
+            const borderBottomVal =
+              borderStyle === 'all' && !isBottomEdge
+                ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
+                : 'none';
+
+            return (
+              <div
+                key={cell.id}
+                data-cell-coord={`${rowIndex}:${colIndex}`}
+                data-cell-bg={cell.bgColor ? 'true' : undefined}
+                className={`ntb-table-cell ${
+                  isCellFocused ? 'is-cell-focused' : ''
+                } ${isCellSelected && (isMultiCellSelected || !isCellFocused) ? 'is-cell-selected' : ''} ${
+                  isHeaderCell ? 'ntb-table-header-cell' : ''
+                } ${isCellActiveSearchMatch ? 'is-cell-search-active' : ''}`}
+                style={{
+                  position: 'absolute',
+                  left: `${layout.colLefts[colIndex]}px`,
+                  top: `${layout.rowTops[rowIndex]}px`,
+                  width: `${cellW}px`,
+                  height: `${cellH}px`,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent,
+                  textAlign: cell.textAlign ?? 'left',
+                  backgroundColor: cell.bgColor ?? undefined,
+                  color: readableInk,
+                  borderRight: borderRightVal,
+                  borderBottom: borderBottomVal,
+                }}
+                onPointerEnter={() => handleCellPointerEnter(rowIndex, colIndex)}
+                onMouseDown={(e) => {
+                  if (e.button !== 0) return;
+                  if (e.shiftKey && onSelectCellRange && tableCellSelection) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onSelectCellRange({
+                      pageId,
+                      tableId: table.id,
+                      range: {
+                        anchor: tableCellSelection.anchor,
+                        focus: {row: rowIndex, col: colIndex},
+                      },
+                    });
+                    return;
+                  }
+                  if (onSelectCellRange) {
+                    cellDragAnchorRef.current = {row: rowIndex, col: colIndex};
+                    cellDragMovedRef.current = false;
+                    onSelectCellRange({
+                      pageId,
+                      tableId: table.id,
+                      range: {
+                        anchor: {row: rowIndex, col: colIndex},
+                        focus: {row: rowIndex, col: colIndex},
+                      },
+                    });
+                  }
+                  if (!isCellFocused) {
+                    onFocusCell({
+                      pageId,
+                      tableId: table.id,
+                      rowIndex,
+                      colIndex,
+                      focusEdge: 'end',
+                    });
+                  }
+                }}
+                onClick={(e) => {
+                  if (isCellFocused) return;
+                  const sel = window.getSelection();
+                  if (sel && !sel.isCollapsed) return;
+                  const target = e.target as HTMLElement | null;
+                  const redactionEl = target?.closest(
+                    '.ntb-redaction',
+                  ) as HTMLElement | null;
+                  if (redactionEl) {
+                    e.stopPropagation();
+                    const id = redactionEl.getAttribute('data-redaction-id');
+                    if (id) onToggleRedactionId(id);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (onSelectCellRange) {
+                    const insideCurrent =
+                      selectionRect !== null &&
+                      rowIndex <= selectionRect.r2 &&
+                      rEnd >= selectionRect.r1 &&
+                      colIndex <= selectionRect.c2 &&
+                      cEnd >= selectionRect.c1;
+                    if (!insideCurrent) {
+                      onSelectCellRange({
+                        pageId,
                         tableId: table.id,
-                        rowIndex,
-                        colIndex,
-                        x: e.clientX,
-                        y: e.clientY,
+                        range: {
+                          anchor: {row: rowIndex, col: colIndex},
+                          focus: {row: rowIndex, col: colIndex},
+                        },
                       });
-                    }}
-                  >
-                    <div
-                      ref={(node) => {
-                        if (node) innerMeasureRefs.current.set(cell.id, node);
-                        else innerMeasureRefs.current.delete(cell.id);
-                      }}
-                      className="ntb-table-cell-measure"
-                    >
-                      {isCellFocused ? (
-                        <ActiveTableCellEditor
-                          cell={cell}
-                          pageId={pageId}
-                          pageIndex={pageIndex}
-                          tableId={table.id}
-                          rowIndex={rowIndex}
-                          colIndex={colIndex}
-                          focusEdge={activeCell?.focusEdge ?? 'end'}
-                          syncNonce={syncNonce}
-                          searchQuery={searchQuery}
-                          activeSearchMatch={activeSearchMatch}
-                          presetMarksRef={presetMarksRef}
-                          onActivateCellEditor={onActivateCellEditor}
-                          onUpdateCellContent={onUpdateCellContent}
-                          onTab={() => handleCellTab(rowIndex, colIndex)}
-                          onShiftTab={() => handleCellShiftTab(rowIndex, colIndex)}
-                          onToggleRedactionId={onToggleRedactionId}
-                          onSelectionTick={onSelectionTick}
-                        />
-                      ) : (
-                        <div className="ntb-table-cell-static">
-                          {renderStaticTableCellNodes(cell.content, {
-                            revealedIds,
-                            searchQuery,
-                            activeMatchFrom: isCellActiveSearchMatch
-                              ? activeSearchMatch?.from ?? null
-                              : null,
-                            activeMatchTo: isCellActiveSearchMatch
-                              ? activeSearchMatch?.to ?? null
-                              : null,
-                          })}
-                        </div>
-                      )}
+                    }
+                  }
+                  onOpenContextMenu({
+                    tableId: table.id,
+                    rowIndex,
+                    colIndex,
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                }}
+              >
+                <div
+                  ref={(node) => {
+                    if (node) innerMeasureRefs.current.set(cell.id, node);
+                    else innerMeasureRefs.current.delete(cell.id);
+                  }}
+                  className="ntb-table-cell-measure"
+                  style={readableInk ? {color: readableInk} : undefined}
+                >
+                  {isCellFocused ? (
+                    <ActiveTableCellEditor
+                      cell={cell}
+                      pageId={pageId}
+                      pageIndex={pageIndex}
+                      tableId={table.id}
+                      rowIndex={rowIndex}
+                      colIndex={colIndex}
+                      focusEdge={activeCell?.focusEdge ?? 'end'}
+                      syncNonce={syncNonce}
+                      searchQuery={searchQuery}
+                      activeSearchMatch={activeSearchMatch}
+                      presetMarksRef={presetMarksRef}
+                      onActivateCellEditor={onActivateCellEditor}
+                      onUpdateCellContent={onUpdateCellContent}
+                      onTab={() => handleCellTab(rowIndex, colIndex)}
+                      onShiftTab={() => handleCellShiftTab(rowIndex, colIndex)}
+                      onToggleRedactionId={onToggleRedactionId}
+                      onSelectionTick={onSelectionTick}
+                    />
+                  ) : (
+                    <div className="ntb-table-cell-static">
+                      {renderStaticTableCellNodes(cell.content, {
+                        revealedIds,
+                        searchQuery,
+                        activeMatchFrom: isCellActiveSearchMatch
+                          ? activeSearchMatch?.from ?? null
+                          : null,
+                        activeMatchTo: isCellActiveSearchMatch
+                          ? activeSearchMatch?.to ?? null
+                          : null,
+                      })}
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          );
-        })}
+                  )}
+                </div>
+              </div>
+            );
+          }),
+        )}
       </div>
 
       {/* Column border resize handles */}
@@ -1416,6 +1713,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
   syncNonce,
   activeCell,
   selectedTable,
+  tableCellSelection = null,
   flashingTableId = null,
   revealedIds,
   searchQuery,
@@ -1424,6 +1722,8 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
   onActivateCellEditor,
   onFocusCell,
   onSelectTable,
+  onSelectCellRange,
+  onTableContextAction,
   onUpdateTableGeometry,
   onUpdateCellContent,
   onInsertRow,
@@ -1493,6 +1793,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
           syncNonce={syncNonce}
           activeCell={activeCell}
           selectedTable={selectedTable}
+          tableCellSelection={tableCellSelection}
           isFlashing={flashingTableId === table.id}
           revealedIds={revealedIds}
           searchQuery={searchQuery}
@@ -1503,6 +1804,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
           onActivateCellEditor={onActivateCellEditor}
           onFocusCell={onFocusCell}
           onSelectTable={onSelectTable}
+          onSelectCellRange={onSelectCellRange}
           onDeleteTable={onDeleteTable}
           onUpdateTableGeometry={onUpdateTableGeometry}
           onUpdateCellContent={onUpdateCellContent}
@@ -1518,7 +1820,7 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
         createPortal(
           <div
             ref={menuRef}
-            className="fixed z-[120] w-52 rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1.5 shadow-xl"
+            className="fixed z-[120] w-56 rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1.5 shadow-xl"
             style={{left: `${menuLeft}px`, top: `${menuTop}px`}}
             role="menu"
             aria-label="Thao tác bảng"
@@ -1610,6 +1912,89 @@ export const PageTableLayer: React.FC<PageTableLayerProps> = ({
               <Columns2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
               <span>Xóa cột</span>
             </button>
+
+            {onTableContextAction && (() => {
+              const ctxRect = tableCellSelection
+                ? expandSelectionToMerges(menuTable, {
+                    r1: tableCellSelection.anchor.row,
+                    c1: tableCellSelection.anchor.col,
+                    r2: tableCellSelection.focus.row,
+                    c2: tableCellSelection.focus.col,
+                  })
+                : {
+                    r1: contextMenu.rowIndex,
+                    c1: contextMenu.colIndex,
+                    r2: contextMenu.rowIndex,
+                    c2: contextMenu.colIndex,
+                  };
+              const canMerge = canMergeRect(menuTable, ctxRect);
+              const anchorCoord = findAnchorCoord(
+                menuTable,
+                contextMenu.rowIndex,
+                contextMenu.colIndex,
+              );
+              const canSplit = anchorCoord
+                ? canSplitCell(menuTable, anchorCoord)
+                : false;
+              return (
+                <>
+                  <div className="my-1 h-px bg-[var(--chrome-border)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canMerge}
+                    onClick={() => {
+                      onTableContextAction('merge', pageId, menuTable.id);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Merge className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>Gộp ô đã chọn</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!canSplit}
+                    onClick={() => {
+                      onTableContextAction('split', pageId, menuTable.id);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Split className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>Tách ô</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onTableContextAction('toggleHeaderRow', pageId, menuTable.id);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                  >
+                    <Heading className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>
+                      {menuTable.headerRow ? 'Tắt hàng tiêu đề đậm' : 'Hàng tiêu đề in đậm'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={menuTable.colWidths.length <= 1}
+                    onClick={() => {
+                      onTableContextAction('distributeCols', pageId, menuTable.id);
+                      setContextMenu(null);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Columns2 className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    <span>Chia đều độ rộng cột</span>
+                  </button>
+                </>
+              );
+            })()}
 
             <div className="my-1 h-px bg-[var(--chrome-border)]" />
 

@@ -7,7 +7,9 @@ import {
   A5_LINE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
   createEmptyContent,
+  type NotebookPaperStyle,
 } from '../../types/notebook';
+import {CORNELL_GEOMETRY} from '../../utils/paperStyles';
 import {LineScale} from '../extensions/lineScale';
 import {renderLatexIntoElement} from '../extensions/math';
 import {dedupeBlockIdsAcrossChunks} from '../../utils/tocTree';
@@ -95,17 +97,22 @@ function createMeasurementHost(
   showRedMargin: boolean,
   lineSpacing: number,
   maxHeight: number,
+  paperStyle: NotebookPaperStyle = 'lined',
 ): {
   root: HTMLDivElement;
   editorMount: HTMLDivElement;
   cleanup: () => void;
 } {
   const root = document.createElement('div');
-  root.className = `notebook-sheet notebook-sheet-measure ${showRedMargin ? '' : 'no-margin'}`;
+  const styleClass =
+    paperStyle === 'cornell' ? 'paper-cornell' : paperStyle === 'blank' ? 'paper-blank' : '';
+  root.className = `notebook-sheet notebook-sheet-measure ${styleClass} ${
+    showRedMargin && paperStyle !== 'cornell' ? '' : 'no-margin'
+  }`;
   root.style.position = 'fixed';
   root.style.left = '-9999px';
   root.style.top = '0';
-  root.style.width = `${A5_PAGE_WIDTH_PX}px`;
+  root.style.width = `${paperStyle === 'cornell' ? CORNELL_GEOMETRY.notesWidthPx : A5_PAGE_WIDTH_PX}px`;
   root.style.visibility = 'hidden';
   root.style.pointerEvents = 'none';
   root.style.setProperty('--line-h', `${lineSpacing}px`);
@@ -113,6 +120,10 @@ function createMeasurementHost(
 
   const editorMount = document.createElement('div');
   editorMount.className = 'notebook-lined-area notebook-lined-area-measure';
+  if (paperStyle === 'cornell') {
+    editorMount.style.paddingLeft = `${CORNELL_GEOMETRY.notesPadLeftPx}px`;
+    editorMount.style.paddingRight = `${CORNELL_GEOMETRY.notesPadRightPx}px`;
+  }
   root.appendChild(editorMount);
   document.body.appendChild(root);
 
@@ -188,8 +199,11 @@ export function splitDocIntoA5Pages(
   showRedMargin: boolean,
   lineSpacing = A5_LINE_HEIGHT_PX,
   maxHeight = A5_CONTENT_HEIGHT_PX,
+  paperStyle: NotebookPaperStyle = 'lined',
 ): JSONContent[] {
-  const host = createMeasurementHost(showRedMargin, lineSpacing, maxHeight);
+  const effectiveMaxHeight =
+    paperStyle === 'cornell' ? Math.min(maxHeight, CORNELL_GEOMETRY.bodyHeightPx) : maxHeight;
+  const host = createMeasurementHost(showRedMargin, lineSpacing, effectiveMaxHeight, paperStyle);
   const lineScalePlugins = LineScale.config.addProseMirrorPlugins
     ? LineScale.config.addProseMirrorPlugins.call({
         name: LineScale.name,
@@ -221,7 +235,7 @@ export function splitDocIntoA5Pages(
     while (safetyCounter < MAX_SPLIT_PAGES) {
       safetyCounter += 1;
 
-      if (!doesViewOverflow(view, maxHeight)) {
+      if (!doesViewOverflow(view, effectiveMaxHeight)) {
         result.push(view.state.doc.toJSON() as JSONContent);
         finished = true;
         break;
@@ -234,7 +248,7 @@ export function splitDocIntoA5Pages(
         break;
       }
 
-      let splitPos = findFittingSplitPos(view, maxHeight);
+      let splitPos = findFittingSplitPos(view, effectiveMaxHeight);
 
       // Verify `doc.cut(0, splitPos)` actually fits (handles large `padding-bottom` on 2-line headings)
       for (let refine = 0; refine < 6; refine += 1) {
@@ -249,7 +263,7 @@ export function splitDocIntoA5Pages(
         );
         hydrateMeasureMath(host.editorMount, lineSpacing);
 
-        if (!doesViewOverflow(view, maxHeight)) {
+        if (!doesViewOverflow(view, effectiveMaxHeight)) {
           break;
         }
 

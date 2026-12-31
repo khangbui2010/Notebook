@@ -1,11 +1,12 @@
 import {useCallback, useRef, useState} from 'react';
-import type {NotebookPage, TocItem} from '../types/notebook';
+import type {NotebookPage, NotebookPaperStyle, TocItem} from '../types/notebook';
 
 export interface NotebookHistorySnapshot {
   pages: NotebookPage[];
   activePageIndex: number;
   notebookName: string;
   toc: TocItem[];
+  defaultPaperStyle?: NotebookPaperStyle;
 }
 
 const MAX_HISTORY_ENTRIES = 120;

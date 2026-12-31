@@ -26,8 +26,26 @@ export const FLOAT_MAX_WIDTH_PX = TABLE_MAX_WIDTH_PX;
 
 export type NotebookTheme = 'light'; // Future: | 'dark'
 export type NotebookLayoutMode = 'single' | 'spread';
+export type NotebookPaperStyle = 'lined' | 'cornell' | 'blank';
 export type NotebookLineSpacing = 27;
 export type NotebookImageLayer = 'above' | 'below';
+
+export type NotebookTableBorderStyle = 'all' | 'outer' | 'none';
+export type NotebookTableHAlign = 'left' | 'center' | 'right';
+export type NotebookTableVAlign = 'top' | 'middle' | 'bottom';
+
+export interface CornellCueItem {
+  id: string;
+  anchorBlockId: string;
+  text: string;
+}
+
+export interface NotebookPageCornell {
+  cueText: string;
+  cues?: CornellCueItem[];
+  summaryText: string;
+  notesHidden?: boolean;
+}
 
 export interface NotebookPageSettings {
   showRedMargin: boolean;
@@ -37,6 +55,7 @@ export interface NotebookPageSettings {
   defaultFontFamily: string;
   defaultFontSize: number;
   layoutMode: NotebookLayoutMode;
+  paperStyle?: NotebookPaperStyle;
   theme?: NotebookTheme;
 }
 
@@ -85,6 +104,12 @@ export interface NotebookPageIndexEntry {
 export interface NotebookPageTableCell {
   id: string;
   content: JSONContent;
+  colSpan?: number;
+  rowSpan?: number;
+  mergedInto?: string;
+  bgColor?: string;
+  textAlign?: NotebookTableHAlign;
+  verticalAlign?: NotebookTableVAlign;
 }
 
 /**
@@ -97,6 +122,10 @@ export interface NotebookPageTable {
   y: number;
   colWidths: number[];
   rows: NotebookPageTableCell[][];
+  headerRow?: boolean;
+  borderStyle?: NotebookTableBorderStyle;
+  borderColor?: string;
+  borderWidth?: number;
 }
 
 export type GraphMode = 'network' | 'function';
@@ -194,6 +223,8 @@ export interface NotebookPage {
   title?: string;
   bookmarkName?: string;
   bookmarkDescription?: string;
+  paperStyle?: NotebookPaperStyle;
+  cornell?: NotebookPageCornell;
   content: JSONContent;
   images?: NotebookPageImage[];
   tables?: NotebookPageTable[];
@@ -258,7 +289,7 @@ export interface StoredTrashRecord {
   deletedAt: string;
 }
 
-export type NotebookRibbonTab = 'file' | 'home' | 'insert' | 'view';
+export type NotebookRibbonTab = 'file' | 'home' | 'insert' | 'view' | 'table';
 export type NotebookSidebarTab = 'toc' | 'bookmarks';
 
 export interface NotebookPresetMark {
@@ -291,6 +322,7 @@ export const DEFAULT_PAGE_SETTINGS: NotebookPageSettings = {
   defaultFontFamily: 'Patrick Hand',
   defaultFontSize: 20,
   layoutMode: 'single',
+  paperStyle: 'lined',
   theme: 'light',
 };
 
@@ -495,10 +527,14 @@ export function createNewMathFloat(
   };
 }
 
-export function createBlankPage(id?: string): NotebookPage {
+export function createBlankPage(
+  id?: string,
+  paperStyle?: NotebookPaperStyle,
+): NotebookPage {
   return {
     id: id ?? createPageId(),
     bookmarked: false,
+    ...(paperStyle && paperStyle !== 'lined' ? {paperStyle} : {}),
     content: createEmptyContent(),
     images: [],
     tables: [],
@@ -513,11 +549,20 @@ export function isPageEmpty(
   tables?: NotebookPageTable[],
   graphs?: NotebookPageGraph[],
   floats?: NotebookPageFloat[],
+  cornell?: NotebookPageCornell,
 ): boolean {
   if (Array.isArray(images) && images.length > 0) return false;
   if (Array.isArray(tables) && tables.length > 0) return false;
   if (Array.isArray(graphs) && graphs.length > 0) return false;
   if (Array.isArray(floats) && floats.length > 0) return false;
+  if (
+    cornell &&
+    (cornell.cueText.trim().length > 0 ||
+      cornell.summaryText.trim().length > 0 ||
+      (Array.isArray(cornell.cues) && cornell.cues.some((c) => c.text.trim().length > 0)))
+  ) {
+    return false;
+  }
   if (!content || !Array.isArray(content.content) || content.content.length === 0) {
     return true;
   }
@@ -596,6 +641,119 @@ function sanitizeImageRatios(raw: unknown): NotebookPageImage | null {
   return {id, assetId, x, y, width, height, layer};
 }
 
+const SAFE_COLOR_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SAFE_COLOR_RGB_RE =
+  /^rgba?\(\s*(?:\d{1,3}\s*,\s*){2}\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/;
+
+export function sanitizeSafeCssColor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (SAFE_COLOR_HEX_RE.test(trimmed) || SAFE_COLOR_RGB_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+export function sanitizePaperStyle(raw: unknown): NotebookPaperStyle {
+  if (raw === 'cornell' || raw === 'blank' || raw === 'lined') return raw;
+  return 'lined';
+}
+
+export function sanitizeOptionalPaperStyle(raw: unknown): NotebookPaperStyle | undefined {
+  if (raw === 'cornell' || raw === 'blank' || raw === 'lined') return raw;
+  return undefined;
+}
+
+export function sanitizePageCornell(raw: unknown): NotebookPageCornell | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const cleanStr = (v: unknown, maxLen: number) =>
+    typeof v === 'string'
+      ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, maxLen)
+      : '';
+  const cueText = cleanStr(obj.cueText, 8000);
+  const summaryText = cleanStr(obj.summaryText, 8000);
+  const notesHidden = obj.notesHidden === true;
+
+  const cues: CornellCueItem[] = [];
+  if (Array.isArray(obj.cues)) {
+    const seen = new Set<string>();
+    for (const rawCue of obj.cues.slice(0, 100)) {
+      if (typeof rawCue !== 'object' || rawCue === null) continue;
+      const c = rawCue as Record<string, unknown>;
+      const anchorBlockId = typeof c.anchorBlockId === 'string' && safeIdRe.test(c.anchorBlockId)
+        ? c.anchorBlockId
+        : '';
+      if (!anchorBlockId) continue;
+      const rawId = typeof c.id === 'string' && safeIdRe.test(c.id) ? c.id : '';
+      const id = rawId && !seen.has(rawId) ? rawId : `cue-${createBlockId().slice(4)}`;
+      seen.add(id);
+      const text = cleanStr(c.text, 1000);
+      cues.push({id, anchorBlockId, text});
+    }
+  }
+
+  if (!cueText && !summaryText && !notesHidden && cues.length === 0) return undefined;
+  return {
+    cueText,
+    ...(cues.length > 0 ? {cues} : {}),
+    summaryText,
+    ...(notesHidden ? {notesHidden: true} : {}),
+  };
+}
+
+export function sanitizeTableCellStyleFields(
+  cellObj: Record<string, unknown>,
+): Pick<
+  NotebookPageTableCell,
+  'colSpan' | 'rowSpan' | 'mergedInto' | 'bgColor' | 'textAlign' | 'verticalAlign'
+> {
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const out: Pick<
+    NotebookPageTableCell,
+    'colSpan' | 'rowSpan' | 'mergedInto' | 'bgColor' | 'textAlign' | 'verticalAlign'
+  > = {};
+  if (typeof cellObj.colSpan === 'number' && Number.isInteger(cellObj.colSpan) && cellObj.colSpan > 1) {
+    out.colSpan = Math.min(12, cellObj.colSpan);
+  }
+  if (typeof cellObj.rowSpan === 'number' && Number.isInteger(cellObj.rowSpan) && cellObj.rowSpan > 1) {
+    out.rowSpan = Math.min(30, cellObj.rowSpan);
+  }
+  if (typeof cellObj.mergedInto === 'string' && safeIdRe.test(cellObj.mergedInto)) {
+    out.mergedInto = cellObj.mergedInto;
+  }
+  const bgColor = sanitizeSafeCssColor(cellObj.bgColor);
+  if (bgColor) out.bgColor = bgColor;
+  if (cellObj.textAlign === 'left' || cellObj.textAlign === 'center' || cellObj.textAlign === 'right') {
+    out.textAlign = cellObj.textAlign;
+  }
+  if (
+    cellObj.verticalAlign === 'top' ||
+    cellObj.verticalAlign === 'middle' ||
+    cellObj.verticalAlign === 'bottom'
+  ) {
+    out.verticalAlign = cellObj.verticalAlign;
+  }
+  return out;
+}
+
+export function sanitizeTableStyleFields(
+  obj: Record<string, unknown>,
+): Pick<NotebookPageTable, 'headerRow' | 'borderStyle' | 'borderColor' | 'borderWidth'> {
+  const out: Pick<NotebookPageTable, 'headerRow' | 'borderStyle' | 'borderColor' | 'borderWidth'> = {};
+  if (obj.headerRow === true) out.headerRow = true;
+  if (obj.borderStyle === 'all' || obj.borderStyle === 'outer' || obj.borderStyle === 'none') {
+    out.borderStyle = obj.borderStyle;
+  }
+  const borderColor = sanitizeSafeCssColor(obj.borderColor);
+  if (borderColor) out.borderColor = borderColor;
+  if (typeof obj.borderWidth === 'number' && Number.isFinite(obj.borderWidth)) {
+    out.borderWidth = Math.max(1, Math.min(4, Math.round(obj.borderWidth)));
+  }
+  return out;
+}
+
 function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const obj = raw as Record<string, unknown>;
@@ -640,7 +798,8 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
             (cellObj.content as JSONContent).type === 'doc'
               ? (cellObj.content as JSONContent)
               : createEmptyContent();
-          return {id: cellId, content};
+          const extras = sanitizeTableCellStyleFields(cellObj);
+          return {id: cellId, content, ...extras};
         }
         return createEmptyCell();
       }),
@@ -654,8 +813,9 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
   const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
   const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
   const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
+  const tableStyle = sanitizeTableStyleFields(obj);
 
-  return {id, x, y, colWidths, rows};
+  return {id, x, y, colWidths, rows, ...tableStyle};
 }
 
 export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
@@ -1046,6 +1206,7 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
           ? Math.max(12, Math.min(48, rawSettings.defaultFontSize))
           : DEFAULT_PAGE_SETTINGS.defaultFontSize,
       layoutMode: rawSettings.layoutMode === 'spread' ? 'spread' : 'single',
+      paperStyle: sanitizePaperStyle(rawSettings.paperStyle),
       theme: 'light',
     },
     assets: Array.isArray(meta.assets) ? (meta.assets as NotebookAssetEntry[]) : [],
@@ -1086,12 +1247,16 @@ export function normalizeLegacyDraftDocument(raw: unknown): NotebookDocument | n
         const bookmarkDescription = bookmarked
           ? cleanOptText(p.bookmarkDescription, 400)
           : undefined;
+        const paperStyle = sanitizeOptionalPaperStyle(p.paperStyle);
+        const cornell = sanitizePageCornell(p.cornell);
         return {
           id: typeof p.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(p.id) ? p.id : createPageId(),
           bookmarked,
           ...(title ? {title} : {}),
           ...(bookmarkName ? {bookmarkName} : {}),
           ...(bookmarkDescription ? {bookmarkDescription} : {}),
+          ...(paperStyle ? {paperStyle} : {}),
+          ...(cornell ? {cornell} : {}),
           content:
             typeof p.content === 'object' && p.content !== null && (p.content as JSONContent).type === 'doc'
               ? (p.content as JSONContent)

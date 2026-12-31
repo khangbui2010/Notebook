@@ -1,8 +1,8 @@
 import type {Mark, Node as ProseMirrorNode} from '@tiptap/pm/model';
 import {TextSelection} from '@tiptap/pm/state';
 import {EditorContent, useEditor, type Editor, type JSONContent} from '@tiptap/react';
-import {Bookmark} from 'lucide-react';
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {Bookmark, Eye, EyeOff, Plus, X} from 'lucide-react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {getCoverOption} from '../../constants/covers';
 import {createNotebookExtensions} from '../../editor/extensions';
 import type {MathEditEventDetail} from '../../editor/extensions/math';
@@ -28,13 +28,22 @@ import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_LINES_PER_PAGE,
+  createBlockId,
   createEmptyContent,
+  type CornellCueItem,
   type NotebookPage,
   type NotebookPageCodeFloat,
+  type NotebookPageCornell,
   type NotebookPageGraph,
   type NotebookPageImage,
   type NotebookPageMathFloat,
+  type NotebookPaperStyle,
 } from '../../types/notebook';
+import {
+  CORNELL_GEOMETRY,
+  getPaperWritingHeightPx,
+} from '../../utils/paperStyles';
+import type {TableSelectionRange} from '../../utils/tableOps';
 import {
   PageFloatLayer,
   type SelectedFloatTarget,
@@ -196,6 +205,22 @@ interface NotebookEditorProps {
   onDeleteFloat: (pageId: string, floatId: string) => void;
   flashingInsert?: FlashingInsertTarget | null;
   pendingCodeFocus?: {pageId: string; floatId: string; nonce: number} | null;
+  paperStyle?: NotebookPaperStyle;
+  onUpdateCornell?: (
+    pageId: string,
+    patch: Partial<NotebookPageCornell>,
+    coalesceKey?: string,
+  ) => void;
+  onToggleCornellNotesHidden?: (pageId: string) => void;
+  tableCellSelection?: TableSelectionRange | null;
+  onSelectTableCellRange?: (
+    target: {pageId: string; tableId: string; range: TableSelectionRange} | null,
+  ) => void;
+  onTableContextAction?: (
+    action: 'merge' | 'split' | 'toggleHeaderRow' | 'distributeCols',
+    pageId: string,
+    tableId: string,
+  ) => void;
   onToast: (message: string) => void;
 }
 
@@ -450,8 +475,21 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onDeleteFloat,
   flashingInsert = null,
   pendingCodeFocus = null,
+  paperStyle = 'lined',
+  onUpdateCornell,
+  onToggleCornellNotesHidden,
+  tableCellSelection = null,
+  onSelectTableCellRange,
+  onTableContextAction,
   onToast,
 }) => {
+  const isCornell = paperStyle === 'cornell';
+  const isBlankPaper = paperStyle === 'blank';
+  const writingHeightPx = getPaperWritingHeightPx(paperStyle);
+  const writingLinesCount = isCornell ? CORNELL_GEOMETRY.bodyLines : A5_LINES_PER_PAGE;
+  const [cuePositions, setCuePositions] = useState<Map<string, number>>(() => new Map());
+  const cueFocusIdRef = useRef<string | null>(null);
+  const [cueMeasureTick, setCueMeasureTick] = useState(0);
   const [metrics, setMetrics] = useState<BaselineMetrics>(() => {
     if (!cachedMetrics) {
       cachedMetrics = measureBaselineMetrics(A5_LINE_HEIGHT_PX);
@@ -503,6 +541,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     page,
     pageIndex,
     showRedMargin,
+    paperStyle,
+    writingHeightPx,
     presetMarksRef,
     onActivate,
     onPageContentChange,
@@ -518,6 +558,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     page,
     pageIndex,
     showRedMargin,
+    paperStyle,
+    writingHeightPx,
     presetMarksRef,
     onActivate,
     onPageContentChange,
@@ -562,21 +604,22 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
   const checkAndHandleOverflow = useCallback((ed: Editor) => {
     if (ed.isDestroyed || ed.view.composing || isCheckingOverflowRef.current) return false;
-    if (!doesViewOverflow(ed.view, A5_CONTENT_HEIGHT_PX)) {
+    const currentProps = latestPropsRef.current;
+    if (!doesViewOverflow(ed.view, currentProps.writingHeightPx)) {
       isPastingRef.current = false;
       return false;
     }
 
     isCheckingOverflowRef.current = true;
     try {
-      const currentProps = latestPropsRef.current;
       const fullJson = ed.getJSON();
       const chunks = splitDocIntoA5Pages(
         fullJson,
         ed.schema,
         currentProps.showRedMargin,
         A5_LINE_HEIGHT_PX,
-        A5_CONTENT_HEIGHT_PX,
+        currentProps.writingHeightPx,
+        currentProps.paperStyle,
       );
 
       if (chunks.length <= 1) {
@@ -747,6 +790,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       }
 
       const didOverflow = checkAndHandleOverflow(ed);
+      setCueMeasureTick((n) => n + 1);
       if (!didOverflow) {
         const currentProps = latestPropsRef.current;
         currentProps.onPageContentChange(
@@ -1022,6 +1066,162 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     [revealedIds],
   );
 
+  // Measure vertical offset of every anchored Cornell cue's target paragraph inside the notes editor
+  const cornellCues = page.cornell?.cues ?? [];
+  const measureCornellCuePositions = useCallback(() => {
+    if (!isCornell || !editor || editor.isDestroyed || !linedAreaRef.current) {
+      return;
+    }
+    const linedEl = linedAreaRef.current;
+    const linedRect = linedEl.getBoundingClientRect();
+    const scaleY = linedRect.height > 0 ? linedRect.height / writingHeightPx : 1;
+    const dom = editor.view.dom as HTMLElement;
+    const nextMap = new Map<string, number>();
+
+    for (const cue of cornellCues) {
+      const targetEl = dom.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(cue.anchorBlockId)}"]`,
+      );
+      if (!targetEl) continue;
+      const rect = targetEl.getBoundingClientRect();
+      const topPx = Math.max(0, Math.round((rect.top - linedRect.top) / scaleY));
+      nextMap.set(cue.id, topPx);
+    }
+
+    setCuePositions((prev) => {
+      if (prev.size === nextMap.size) {
+        let same = true;
+        for (const [k, v] of nextMap.entries()) {
+          if (prev.get(k) !== v) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
+      }
+      return nextMap;
+    });
+  }, [isCornell, editor, writingHeightPx, cornellCues]);
+
+  useLayoutEffect(() => {
+    measureCornellCuePositions();
+  }, [measureCornellCuePositions, syncNonce, cueMeasureTick, page.content]);
+
+  useEffect(() => {
+    if (!isCornell || typeof ResizeObserver === 'undefined' || !linedAreaRef.current) return;
+    const ro = new ResizeObserver(() => measureCornellCuePositions());
+    ro.observe(linedAreaRef.current);
+    return () => ro.disconnect();
+  }, [isCornell, measureCornellCuePositions]);
+
+  // Add a new cue anchored to the paragraph closest to `clickY` (in writing-area px)
+  const handleAddCueAtY = useCallback(
+    (clickY: number) => {
+      if (!editor || editor.isDestroyed || !linedAreaRef.current || !onUpdateCornell) return;
+      const dom = editor.view.dom as HTMLElement;
+      const linedRect = linedAreaRef.current.getBoundingClientRect();
+      const scaleY = linedRect.height > 0 ? linedRect.height / writingHeightPx : 1;
+      const children = Array.from(dom.children).filter(
+        (el): el is HTMLElement => el instanceof HTMLElement && (el.tagName === 'P' || el.classList.contains('ntb-math-block') || el.classList.contains('ntb-code-block-outer')),
+      );
+
+      let chosenEl: HTMLElement | null = null;
+      let chosenIdx = 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      children.forEach((el, idx) => {
+        const rect = el.getBoundingClientRect();
+        const top = (rect.top - linedRect.top) / scaleY;
+        const bottom = (rect.bottom - linedRect.top) / scaleY;
+        if (clickY >= top && clickY <= bottom) {
+          chosenEl = el;
+          chosenIdx = idx;
+          bestDist = 0;
+        } else if (bestDist > 0) {
+          const dist = Math.min(Math.abs(clickY - top), Math.abs(clickY - bottom));
+          if (dist < bestDist) {
+            bestDist = dist;
+            chosenEl = el;
+            chosenIdx = idx;
+          }
+        }
+      });
+
+      // Resolve top-level ProseMirror node index -> ensure unique `blockId`
+      let targetNodePos: number | null = null;
+      let existingBlockId: string | null = null;
+      const topChildCount = editor.state.doc.childCount;
+      const safeIdx = Math.max(0, Math.min(topChildCount - 1, chosenIdx));
+      let runningPos = 0;
+      for (let i = 0; i < topChildCount; i += 1) {
+        const child = editor.state.doc.child(i);
+        if (i === safeIdx) {
+          targetNodePos = runningPos;
+          existingBlockId =
+            typeof child.attrs.blockId === 'string' && child.attrs.blockId
+              ? child.attrs.blockId
+              : null;
+          break;
+        }
+        runningPos += child.nodeSize;
+      }
+
+      if (targetNodePos === null) return;
+
+      let anchorBlockId = existingBlockId;
+      if (!anchorBlockId) {
+        anchorBlockId = createBlockId();
+        const targetNode = editor.state.doc.nodeAt(targetNodePos);
+        if (targetNode) {
+          const tr = editor.state.tr
+            .setNodeMarkup(targetNodePos, undefined, {
+              ...targetNode.attrs,
+              blockId: anchorBlockId,
+            })
+            .setMeta('ntbBlockIdAssign', true);
+          editor.view.dispatch(tr);
+          latestPropsRef.current.onPageContentChange(
+            page.id,
+            editor.getJSON(),
+            `cue-anchor:${page.id}`,
+          );
+        }
+      }
+
+      // If a cue is already anchored to this exact blockId, focus it instead of duplicating
+      const existingCue = (page.cornell?.cues ?? []).find((c) => c.anchorBlockId === anchorBlockId);
+      if (existingCue) {
+        cueFocusIdRef.current = existingCue.id;
+        setCueMeasureTick((n) => n + 1);
+        window.requestAnimationFrame(() => {
+          const el = pageRef.current?.querySelector<HTMLTextAreaElement>(
+            `[data-cornell-cue-id="${CSS.escape(existingCue.id)}"]`,
+          );
+          el?.focus();
+        });
+        return;
+      }
+
+      const newCue: CornellCueItem = {
+        id: `cue-${createBlockId().slice(4)}`,
+        anchorBlockId,
+        text: '',
+      };
+      cueFocusIdRef.current = newCue.id;
+      onUpdateCornell(page.id, {
+        cues: [...(page.cornell?.cues ?? []), newCue],
+      });
+      setCueMeasureTick((n) => n + 1);
+      window.requestAnimationFrame(() => {
+        const el = pageRef.current?.querySelector<HTMLTextAreaElement>(
+          `[data-cornell-cue-id="${CSS.escape(newCue.id)}"]`,
+        );
+        el?.focus();
+      });
+      void chosenEl;
+    },
+    [editor, onUpdateCornell, page.id, page.cornell?.cues, writingHeightPx],
+  );
+
   const handlePointerDown = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
       pointerDownPosRef.current = {x: event.clientX, y: event.clientY};
@@ -1226,15 +1426,15 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
       const targetLineIndex = Math.max(
         0,
-        Math.min(A5_LINES_PER_PAGE - 1, Math.floor(clickY / A5_LINE_HEIGHT_PX)),
+        Math.min(writingLinesCount - 1, Math.floor(clickY / A5_LINE_HEIGHT_PX)),
       );
-      const maxInsertable = Math.max(0, A5_LINES_PER_PAGE - usedLines);
+      const maxInsertable = Math.max(0, writingLinesCount - usedLines);
       let insertCount = Math.min(maxInsertable, targetLineIndex - usedLines + 1);
 
-      // Final height guard so inserting blank lines never overflows past line 30 (810px)
+      // Final height guard so inserting blank lines never overflows past page writing height
       while (
         insertCount > 0 &&
-        flowHeightPx + insertCount * A5_LINE_HEIGHT_PX > A5_CONTENT_HEIGHT_PX + 1
+        flowHeightPx + insertCount * A5_LINE_HEIGHT_PX > writingHeightPx + 1
       ) {
         insertCount -= 1;
       }
@@ -1284,7 +1484,15 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       editor.view.focus();
       latestPropsRef.current.onSelectionTick();
     },
-    [editor, onActivate, pageIndex, onToggleRedactionId, revertProvisionalBlankLines],
+    [
+      editor,
+      onActivate,
+      pageIndex,
+      onToggleRedactionId,
+      revertProvisionalBlankLines,
+      writingHeightPx,
+      writingLinesCount,
+    ],
   );
 
   // Drag & drop image files onto the A5 page
@@ -1353,7 +1561,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
 
   const sheetStyle = {
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
-    '--lines-per-page': String(A5_LINES_PER_PAGE),
+    '--lines-per-page': String(writingLinesCount),
     '--baseline-y': `${metrics.baselineY}px`,
     '--large-shift-y': `${metrics.largeShiftY}px`,
   } as React.CSSProperties;
@@ -1364,12 +1572,37 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       : spreadPosition === 'right'
         ? 'notebook-sheet-right'
         : '';
+  const paperClass = isCornell
+    ? 'paper-cornell'
+    : isBlankPaper
+      ? 'paper-blank'
+      : 'paper-lined';
+
+  // Compute collision-free stacked visual positions for anchored Cornell cues
+  const positionedCues = useMemo(() => {
+    const anchored: Array<{cue: CornellCueItem; y: number}> = [];
+    const orphaned: CornellCueItem[] = [];
+    for (const cue of cornellCues) {
+      const y = cuePositions.get(cue.anchorBlockId ? cue.id : '');
+      if (y !== undefined) anchored.push({cue, y});
+      else orphaned.push(cue);
+    }
+    anchored.sort((a, b) => a.y - b.y);
+    let minNextY = 0;
+    const placed = anchored.map((entry) => {
+      const safeY = Math.max(entry.y, minNextY);
+      minNextY = safeY + 29;
+      return {...entry, renderY: Math.min(writingHeightPx - 28, safeY)};
+    });
+    return {placed, orphaned};
+  }, [cornellCues, cuePositions, writingHeightPx]);
 
   return (
     <article
       ref={pageRef}
       data-page-id={page.id}
-      className={`notebook-sheet ${spreadClass} ${showRedMargin ? '' : 'no-margin'} ${
+      data-paper-style={paperStyle}
+      className={`notebook-sheet ${paperClass} ${spreadClass} ${showRedMargin && !isCornell ? '' : 'no-margin'} ${
         isActive && spreadPosition !== 'single' ? 'is-active-page' : ''
       } ${isDragOver ? 'is-image-drag-over' : ''}`}
       style={sheetStyle}
@@ -1417,8 +1650,8 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         aria-hidden="true"
       />
 
-      {/* Toggleable red vertical margin line */}
-      {showRedMargin && <div className="notebook-margin-line" aria-hidden="true" />}
+      {/* Toggleable red vertical margin line (hidden in Cornell, which has its own cue divider) */}
+      {showRedMargin && !isCornell && <div className="notebook-margin-line" aria-hidden="true" />}
 
       {/* Bookmark ribbon button hanging from top-right edge of each page */}
       <button
@@ -1445,7 +1678,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       <header
         className="relative z-[2] flex h-[32px] shrink-0 items-end justify-between gap-3 pb-1 pt-1.5"
         style={{
-          paddingLeft: showRedMargin ? '78px' : '36px',
+          paddingLeft: isCornell ? '18px' : showRedMargin ? '78px' : '36px',
           paddingRight: '52px',
           borderBottom: '1px solid var(--paper-rule-header)',
         }}
@@ -1504,79 +1737,348 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       {/* Breathing gap above line 1 (5px) */}
       <div className="relative z-[2] h-[5px] shrink-0" aria-hidden="true" />
 
-      {/* Fixed 30-line writing surface (810px) */}
-      <div
-        ref={linedAreaRef}
-        className="notebook-lined-area shrink-0"
-        onMouseDown={handlePointerDown}
-        onClick={handleEditorClick}
-        onContextMenu={(e) => {
-          if (!editor || editor.isDestroyed) return;
-          const target = e.target as HTMLElement | null;
-          if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
-          e.preventDefault();
-          onActivate(pageIndex, editor);
+      {/* Fixed 30-line writing surface (810px total; split 24+6 lines in Cornell mode) */}
+      {isCornell ? (
+        <div
+          className="ntb-cornell-layout relative z-[2] flex shrink-0 flex-col"
+          style={{height: `${A5_CONTENT_HEIGHT_PX}px`}}
+        >
+          {/* Top split: left Cue column (184px) + right Notes editor (436px), 24 × 27px = 648px */}
+          <div
+            className="relative flex w-full shrink-0"
+            style={{height: `${CORNELL_GEOMETRY.bodyHeightPx}px`}}
+          >
+            {/* Left Cue / Questions column */}
+            <div
+              className="ntb-cornell-cue-col relative shrink-0 overflow-y-auto"
+              style={{width: `${CORNELL_GEOMETRY.cueWidthPx}px`}}
+              onMouseDown={(e) => {
+                // Clicking empty area in cue column creates an anchored question on the corresponding line
+                if ((e.target as HTMLElement).closest('textarea, button')) return;
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                if ((e.target as HTMLElement).closest('textarea, button')) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                const scaleY = rect.height > 0 ? rect.height / CORNELL_GEOMETRY.bodyHeightPx : 1;
+                const clickY = (e.clientY - rect.top) / scaleY + e.currentTarget.scrollTop;
+                handleAddCueAtY(clickY);
+              }}
+              title="Bấm vào dòng để gắn câu hỏi / từ khóa theo dòng ghi bên phải"
+            >
+              <div className="sticky top-0 z-[2] flex items-center justify-between bg-[var(--paper-bg)]/90 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--paper-header-muted)] backdrop-blur-[1px]">
+                <span>Câu hỏi / Từ khóa</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleAddCueAtY(0);
+                  }}
+                  className="inline-flex h-4 w-4 items-center justify-center rounded text-[var(--accent)] hover:bg-[var(--chrome-hover)]"
+                  title="Thêm câu hỏi gắn dòng"
+                  aria-label="Thêm câu hỏi"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </div>
 
-          let inflowBlock: InflowBlockContextTarget | undefined;
-          const blockEl = target?.closest('.ntb-code-block-outer, .ntb-math-block') as HTMLElement | null;
-          if (blockEl && linedAreaRef.current) {
-            try {
-              const rawPos = editor.view.posAtDOM(blockEl, 0);
-              const $pos = editor.state.doc.resolve(Math.max(0, Math.min(editor.state.doc.content.size, rawPos)));
-              let nodePos: number | null = null;
-              let nodeObj: ProseMirrorNode | null = null;
-              for (let d = $pos.depth; d >= 0; d -= 1) {
-                const candidate = d === 0 ? null : $pos.node(d);
-                if (candidate && (candidate.type.name === 'codeBlock' || candidate.type.name === 'mathBlock')) {
-                  nodePos = $pos.before(d);
-                  nodeObj = candidate;
-                  break;
+              {/* Anchored cues tracking their exact paragraph in the right notes editor */}
+              <div
+                className="relative w-full"
+                style={{height: `${CORNELL_GEOMETRY.bodyHeightPx - 20}px`}}
+              >
+                {positionedCues.placed.map(({cue, renderY}) => (
+                  <div
+                    key={cue.id}
+                    className="group absolute left-1.5 right-1.5 flex items-start gap-1 rounded border border-transparent bg-[var(--paper-bg)]/85 px-1 py-0.5 transition-colors focus-within:border-[var(--accent)]/50 hover:border-[var(--chrome-border)]"
+                    style={{top: `${Math.max(0, renderY - 18)}px`}}
+                  >
+                    <textarea
+                      data-cornell-cue-id={cue.id}
+                      rows={1}
+                      value={cue.text}
+                      placeholder="Câu hỏi..."
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const nextText = e.target.value;
+                        onUpdateCornell?.(
+                          page.id,
+                          {
+                            cues: (page.cornell?.cues ?? []).map((item) =>
+                              item.id === cue.id ? {...item, text: nextText} : item,
+                            ),
+                          },
+                          `cornell-cue:${page.id}:${cue.id}`,
+                        );
+                      }}
+                      className="min-w-0 flex-1 resize-none bg-transparent text-[13px] leading-[19px] text-[var(--paper-ink)] outline-none placeholder:italic placeholder:text-[var(--text-muted)]"
+                      style={{fontFamily: 'var(--notebook-default-font)'}}
+                      aria-label="Câu hỏi gắn dòng"
+                    />
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onUpdateCornell?.(page.id, {
+                          cues: (page.cornell?.cues ?? []).filter((item) => item.id !== cue.id),
+                        });
+                      }}
+                      className="mt-0.5 shrink-0 rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--surface-danger-bg)] hover:text-[var(--surface-danger-ink)] group-hover:opacity-100 focus:opacity-100"
+                      title="Xóa câu hỏi này"
+                      aria-label="Xóa câu hỏi"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                    <span
+                      className="pointer-events-none absolute -right-[9px] top-2.5 h-1.5 w-1.5 rounded-full bg-[var(--paper-margin)]"
+                      aria-hidden="true"
+                    />
+                  </div>
+                ))}
+
+                {/* Orphaned cues (if anchored paragraph was deleted) or legacy plain cueText */}
+                {(positionedCues.orphaned.length > 0 || (page.cornell?.cueText ?? '').length > 0) && (
+                  <div className="absolute bottom-1 left-1.5 right-1.5 space-y-1 border-t border-dashed border-[var(--chrome-border)] bg-[var(--paper-bg)]/95 pt-1">
+                    {positionedCues.orphaned.map((cue) => (
+                      <div key={cue.id} className="group flex items-start gap-1 px-1">
+                        <textarea
+                          data-cornell-cue-id={cue.id}
+                          rows={1}
+                          value={cue.text}
+                          placeholder="Câu hỏi..."
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onChange={(e) => {
+                            const nextText = e.target.value;
+                            onUpdateCornell?.(
+                              page.id,
+                              {
+                                cues: (page.cornell?.cues ?? []).map((item) =>
+                                  item.id === cue.id ? {...item, text: nextText} : item,
+                                ),
+                              },
+                              `cornell-cue:${page.id}:${cue.id}`,
+                            );
+                          }}
+                          className="min-w-0 flex-1 resize-none bg-transparent text-[12px] leading-[18px] text-[var(--paper-ink)] outline-none"
+                          style={{fontFamily: 'var(--notebook-default-font)'}}
+                        />
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUpdateCornell?.(page.id, {
+                              cues: (page.cornell?.cues ?? []).filter((item) => item.id !== cue.id),
+                            });
+                          }}
+                          className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--surface-danger-ink)]"
+                          title="Xóa câu hỏi"
+                          aria-label="Xóa câu hỏi"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                    {(page.cornell?.cueText ?? '').length > 0 && (
+                      <textarea
+                        value={page.cornell?.cueText ?? ''}
+                        placeholder="Ghi chú câu hỏi..."
+                        rows={2}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          onUpdateCornell?.(
+                            page.id,
+                            {cueText: e.target.value},
+                            `cornell-cue-legacy:${page.id}`,
+                          )
+                        }
+                        className="w-full resize-none bg-transparent px-1 text-[13px] leading-[20px] text-[var(--paper-ink)] outline-none"
+                        style={{fontFamily: 'var(--notebook-default-font)'}}
+                        aria-label="Ghi chú câu hỏi Cornell"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right Notes writing area (436px wide, 24 × 27px = 648px) */}
+            <div className="relative min-w-0 flex-1">
+              {/* Active recall toggle button: Che cột ghi */}
+              <button
+                type="button"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCornellNotesHidden?.(page.id);
+                }}
+                className="ntb-cornell-toggle-btn absolute right-2 top-0.5 z-[11] inline-flex h-[20px] items-center gap-1 rounded border border-[var(--chrome-border)] bg-[var(--chrome-bg)]/95 px-2 text-[10px] font-medium text-[var(--text-secondary)] shadow-xs transition-colors hover:bg-[var(--chrome-hover)] hover:text-[var(--text-primary)]"
+                title={
+                  page.cornell?.notesHidden
+                    ? 'Hiện lại cột ghi để xem đáp án'
+                    : 'Che cột ghi để tự ôn theo câu hỏi bên trái'
                 }
+                aria-pressed={Boolean(page.cornell?.notesHidden)}
+              >
+                {page.cornell?.notesHidden ? (
+                  <>
+                    <Eye className="h-3 w-3 text-[var(--accent)]" />
+                    <span>Hiện cột ghi</span>
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3 w-3 text-[var(--accent)]" />
+                    <span>Che cột ghi</span>
+                  </>
+                )}
+              </button>
+
+              <div
+                ref={linedAreaRef}
+                className="notebook-lined-area ntb-cornell-notes-area h-full w-full shrink-0"
+                style={{
+                  height: `${CORNELL_GEOMETRY.bodyHeightPx}px`,
+                  paddingLeft: `${CORNELL_GEOMETRY.notesPadLeftPx}px`,
+                  paddingRight: `${CORNELL_GEOMETRY.notesPadRightPx}px`,
+                }}
+                onMouseDown={handlePointerDown}
+                onClick={handleEditorClick}
+                onContextMenu={(e) => {
+                  if (!editor || editor.isDestroyed) return;
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
+                  e.preventDefault();
+                  onActivate(pageIndex, editor);
+                  onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY);
+                }}
+              >
+                <EditorContent editor={editor} />
+              </div>
+
+              {/* Active recall curtain masking the notes column */}
+              {page.cornell?.notesHidden && (
+                <div
+                  className="ntb-cornell-notes-mask absolute inset-0 z-[10] flex flex-col items-center justify-center gap-2 text-center"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => onToggleCornellNotesHidden?.(page.id)}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onToggleCornellNotesHidden?.(page.id);
+                    }
+                  }}
+                >
+                  <EyeOff className="h-5 w-5 opacity-70" />
+                  <span className="text-xs font-medium">Đã che cột ghi để ôn tập</span>
+                  <span className="text-[11px] opacity-75">Bấm để hiện lại nội dung</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Bottom Summary box (6 × 27px = 162px) */}
+          <div
+            className="ntb-cornell-summary-box relative flex shrink-0 flex-col border-t border-[var(--paper-rule-header)] px-4 pb-1 pt-1"
+            style={{height: `${CORNELL_GEOMETRY.summaryHeightPx}px`}}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <span className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--paper-header-muted)]">
+              Tóm tắt
+            </span>
+            <textarea
+              value={page.cornell?.summaryText ?? ''}
+              placeholder="Tóm tắt ý chính của trang..."
+              onChange={(e) =>
+                onUpdateCornell?.(
+                  page.id,
+                  {summaryText: e.target.value},
+                  `cornell-summary:${page.id}`,
+                )
               }
-              if (!nodeObj) {
-                const after = $pos.nodeAfter;
-                const before = $pos.nodeBefore;
-                if (after && (after.type.name === 'codeBlock' || after.type.name === 'mathBlock')) {
-                  nodePos = $pos.pos;
-                  nodeObj = after;
-                } else if (before && (before.type.name === 'codeBlock' || before.type.name === 'mathBlock')) {
-                  nodePos = $pos.pos - before.nodeSize;
-                  nodeObj = before;
+              className="w-full flex-1 resize-none bg-transparent text-[16px] leading-[27px] text-[var(--paper-ink)] outline-none placeholder:italic placeholder:text-[var(--text-muted)]"
+              style={{fontFamily: 'var(--notebook-default-font)'}}
+              aria-label="Tóm tắt trang Cornell"
+            />
+          </div>
+        </div>
+      ) : (
+        <div
+          ref={linedAreaRef}
+          className="notebook-lined-area shrink-0"
+          onMouseDown={handlePointerDown}
+          onClick={handleEditorClick}
+          onContextMenu={(e) => {
+            if (!editor || editor.isDestroyed) return;
+            const target = e.target as HTMLElement | null;
+            if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
+            e.preventDefault();
+            onActivate(pageIndex, editor);
+
+            let inflowBlock: InflowBlockContextTarget | undefined;
+            const blockEl = target?.closest('.ntb-code-block-outer, .ntb-math-block') as HTMLElement | null;
+            if (blockEl && linedAreaRef.current) {
+              try {
+                const rawPos = editor.view.posAtDOM(blockEl, 0);
+                const $pos = editor.state.doc.resolve(Math.max(0, Math.min(editor.state.doc.content.size, rawPos)));
+                let nodePos: number | null = null;
+                let nodeObj: ProseMirrorNode | null = null;
+                for (let d = $pos.depth; d >= 0; d -= 1) {
+                  const candidate = d === 0 ? null : $pos.node(d);
+                  if (candidate && (candidate.type.name === 'codeBlock' || candidate.type.name === 'mathBlock')) {
+                    nodePos = $pos.before(d);
+                    nodeObj = candidate;
+                    break;
+                  }
                 }
-              }
-              if (nodeObj && nodePos !== null) {
-                const linedRect = linedAreaRef.current.getBoundingClientRect();
-                const scaleY = linedRect.height > 0 ? linedRect.height / A5_CONTENT_HEIGHT_PX : 1;
-                const blockRect = blockEl.getBoundingClientRect();
-                const rawY = (blockRect.top - linedRect.top) / scaleY;
-                const yPx = Math.max(0, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX);
-                if (nodeObj.type.name === 'codeBlock') {
-                  inflowBlock = {
-                    kind: 'code',
-                    pos: nodePos,
-                    yPx,
-                    language: String(nodeObj.attrs.language ?? 'plaintext'),
-                    code: nodeObj.textContent,
-                  };
-                } else if (nodeObj.type.name === 'mathBlock') {
-                  inflowBlock = {
-                    kind: 'math',
-                    pos: nodePos,
-                    yPx,
-                    latex: String(nodeObj.attrs.latex ?? ''),
-                  };
+                if (!nodeObj) {
+                  const after = $pos.nodeAfter;
+                  const before = $pos.nodeBefore;
+                  if (after && (after.type.name === 'codeBlock' || after.type.name === 'mathBlock')) {
+                    nodePos = $pos.pos;
+                    nodeObj = after;
+                  } else if (before && (before.type.name === 'codeBlock' || before.type.name === 'mathBlock')) {
+                    nodePos = $pos.pos - before.nodeSize;
+                    nodeObj = before;
+                  }
                 }
+                if (nodeObj && nodePos !== null) {
+                  const linedRect = linedAreaRef.current.getBoundingClientRect();
+                  const scaleY = linedRect.height > 0 ? linedRect.height / A5_CONTENT_HEIGHT_PX : 1;
+                  const blockRect = blockEl.getBoundingClientRect();
+                  const rawY = (blockRect.top - linedRect.top) / scaleY;
+                  const yPx = Math.max(0, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX);
+                  if (nodeObj.type.name === 'codeBlock') {
+                    inflowBlock = {
+                      kind: 'code',
+                      pos: nodePos,
+                      yPx,
+                      language: String(nodeObj.attrs.language ?? 'plaintext'),
+                      code: nodeObj.textContent,
+                    };
+                  } else if (nodeObj.type.name === 'mathBlock') {
+                    inflowBlock = {
+                      kind: 'math',
+                      pos: nodePos,
+                      yPx,
+                      latex: String(nodeObj.attrs.latex ?? ''),
+                    };
+                  }
+                }
+              } catch {
+                // Ignore DOM-to-pos errors safely
               }
-            } catch {
-              // Ignore DOM-to-pos errors safely
             }
-          }
 
-          onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY, inflowBlock);
-        }}
-      >
-        <EditorContent editor={editor} />
-      </div>
+            onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY, inflowBlock);
+          }}
+        >
+          <EditorContent editor={editor} />
+        </div>
+      )}
 
       {/* Fixed page footer band (24px) */}
       <footer
@@ -1635,6 +2137,9 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
         onTabAppendRow={onTabAppendTableRow}
         onToggleRedactionId={onToggleRedactionId}
         onSelectionTick={onSelectionTick}
+        tableCellSelection={tableCellSelection}
+        onSelectCellRange={onSelectTableCellRange}
+        onTableContextAction={onTableContextAction}
         flashingTableId={
           flashingInsert &&
           flashingInsert.kind === 'table' &&
