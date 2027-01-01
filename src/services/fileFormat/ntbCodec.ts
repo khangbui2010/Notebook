@@ -19,12 +19,14 @@ import {
   DEFAULT_PAGE_SETTINGS,
   migratePageTitlesToToc,
   NTB_FORMAT_VERSION,
+  sanitizeCornellBlockAttachment,
   sanitizeOptionalPaperStyle,
   sanitizePageCornell,
   sanitizePageFloat,
   sanitizePageGraph,
   sanitizePaperStyle,
   sanitizeTableCellStyleFields,
+  sanitizeTableRowHeights,
   sanitizeTableStyleFields,
   sanitizeTocItems,
   TABLE_MAX_WIDTH_PX,
@@ -388,7 +390,16 @@ function sanitizePageImages(
     const y = Math.max(0, Math.min(1 - height, num(item.y, 0.15)));
     const layer: NotebookImageLayer = item.layer === 'below' ? 'below' : 'above';
 
-    results.push({id, assetId: rawAssetId, x, y, width, height, layer});
+    results.push({
+      id,
+      assetId: rawAssetId,
+      x,
+      y,
+      width,
+      height,
+      layer,
+      ...sanitizeCornellBlockAttachment(item),
+    });
   }
 
   return results;
@@ -453,15 +464,34 @@ function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
 
     const rawId = typeof item.id === 'string' ? item.id : '';
     const id = SAFE_ID_RE.test(rawId) ? rawId : createTableId();
+    const rowHeights = sanitizeTableRowHeights(item.rowHeights, rows.length);
+    const totalRowH = rowHeights
+      ? rowHeights.reduce((s, h) => s + h, 0)
+      : rows.length * A5_LINE_HEIGHT_PX;
     const rawX = typeof item.x === 'number' && Number.isFinite(item.x) ? item.x : TABLE_SIDE_PAD_PX;
     const rawY = typeof item.y === 'number' && Number.isFinite(item.y) ? item.y : 0;
     const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - finalTotalW);
-    const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
+    const maxY = Math.max(
+      0,
+      Math.floor((A5_CONTENT_HEIGHT_PX - Math.min(A5_CONTENT_HEIGHT_PX, totalRowH)) / A5_LINE_HEIGHT_PX) *
+        A5_LINE_HEIGHT_PX,
+    );
     const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
     const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
     const tableStyle = sanitizeTableStyleFields(item);
 
-    results.push(normalizeTableMerges({id, x, y, colWidths, rows, ...tableStyle}));
+    results.push(
+      normalizeTableMerges({
+        id,
+        x,
+        y,
+        colWidths,
+        ...(rowHeights ? {rowHeights} : {}),
+        rows,
+        ...tableStyle,
+        ...sanitizeCornellBlockAttachment(item),
+      }),
+    );
   }
 
   return results;
@@ -611,7 +641,13 @@ export async function packNotebookToNtb(
     // attaching `images`, `tables`, `graphs`, and `floats` cleanly only when present.
     const payload: Record<string, unknown> = {...page.content};
     if (page.paperStyle) payload.paperStyle = page.paperStyle;
-    if (page.cornell && (page.cornell.cueText || page.cornell.summaryText || page.cornell.notesHidden)) {
+    if (
+      page.cornell &&
+      (page.cornell.cueText ||
+        page.cornell.summaryText ||
+        page.cornell.notesHidden ||
+        (Array.isArray(page.cornell.cues) && page.cornell.cues.length > 0))
+    ) {
       payload.cornell = page.cornell;
     }
     if (activeImages.length > 0) payload.images = activeImages;

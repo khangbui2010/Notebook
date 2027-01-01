@@ -23,19 +23,19 @@ export const PaperStyleThumbnail: React.FC<{styleId: NotebookPaperStyle}> = ({st
       <div className="relative h-14 w-10 overflow-hidden rounded-[2px] border border-[var(--paper-border)] bg-[var(--paper-bg)] shadow-xs">
         <div className="h-[3px] w-full bg-[var(--accent)]/60" />
         <div className="mt-1.5 h-px w-full bg-[var(--paper-rule-header)]" />
-        {/* Cue vertical divider */}
-        <div className="absolute bottom-[12px] left-[13px] top-[9px] w-px bg-[var(--paper-margin)]" />
-        {/* Notes horizontal rules */}
+        {/* Cue vertical divider (170 / 620 ≈ 27.4% ≈ 11px) */}
+        <div className="absolute bottom-[11px] left-[11px] top-[9px] w-[1.5px] bg-[var(--cornell-divider)]" />
+        {/* Notes horizontal rules (lightest tier) */}
         <div
-          className="absolute bottom-[12px] left-[14px] right-0 top-[10px]"
+          className="absolute bottom-[11px] left-[12.5px] right-0 top-[10px]"
           style={{
             backgroundImage:
-              'repeating-linear-gradient(to bottom, transparent 0, transparent 5px, var(--paper-rule) 5px, var(--paper-rule) 6px)',
+              'repeating-linear-gradient(to bottom, transparent 0, transparent 5px, var(--cornell-rule) 5px, var(--cornell-rule) 6px)',
           }}
         />
-        {/* Summary horizontal divider */}
-        <div className="absolute bottom-[12px] left-0 right-0 h-px bg-[var(--paper-rule-header)]" />
-        <div className="absolute bottom-0 left-0 right-0 h-[12px] bg-[var(--paper-blank-bg)]/70" />
+        {/* Summary horizontal divider (strongest tier) */}
+        <div className="absolute bottom-[11px] left-0 right-0 h-[1.5px] bg-[var(--cornell-divider)]" />
+        <div className="absolute bottom-0 left-0 right-0 h-[11px] bg-[var(--paper-blank-bg)]/70" />
       </div>
     );
   }

@@ -22,6 +22,11 @@ import {
   type NotebookPaperStyle,
   type TocItem,
 } from '../types/notebook';
+import {
+  distributeCornellBlocksAcrossPages,
+  distributeCornellPairsAcrossPages,
+  type CornellMidSplitContinuation,
+} from './cornellPairs';
 
 export interface PaperStyleOption {
   id: NotebookPaperStyle;
@@ -52,8 +57,8 @@ export const PAPER_STYLE_OPTIONS: PaperStyleOption[] = [
  * Body lines (24) + Summary lines (6) = 30 lines (810px total).
  */
 export const CORNELL_GEOMETRY = {
-  cueWidthPx: 184,
-  notesWidthPx: A5_PAGE_WIDTH_PX - 184, // 436px
+  cueWidthPx: 170,
+  notesWidthPx: A5_PAGE_WIDTH_PX - 170, // 450px
   notesPadLeftPx: 16,
   notesPadRightPx: 24,
   bodyLines: 24,
@@ -73,14 +78,14 @@ export interface WritingBoundsPx {
 
 export function getWritingBoundsPx(paperStyle: NotebookPaperStyle): WritingBoundsPx {
   if (paperStyle === 'cornell') {
-    const minX = CORNELL_GEOMETRY.cueWidthPx + TABLE_SIDE_PAD_PX; // 188
+    const minX = CORNELL_GEOMETRY.cueWidthPx + TABLE_SIDE_PAD_PX; // 174
     const maxX = A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX; // 616
     return {
       minX,
       maxX,
       minY: 0,
       maxY: CORNELL_GEOMETRY.bodyHeightPx, // 648
-      width: maxX - minX, // 428
+      width: maxX - minX, // 442
       height: CORNELL_GEOMETRY.bodyHeightPx,
     };
   }
@@ -242,52 +247,14 @@ function collectBlockIds(content: JSONContent | null | undefined): string[] {
 export function remapCornellCuesAcrossPages(
   sourceCornell: NotebookPageCornell | undefined,
   splitPages: NotebookPage[],
+  midSplits: readonly CornellMidSplitContinuation[] = [],
 ): NotebookPage[] {
-  const cues = sourceCornell?.cues;
-  if (!cues || cues.length === 0 || splitPages.length === 0) {
-    return splitPages;
-  }
-
-  const blockToPageIdx = new Map<string, number>();
-  for (let i = 0; i < splitPages.length; i += 1) {
-    for (const id of collectBlockIds(splitPages[i].content)) {
-      if (!blockToPageIdx.has(id)) {
-        blockToPageIdx.set(id, i);
-      }
-    }
-  }
-
-  const buckets: CornellCueItem[][] = splitPages.map(() => []);
-  for (const cue of cues) {
-    const destIdx = blockToPageIdx.get(cue.anchorBlockId) ?? 0;
-    buckets[destIdx].push(cue);
-  }
-
-  return splitPages.map((pg, idx) => {
-    const existing = idx === 0 ? sourceCornell : pg.cornell;
-    const pageCues = buckets[idx];
-    if (idx === 0) {
-      return {
-        ...pg,
-        cornell: {
-          cueText: existing?.cueText ?? '',
-          summaryText: existing?.summaryText ?? '',
-          ...(existing?.notesHidden ? {notesHidden: true} : {}),
-          ...(pageCues.length > 0 ? {cues: pageCues} : {}),
-        },
-      };
-    }
-    if (pageCues.length === 0) return pg;
-    return {
-      ...pg,
-      cornell: {
-        cueText: existing?.cueText ?? '',
-        summaryText: existing?.summaryText ?? '',
-        ...(existing?.notesHidden ? {notesHidden: true} : {}),
-        cues: [...(existing?.cues ?? []), ...pageCues],
-      },
-    };
-  });
+  return distributeCornellPairsAcrossPages(
+    sourceCornell,
+    splitPages,
+    collectBlockIds,
+    midSplits,
+  );
 }
 
 export interface PlacedCornellCue {
@@ -645,10 +612,14 @@ export function applyPaperStyleToDocument(params: {
     }
 
     const reflowed = reflowBlocksIntoPages(updatedPage, overflowPages, style);
-    const allSplitPages = remapCornellCuesAcrossPages(
+    const cueSplitPages = remapCornellCuesAcrossPages(
       page.cornell,
       [reflowed.primary, ...reflowed.extras],
     );
+    const allSplitPages =
+      style === 'cornell'
+        ? distributeCornellBlocksAcrossPages(reflowed.primary, cueSplitPages, collectBlockIds)
+        : cueSplitPages;
     const primaryAfterCues = allSplitPages[0];
     const extrasAfterCues = allSplitPages.slice(1);
     if (extrasAfterCues.length > 0) {

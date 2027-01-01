@@ -173,9 +173,10 @@ export function getPreferredInsertY(params: {
   blockHeight: number;
   activeEditor: Editor | null;
   viewportEl: HTMLElement | null;
+  maxContentHeight?: number;
 }): number {
-  const {pageId, blockHeight, activeEditor, viewportEl} = params;
-  const maxStartY = Math.max(0, snapDownToLine(A5_CONTENT_HEIGHT_PX - blockHeight));
+  const {pageId, blockHeight, activeEditor, viewportEl, maxContentHeight = A5_CONTENT_HEIGHT_PX} = params;
+  const maxStartY = Math.max(0, snapDownToLine(maxContentHeight - blockHeight));
 
   const pageEl = findPageElement(viewportEl, pageId);
   const linedEl = pageEl?.querySelector('.notebook-lined-area') as HTMLElement | null;
@@ -193,7 +194,7 @@ export function getPreferredInsertY(params: {
         const coords = activeEditor.view.coordsAtPos(activeEditor.state.selection.head);
         const lr = linedEl.getBoundingClientRect();
         if (lr.height > 0) {
-          const scaleY = lr.height / A5_CONTENT_HEIGHT_PX;
+          const scaleY = lr.height / maxContentHeight;
           const rawY = (coords.top - lr.top) / scaleY;
           if (Number.isFinite(rawY)) {
             return Math.max(0, Math.min(maxStartY, snapDownToLine(rawY)));
@@ -232,8 +233,9 @@ function findFreeYOnPage(
   width: number,
   height: number,
   occupied: PlacedRect[],
+  maxContentHeight: number = A5_CONTENT_HEIGHT_PX,
 ): number | null {
-  const maxAllowedY = A5_CONTENT_HEIGHT_PX - height;
+  const maxAllowedY = maxContentHeight - height;
   if (maxAllowedY < 0) {
     // Oversized block taller than one full page — allow at y=0 only if page has no existing blocks
     return occupied.length === 0 ? 0 : null;
@@ -290,6 +292,7 @@ export function resolveSmartPlacement(params: {
   preferredY: number;
   viewportEl: HTMLElement | null;
   extraOccupiedByPageId?: Map<string, PlacedRect[]>;
+  maxContentHeight?: number;
 }): SmartPlacementResult {
   const {
     pages,
@@ -300,6 +303,7 @@ export function resolveSmartPlacement(params: {
     preferredY,
     viewportEl,
     extraOccupiedByPageId,
+    maxContentHeight = A5_CONTENT_HEIGHT_PX,
   } = params;
 
   const getOccupied = (page: NotebookPage): PlacedRect[] => {
@@ -311,7 +315,14 @@ export function resolveSmartPlacement(params: {
 
   const currentPage = pages[startPageIndex];
   if (currentPage) {
-    const fitY = findFreeYOnPage(preferredY, x, width, height, getOccupied(currentPage));
+    const fitY = findFreeYOnPage(
+      preferredY,
+      x,
+      width,
+      height,
+      getOccupied(currentPage),
+      maxContentHeight,
+    );
     if (fitY !== null) {
       return {targetPageIndex: startPageIndex, needsNewPage: false, y: fitY};
     }
@@ -321,7 +332,14 @@ export function resolveSmartPlacement(params: {
   const nextIdx = startPageIndex + 1;
   const nextPage = pages[nextIdx];
   if (nextPage) {
-    const fitNextY = findFreeYOnPage(0, x, width, height, getOccupied(nextPage));
+    const fitNextY = findFreeYOnPage(
+      0,
+      x,
+      width,
+      height,
+      getOccupied(nextPage),
+      maxContentHeight,
+    );
     if (fitNextY !== null) {
       return {targetPageIndex: nextIdx, needsNewPage: false, y: fitNextY};
     }

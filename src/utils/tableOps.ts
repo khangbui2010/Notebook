@@ -1,5 +1,6 @@
 import type {JSONContent} from '@tiptap/react';
 import {
+  A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
   createEmptyCell,
@@ -461,6 +462,442 @@ export function distributeTableColWidths(table: NotebookPageTable): number[] {
     remainder -= add;
     return base + add;
   });
+}
+
+/**
+ * Computes minimum row heights (multiples of 27px) from measured cell contents.
+ * Pass 1 satisfies single-row cells; pass 2 expands the last row of any vertically
+ * merged cell whose content exceeds the sum of its spanned rows.
+ */
+export function computeContentMinRowHeights(
+  rowCount: number,
+  cells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}>,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  const heights = Array.from({length: Math.max(0, rowCount)}, () => lineH);
+  if (rowCount <= 0) return heights;
+
+  for (const cell of cells) {
+    if (cell.rowSpan > 1 || cell.row < 0 || cell.row >= rowCount) continue;
+    const needed = Math.max(1, Math.ceil((cell.naturalHeight - 0.5) / lineH)) * lineH;
+    if (needed > heights[cell.row]) heights[cell.row] = needed;
+  }
+
+  for (const cell of cells) {
+    if (cell.rowSpan <= 1 || cell.row < 0 || cell.row >= rowCount) continue;
+    const endR = Math.min(rowCount - 1, cell.row + cell.rowSpan - 1);
+    let spanSum = 0;
+    for (let rr = cell.row; rr <= endR; rr += 1) {
+      spanSum += heights[rr];
+    }
+    const needed = Math.max(1, Math.ceil((cell.naturalHeight - 0.5) / lineH)) * lineH;
+    if (needed > spanSum) {
+      heights[endR] += needed - spanSum;
+    }
+  }
+
+  return heights;
+}
+
+/**
+ * Merges measured content minimum row heights with persisted custom row heights.
+ * Custom heights never shrink below content minimums, and every row stays a multiple of 27px.
+ */
+export function mergeRowHeightsWithCustom(
+  contentMinHeights: readonly number[],
+  customRowHeights?: readonly number[],
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  return contentMinHeights.map((minH, idx) => {
+    const rawCustom = customRowHeights?.[idx];
+    if (typeof rawCustom !== 'number' || !Number.isFinite(rawCustom) || rawCustom <= 0) {
+      return minH;
+    }
+    const snapped = Math.max(1, Math.round(rawCustom / lineH)) * lineH;
+    return Math.max(minH, snapped);
+  });
+}
+
+/**
+ * Ensures vertically merged cells still satisfy their minimum total content height
+ * after any row resize or proportional scale.
+ */
+export function enforceMergedCellMinHeights(
+  heights: number[],
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}>,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  const out = heights.slice();
+  for (const cell of mergedCells) {
+    if (cell.rowSpan <= 1 || cell.row < 0 || cell.row >= out.length) continue;
+    const endR = Math.min(out.length - 1, cell.row + cell.rowSpan - 1);
+    let spanSum = 0;
+    for (let rr = cell.row; rr <= endR; rr += 1) spanSum += out[rr];
+    const needed = Math.max(1, Math.ceil((cell.naturalHeight - 0.5) / lineH)) * lineH;
+    if (needed > spanSum) {
+      out[endR] += needed - spanSum;
+    }
+  }
+  return out;
+}
+
+/**
+ * Minimum allowed height for resizing a single row `rowIndex`, accounting for both
+ * single-row cell content AND any vertically merged cell spanning across `rowIndex`.
+ */
+export function getMinAllowedRowHeight(
+  rowIndex: number,
+  currentHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number {
+  let minH = Math.max(lineH, singleRowMinHeights[rowIndex] ?? lineH);
+  for (const cell of mergedCells) {
+    if (cell.rowSpan <= 1) continue;
+    const endR = Math.min(currentHeights.length - 1, cell.row + cell.rowSpan - 1);
+    if (rowIndex < cell.row || rowIndex > endR) continue;
+    let otherSum = 0;
+    for (let rr = cell.row; rr <= endR; rr += 1) {
+      if (rr !== rowIndex) otherSum += currentHeights[rr] ?? lineH;
+    }
+    const needed = Math.max(1, Math.ceil((cell.naturalHeight - 0.5) / lineH)) * lineH;
+    const reqForRow = Math.max(lineH, needed - otherSum);
+    if (reqForRow > minH) minH = reqForRow;
+  }
+  return Math.max(1, Math.ceil((minH - 0.5) / lineH)) * lineH;
+}
+
+/**
+ * Resizes a single row height, snapped to multiples of 27px, never smaller than content
+ * (including spanning merged cells) and never pushing the table past the page bottom.
+ */
+export function resizeSingleRowHeight(
+  baseHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  rowIndex: number,
+  targetHeightPx: number,
+  tableY: number,
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+): number[] {
+  if (rowIndex < 0 || rowIndex >= baseHeights.length) return baseHeights.slice();
+  const minH = getMinAllowedRowHeight(
+    rowIndex,
+    baseHeights,
+    singleRowMinHeights,
+    mergedCells,
+    lineH,
+  );
+  const otherSum = baseHeights.reduce((sum, h, i) => (i === rowIndex ? sum : sum + h), 0);
+  const availForRow = Math.max(
+    minH,
+    Math.floor((Math.max(0, maxContentH - tableY) - otherSum) / lineH) * lineH,
+  );
+  const snapped = Math.round(targetHeightPx / lineH) * lineH;
+  const nextH = Math.max(minH, Math.min(availForRow, snapped));
+  return baseHeights.map((h, i) => (i === rowIndex ? nextH : h));
+}
+
+/**
+ * Resizes a single column width while respecting minimum column width and page bounds.
+ */
+export function resizeSingleColumnWidth(
+  baseColWidths: readonly number[],
+  colIndex: number,
+  targetWidthPx: number,
+  tableX: number,
+  minColW: number = TABLE_MIN_COL_WIDTH_PX,
+  maxTableW: number = TABLE_MAX_WIDTH_PX,
+  pageW: number = A5_PAGE_WIDTH_PX,
+  sidePad: number = TABLE_SIDE_PAD_PX,
+): number[] {
+  if (colIndex < 0 || colIndex >= baseColWidths.length) return baseColWidths.slice();
+  const otherSum = baseColWidths.reduce((sum, w, i) => (i === colIndex ? sum : sum + w), 0);
+  const maxColW = Math.max(
+    minColW,
+    Math.min(maxTableW - otherSum, pageW - sidePad - tableX - otherSum),
+  );
+  const nextW = Math.max(minColW, Math.min(maxColW, Math.round(targetWidthPx)));
+  return baseColWidths.map((w, i) => (i === colIndex ? nextW : w));
+}
+
+/**
+ * Scales all column widths proportionally to match `targetTotalWidth`, clamping each column
+ * to >= TABLE_MIN_COL_WIDTH_PX and keeping the table inside the page margins.
+ */
+export function scaleTableColumnsProportionally(
+  baseColWidths: readonly number[],
+  targetTotalWidth: number,
+  tableX: number,
+  minColW: number = TABLE_MIN_COL_WIDTH_PX,
+  maxTableW: number = TABLE_MAX_WIDTH_PX,
+  pageW: number = A5_PAGE_WIDTH_PX,
+  sidePad: number = TABLE_SIDE_PAD_PX,
+): number[] {
+  const count = baseColWidths.length;
+  if (count === 0) return [];
+  const baseSum = baseColWidths.reduce((s, w) => s + w, 0);
+  if (baseSum <= 0) return baseColWidths.slice();
+
+  const minTotal = count * minColW;
+  const maxAllowed = Math.max(minTotal, Math.min(maxTableW, pageW - sidePad - tableX));
+  const clampedTarget = Math.max(minTotal, Math.min(maxAllowed, Math.round(targetTotalWidth)));
+
+  // Iteratively lock columns that hit `minColW` so remaining columns scale strictly proportionally
+  const locked = new Array<boolean>(count).fill(false);
+  const result = new Array<number>(count).fill(minColW);
+  let remainingTarget = clampedTarget;
+
+  while (true) {
+    let unlockedBaseSum = 0;
+    for (let i = 0; i < count; i += 1) {
+      if (!locked[i]) unlockedBaseSum += baseColWidths[i];
+    }
+    if (unlockedBaseSum <= 0) break;
+
+    let newlyLocked = false;
+    for (let i = 0; i < count; i += 1) {
+      if (locked[i]) continue;
+      const ideal = (baseColWidths[i] / unlockedBaseSum) * remainingTarget;
+      if (ideal < minColW) {
+        locked[i] = true;
+        result[i] = minColW;
+        remainingTarget -= minColW;
+        newlyLocked = true;
+      }
+    }
+    if (!newlyLocked) {
+      const ideals: Array<{idx: number; frac: number}> = [];
+      let intSum = 0;
+      for (let i = 0; i < count; i += 1) {
+        if (locked[i]) continue;
+        const exact = (baseColWidths[i] / unlockedBaseSum) * remainingTarget;
+        const floored = Math.max(minColW, Math.floor(exact));
+        result[i] = floored;
+        intSum += floored;
+        ideals.push({idx: i, frac: exact - floored});
+      }
+      let diff = Math.round(remainingTarget) - intSum;
+      ideals.sort((a, b) => b.frac - a.frac);
+      let cursor = 0;
+      while (diff > 0 && ideals.length > 0) {
+        result[ideals[cursor % ideals.length].idx] += 1;
+        diff -= 1;
+        cursor += 1;
+      }
+      if (diff < 0 && ideals.length > 0) {
+        ideals.sort((a, b) => a.frac - b.frac);
+        for (let guard = 0; diff < 0 && guard < count * 4; guard += 1) {
+          const targetIdx = ideals[guard % ideals.length].idx;
+          if (result[targetIdx] > minColW) {
+            result[targetIdx] -= 1;
+            diff += 1;
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Scales all row heights proportionally to match `targetTotalHeight`.
+ * Every row remains a multiple of 27px, never shrinks below its content minimum
+ * (including spanning merged cells), and the total height never exceeds the page bottom.
+ */
+export function scaleTableRowsProportionally(
+  baseRowHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  targetTotalHeight: number,
+  tableY: number,
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+): number[] {
+  const count = baseRowHeights.length;
+  if (count === 0) return [];
+  const baseSum = baseRowHeights.reduce((s, h) => s + h, 0);
+  if (baseSum <= 0) return baseRowHeights.slice();
+
+  const floorHeights = enforceMergedCellMinHeights(
+    singleRowMinHeights.map((h) => Math.max(lineH, Math.ceil((h - 0.5) / lineH) * lineH)),
+    mergedCells,
+    lineH,
+  );
+  const minTotal = floorHeights.reduce((s, h) => s + h, 0);
+  const maxAllowed = Math.max(
+    minTotal,
+    Math.floor(Math.max(0, maxContentH - tableY) / lineH) * lineH,
+  );
+  const snappedTarget = Math.max(
+    minTotal,
+    Math.min(maxAllowed, Math.round(targetTotalHeight / lineH) * lineH),
+  );
+
+  const scale = snappedTarget / baseSum;
+  const exacts = baseRowHeights.map((h, i) => Math.max(floorHeights[i], h * scale));
+  const out = exacts.map((e, i) =>
+    Math.max(floorHeights[i], Math.round(e / lineH) * lineH),
+  );
+
+  let currentTotal = out.reduce((s, h) => s + h, 0);
+
+  // Add 27px steps to rows most below their proportional target
+  while (currentTotal < snappedTarget) {
+    let bestIdx = -1;
+    let bestDeficit = -Infinity;
+    for (let i = 0; i < count; i += 1) {
+      const deficit = exacts[i] - out[i];
+      if (deficit > bestDeficit) {
+        bestDeficit = deficit;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    out[bestIdx] += lineH;
+    currentTotal += lineH;
+  }
+
+  // Remove 27px steps from rows most above their proportional target (respecting floors & merges)
+  while (currentTotal > snappedTarget) {
+    let bestIdx = -1;
+    let bestSurplus = -Infinity;
+    for (let i = 0; i < count; i += 1) {
+      const rowFloor = getMinAllowedRowHeight(
+        i,
+        out,
+        singleRowMinHeights,
+        mergedCells,
+        lineH,
+      );
+      if (out[i] - lineH < rowFloor) continue;
+      const surplus = out[i] - exacts[i];
+      if (surplus > bestSurplus) {
+        bestSurplus = surplus;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    out[bestIdx] -= lineH;
+    currentTotal -= lineH;
+  }
+
+  return enforceMergedCellMinHeights(out, mergedCells, lineH);
+}
+
+/**
+ * Computes non-overlapping horizontal divider segments for the bottom edge of row `rowIndex`,
+ * automatically skipping columns that are spanned through by a vertically merged cell.
+ */
+export function getRowDividerSegments(
+  table: NotebookPageTable,
+  rowIndex: number,
+  colLefts: readonly number[],
+  colWidths: readonly number[],
+): Array<{left: number; width: number}> {
+  if (rowIndex < 0 || rowIndex >= table.rows.length - 1) return [];
+  const colCount = colWidths.length;
+  const blocked = new Array<boolean>(colCount).fill(false);
+
+  for (let r = 0; r <= rowIndex; r += 1) {
+    const row = table.rows[r];
+    if (!row) continue;
+    for (let c = 0; c < colCount; c += 1) {
+      const cell = row[c];
+      if (!cell || cell.mergedInto) continue;
+      const {rowSpan, colSpan} = getCellSpan(cell);
+      if (r + rowSpan - 1 > rowIndex) {
+        const cEnd = Math.min(colCount - 1, c + colSpan - 1);
+        for (let cc = c; cc <= cEnd; cc += 1) blocked[cc] = true;
+      }
+    }
+  }
+
+  const segments: Array<{left: number; width: number}> = [];
+  let start = -1;
+  for (let c = 0; c < colCount; c += 1) {
+    if (!blocked[c]) {
+      if (start === -1) start = c;
+    } else if (start !== -1) {
+      const left = colLefts[start] ?? 0;
+      let width = 0;
+      for (let k = start; k < c; k += 1) width += colWidths[k] ?? 0;
+      if (width > 0) segments.push({left, width});
+      start = -1;
+    }
+  }
+  if (start !== -1) {
+    const left = colLefts[start] ?? 0;
+    let width = 0;
+    for (let k = start; k < colCount; k += 1) width += colWidths[k] ?? 0;
+    if (width > 0) segments.push({left, width});
+  }
+  return segments;
+}
+
+/**
+ * Computes non-overlapping vertical divider segments for the right edge of column `colIndex`,
+ * automatically skipping rows that are spanned through by a horizontally merged cell.
+ */
+export function getColDividerSegments(
+  table: NotebookPageTable,
+  colIndex: number,
+  rowTops: readonly number[],
+  rowHeights: readonly number[],
+): Array<{top: number; height: number}> {
+  if (colIndex < 0 || colIndex >= table.colWidths.length - 1) return [];
+  const rowCount = rowHeights.length;
+  const blocked = new Array<boolean>(rowCount).fill(false);
+
+  for (let r = 0; r < rowCount; r += 1) {
+    const row = table.rows[r];
+    if (!row) continue;
+    for (let c = 0; c <= colIndex; c += 1) {
+      const cell = row[c];
+      if (!cell || cell.mergedInto) continue;
+      const {rowSpan, colSpan} = getCellSpan(cell);
+      if (c + colSpan - 1 > colIndex) {
+        const rEnd = Math.min(rowCount - 1, r + rowSpan - 1);
+        for (let rr = r; rr <= rEnd; rr += 1) blocked[rr] = true;
+      }
+    }
+  }
+
+  const segments: Array<{top: number; height: number}> = [];
+  let start = -1;
+  for (let r = 0; r < rowCount; r += 1) {
+    if (!blocked[r]) {
+      if (start === -1) start = r;
+    } else if (start !== -1) {
+      const top = rowTops[start] ?? 0;
+      let height = 0;
+      for (let k = start; k < r; k += 1) height += rowHeights[k] ?? 0;
+      if (height > 0) segments.push({top, height});
+      start = -1;
+    }
+  }
+  if (start !== -1) {
+    const top = rowTops[start] ?? 0;
+    let height = 0;
+    for (let k = start; k < rowCount; k += 1) height += rowHeights[k] ?? 0;
+    if (height > 0) segments.push({top, height});
+  }
+  return segments;
+}
+
+/**
+ * Returns undefined when every row height matches the default 27px so `.ntb` stays compact.
+ */
+export function normalizeRowHeightsForStorage(
+  heights: readonly number[] | undefined,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] | undefined {
+  if (!heights || heights.length === 0) return undefined;
+  return heights.some((h) => h !== lineH) ? heights.slice() : undefined;
 }
 
 /**

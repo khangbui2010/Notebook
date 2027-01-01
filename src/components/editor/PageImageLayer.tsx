@@ -82,6 +82,8 @@ interface PageImageVisualsProps {
   layer: 'above' | 'below';
   selectedImageId: string | null;
   previewRect: {imageId: string; x: number; y: number; width: number; height: number} | null;
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
   getAssetUrl: (assetId: string) => string | null;
   onSelectImage: (imageId: string) => void;
   onStartMove: (event: React.PointerEvent, img: NotebookPageImage) => void;
@@ -95,6 +97,8 @@ export const PageImageVisuals: React.FC<PageImageVisualsProps> = ({
   layer,
   selectedImageId,
   previewRect,
+  maskedIds,
+  offsetYById,
   getAssetUrl,
   onSelectImage,
   onStartMove,
@@ -111,24 +115,31 @@ export const PageImageVisuals: React.FC<PageImageVisualsProps> = ({
       {filtered.map((img) => {
         const url = getAssetUrl(img.assetId);
         if (!url) return null;
-        const rect = previewRect && previewRect.imageId === img.id ? previewRect : img;
+        const isMasked = maskedIds?.has(img.id) ?? false;
+        const isPreviewing = Boolean(previewRect && previewRect.imageId === img.id);
+        const rect = isPreviewing && previewRect ? previewRect : img;
+        const offsetYPx = isPreviewing ? 0 : offsetYById?.get(img.id) ?? 0;
         const isSelected = selectedImageId === img.id;
 
         return (
           <div
             key={img.id}
             data-image-id={img.id}
+            aria-hidden={isMasked || undefined}
             className={`absolute select-none ${
-              layer === 'above' ? 'pointer-events-auto cursor-move' : 'pointer-events-none'
+              layer === 'above' && !isMasked
+                ? 'pointer-events-auto cursor-move'
+                : 'pointer-events-none'
             } ${isSelected ? 'opacity-100' : ''}`}
             style={{
               left: `${rect.x * 100}%`,
-              top: `${rect.y * 100}%`,
+              top: `calc(${rect.y * 100}% + ${offsetYPx}px)`,
               width: `${rect.width * 100}%`,
               height: `${rect.height * 100}%`,
+              visibility: isMasked ? 'hidden' : 'visible',
             }}
             onPointerDown={
-              layer === 'above'
+              layer === 'above' && !isMasked
                 ? (e) => {
                     e.stopPropagation();
                     onSelectImage(img.id);

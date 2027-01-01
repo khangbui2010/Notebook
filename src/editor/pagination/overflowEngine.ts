@@ -6,6 +6,7 @@ import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
+  createBlockId,
   createEmptyContent,
   type NotebookPaperStyle,
 } from '../../types/notebook';
@@ -13,6 +14,7 @@ import {CORNELL_GEOMETRY} from '../../utils/paperStyles';
 import {LineScale} from '../extensions/lineScale';
 import {renderLatexIntoElement} from '../extensions/math';
 import {dedupeBlockIdsAcrossChunks} from '../../utils/tocTree';
+import type {CornellMidSplitContinuation} from '../../utils/cornellPairs';
 
 function hydrateMeasureMath(root: HTMLElement, lineSpacing: number): void {
   const inlineEls = root.querySelectorAll<HTMLElement>('.ntb-math-inline');
@@ -193,14 +195,62 @@ function findFittingSplitPos(
  * Guarantees zero lost characters, zero clipped lines, and zero broken words
  * (unless a single unbroken word exceeds a whole page).
  */
-export function splitDocIntoA5Pages(
+function extractMidParagraphSplits(chunks: JSONContent[]): {
+  chunks: JSONContent[];
+  midSplits: CornellMidSplitContinuation[];
+} {
+  if (chunks.length <= 1) return {chunks, midSplits: []};
+
+  const isEmptyNode = (node: JSONContent | undefined): boolean => {
+    if (!node || node.type !== 'paragraph') return !node;
+    if (!Array.isArray(node.content) || node.content.length === 0) return true;
+    return node.content.every((c) => c.type === 'text' && (!c.text || c.text.length === 0));
+  };
+
+  const firstNonEmptyChunkById = new Map<string, number>();
+  const midSplits: CornellMidSplitContinuation[] = [];
+  const nextChunks = chunks.map((chunk, chunkIdx) => {
+    if (!Array.isArray(chunk.content)) return chunk;
+    let changed = false;
+    const nextContent = chunk.content.map((node) => {
+      const bid = node?.attrs?.blockId;
+      if (typeof bid !== 'string' || !bid) return node;
+      if (isEmptyNode(node)) return node;
+      const prevChunk = firstNonEmptyChunkById.get(bid);
+      if (prevChunk === undefined) {
+        firstNonEmptyChunkById.set(bid, chunkIdx);
+        return node;
+      }
+      // Same non-empty block split across pages: assign fresh continuation blockId
+      const continuationBlockId = createBlockId();
+      midSplits.push({
+        chunkIndex: chunkIdx,
+        sourceBlockId: bid,
+        continuationBlockId,
+      });
+      changed = true;
+      return {
+        ...node,
+        attrs: {
+          ...node.attrs,
+          blockId: continuationBlockId,
+        },
+      };
+    });
+    return changed ? {...chunk, content: nextContent} : chunk;
+  });
+
+  return {chunks: nextChunks, midSplits};
+}
+
+export function splitDocIntoA5PagesWithSplits(
   contentJson: JSONContent,
   schema: Schema,
   showRedMargin: boolean,
   lineSpacing = A5_LINE_HEIGHT_PX,
   maxHeight = A5_CONTENT_HEIGHT_PX,
   paperStyle: NotebookPaperStyle = 'lined',
-): JSONContent[] {
+): {chunks: JSONContent[]; midSplits: CornellMidSplitContinuation[]} {
   const effectiveMaxHeight =
     paperStyle === 'cornell' ? Math.min(maxHeight, CORNELL_GEOMETRY.bodyHeightPx) : maxHeight;
   const host = createMeasurementHost(showRedMargin, lineSpacing, effectiveMaxHeight, paperStyle);
@@ -315,7 +365,35 @@ export function splitDocIntoA5Pages(
     host.cleanup();
   }
 
-  return result.length > 0 ? dedupeBlockIdsAcrossChunks(result) : [createEmptyContent()];
+  if (result.length === 0) {
+    return {chunks: [createEmptyContent()], midSplits: []};
+  }
+  if (paperStyle === 'cornell' && result.length > 1) {
+    const withSplits = extractMidParagraphSplits(result);
+    return {
+      chunks: dedupeBlockIdsAcrossChunks(withSplits.chunks),
+      midSplits: withSplits.midSplits,
+    };
+  }
+  return {chunks: dedupeBlockIdsAcrossChunks(result), midSplits: []};
+}
+
+export function splitDocIntoA5Pages(
+  contentJson: JSONContent,
+  schema: Schema,
+  showRedMargin: boolean,
+  lineSpacing = A5_LINE_HEIGHT_PX,
+  maxHeight = A5_CONTENT_HEIGHT_PX,
+  paperStyle: NotebookPaperStyle = 'lined',
+): JSONContent[] {
+  return splitDocIntoA5PagesWithSplits(
+    contentJson,
+    schema,
+    showRedMargin,
+    lineSpacing,
+    maxHeight,
+    paperStyle,
+  ).chunks;
 }
 
 /**

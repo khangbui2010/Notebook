@@ -23,6 +23,8 @@ const META_KIND_LABEL: Record<SearchMetaKind, string> = {
   floatCode: 'Khối code',
   floatMath: 'Công thức',
   graphTitle: 'Đồ thị',
+  cornellCue: 'Câu hỏi',
+  cornellSummary: 'Tóm tắt',
 };
 
 export const SearchBar: React.FC<SearchBarProps> = ({

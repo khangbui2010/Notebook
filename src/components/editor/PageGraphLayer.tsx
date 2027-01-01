@@ -346,6 +346,8 @@ interface PageGraphVisualsProps {
   graphs: NotebookPageGraph[];
   layer: 'above' | 'below';
   previewRect: {graphId: string; x: number; y: number; width: number; height: number} | null;
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
   onSelectGraph: (graphId: string) => void;
   onEditGraph: (graph: NotebookPageGraph) => void;
   onStartMove: (event: React.PointerEvent, graph: NotebookPageGraph) => void;
@@ -355,6 +357,8 @@ export const PageGraphVisuals: React.FC<PageGraphVisualsProps> = ({
   graphs,
   layer,
   previewRect,
+  maskedIds,
+  offsetYById,
   onSelectGraph,
   onEditGraph,
   onStartMove,
@@ -369,24 +373,31 @@ export const PageGraphVisuals: React.FC<PageGraphVisualsProps> = ({
       }`}
     >
       {filtered.map((graph) => {
-        const rect = previewRect && previewRect.graphId === graph.id ? previewRect : graph;
+        const isMasked = maskedIds?.has(graph.id) ?? false;
+        const isPreviewing = Boolean(previewRect && previewRect.graphId === graph.id);
+        const rect = isPreviewing && previewRect ? previewRect : graph;
+        const offsetYPx = isPreviewing ? 0 : offsetYById?.get(graph.id) ?? 0;
         const wPx = rect.width * A5_PAGE_WIDTH_PX;
         const hPx = rect.height * A5_PAGE_HEIGHT_PX;
         return (
           <div
             key={graph.id}
             data-graph-id={graph.id}
+            aria-hidden={isMasked || undefined}
             className={`absolute select-none ${
-              layer === 'above' ? 'pointer-events-auto cursor-move' : 'pointer-events-none'
+              layer === 'above' && !isMasked
+                ? 'pointer-events-auto cursor-move'
+                : 'pointer-events-none'
             }`}
             style={{
               left: `${rect.x * 100}%`,
-              top: `${rect.y * 100}%`,
+              top: `calc(${rect.y * 100}% + ${offsetYPx}px)`,
               width: `${rect.width * 100}%`,
               height: `${rect.height * 100}%`,
+              visibility: isMasked ? 'hidden' : 'visible',
             }}
             onPointerDown={
-              layer === 'above'
+              layer === 'above' && !isMasked
                 ? (e) => {
                     e.stopPropagation();
                     onSelectGraph(graph.id);
@@ -395,7 +406,7 @@ export const PageGraphVisuals: React.FC<PageGraphVisualsProps> = ({
                 : undefined
             }
             onDoubleClick={
-              layer === 'above'
+              layer === 'above' && !isMasked
                 ? (e) => {
                     e.stopPropagation();
                     onEditGraph(graph);

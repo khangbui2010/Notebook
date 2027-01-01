@@ -23,9 +23,18 @@ import {
 } from '../../types/notebook';
 import {
   CORNELL_GEOMETRY,
-  layoutCornellCues,
   resolvePagePaperStyle,
 } from '../../utils/paperStyles';
+import {
+  collectPageCornellBlockRects,
+  getCornellPairAdjacencyFlags,
+  isCueAnswerHidden,
+  layoutCornellPairs,
+  resolveCornellBlocksAndPairs,
+  resolveCornellCueRanges,
+  type CornellPairBlockBounds,
+  type PlacedCornellPair,
+} from '../../utils/cornellPairs';
 import {
   getCellSpan,
   getReadableCellInkColor,
@@ -396,8 +405,10 @@ const PrintImageLayer: React.FC<{
   images: NotebookPageImage[];
   layer: 'above' | 'below';
   getAssetUrl: (assetId: string) => string | null;
-}> = ({images, layer, getAssetUrl}) => {
-  const filtered = images.filter((img) => img.layer === layer);
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
+}> = ({images, layer, getAssetUrl, maskedIds, offsetYById}) => {
+  const filtered = images.filter((img) => img.layer === layer && !maskedIds?.has(img.id));
   if (filtered.length === 0) return null;
 
   return (
@@ -408,6 +419,7 @@ const PrintImageLayer: React.FC<{
       {filtered.map((img) => {
         const url = getAssetUrl(img.assetId);
         if (!url) return null;
+        const offsetYPx = offsetYById?.get(img.id) ?? 0;
         return (
           <img
             key={img.id}
@@ -417,7 +429,7 @@ const PrintImageLayer: React.FC<{
             style={{
               position: 'absolute',
               left: `${img.x * 100}%`,
-              top: `${img.y * 100}%`,
+              top: `calc(${img.y * 100}% + ${offsetYPx}px)`,
               width: `${img.width * 100}%`,
               height: `${img.height * 100}%`,
               objectFit: 'contain',
@@ -435,13 +447,17 @@ const PrintTableItem: React.FC<{
   revealRedactions: boolean;
 }> = ({table, revealRedactions}) => {
   const [rowHeights, setRowHeights] = useState<number[]>(() =>
-    table.rows.map(() => A5_LINE_HEIGHT_PX),
+    table.rows.map((_, i) => table.rowHeights?.[i] ?? A5_LINE_HEIGHT_PX),
   );
   const measureRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   useLayoutEffect(() => {
-    const nextHeights = table.rows.map((row) => {
-      let maxH = A5_LINE_HEIGHT_PX;
+    const nextHeights = table.rows.map((row, rIdx) => {
+      const customH = table.rowHeights?.[rIdx];
+      let maxH =
+        typeof customH === 'number' && Number.isFinite(customH) && customH > 0
+          ? Math.max(1, Math.round(customH / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX
+          : A5_LINE_HEIGHT_PX;
       for (const cell of row) {
         if (!cell || cell.mergedInto) continue;
         const {rowSpan} = getCellSpan(cell);
@@ -576,8 +592,11 @@ const PrintTableItem: React.FC<{
 const PrintTableLayer: React.FC<{
   tables: NotebookPageTable[];
   revealRedactions: boolean;
-}> = ({tables, revealRedactions}) => {
-  if (tables.length === 0) return null;
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
+}> = ({tables, revealRedactions, maskedIds, offsetYById}) => {
+  const visibleTables = tables.filter((t) => !maskedIds?.has(t.id));
+  if (visibleTables.length === 0) return null;
   return (
     <div
       className="pointer-events-none absolute left-0 right-0 overflow-hidden"
@@ -587,13 +606,17 @@ const PrintTableLayer: React.FC<{
         zIndex: 6,
       }}
     >
-      {tables.map((table) => (
-        <PrintTableItem
-          key={table.id}
-          table={table}
-          revealRedactions={revealRedactions}
-        />
-      ))}
+      {visibleTables.map((table) => {
+        const offsetYPx = offsetYById?.get(table.id) ?? 0;
+        const shifted = offsetYPx ? {...table, y: table.y + offsetYPx} : table;
+        return (
+          <PrintTableItem
+            key={table.id}
+            table={shifted}
+            revealRedactions={revealRedactions}
+          />
+        );
+      })}
     </div>
   );
 };
@@ -601,34 +624,39 @@ const PrintTableLayer: React.FC<{
 const PrintGraphLayer: React.FC<{
   graphs: NotebookPageGraph[];
   layer: 'above' | 'below';
-}> = ({graphs, layer}) => {
-  const filtered = graphs.filter((g) => g.layer === layer);
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
+}> = ({graphs, layer, maskedIds, offsetYById}) => {
+  const filtered = graphs.filter((g) => g.layer === layer && !maskedIds?.has(g.id));
   if (filtered.length === 0) return null;
   return (
     <div
       className="pointer-events-none absolute inset-0 overflow-hidden"
       style={{zIndex: layer === 'below' ? 1 : 5}}
     >
-      {filtered.map((graph) => (
-        <div
-          key={graph.id}
-          style={{
-            position: 'absolute',
-            left: `${graph.x * 100}%`,
-            top: `${graph.y * 100}%`,
-            width: `${graph.width * 100}%`,
-            height: `${graph.height * 100}%`,
-          }}
-        >
-          <GraphSvg
-            graph={graph}
-            width={graph.width * A5_PAGE_WIDTH_PX}
-            height={graph.height * A5_PAGE_HEIGHT_PX}
-            printMode
-            clipIdSuffix={`print-${graph.id}`}
-          />
-        </div>
-      ))}
+      {filtered.map((graph) => {
+        const offsetYPx = offsetYById?.get(graph.id) ?? 0;
+        return (
+          <div
+            key={graph.id}
+            style={{
+              position: 'absolute',
+              left: `${graph.x * 100}%`,
+              top: `calc(${graph.y * 100}% + ${offsetYPx}px)`,
+              width: `${graph.width * 100}%`,
+              height: `${graph.height * 100}%`,
+            }}
+          >
+            <GraphSvg
+              graph={graph}
+              width={graph.width * A5_PAGE_WIDTH_PX}
+              height={graph.height * A5_PAGE_HEIGHT_PX}
+              printMode
+              clipIdSuffix={`print-${graph.id}`}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 };
@@ -646,8 +674,13 @@ const PrintMathFloatItem: React.FC<{latex: string}> = ({latex}) => {
   );
 };
 
-const PrintFloatLayer: React.FC<{floats: NotebookPageFloat[]}> = ({floats}) => {
-  if (floats.length === 0) return null;
+const PrintFloatLayer: React.FC<{
+  floats: NotebookPageFloat[];
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
+}> = ({floats, maskedIds, offsetYById}) => {
+  const visibleFloats = floats.filter((f) => !maskedIds?.has(f.id));
+  if (visibleFloats.length === 0) return null;
   return (
     <div
       className="pointer-events-none absolute left-0 right-0 overflow-hidden"
@@ -657,7 +690,8 @@ const PrintFloatLayer: React.FC<{floats: NotebookPageFloat[]}> = ({floats}) => {
         zIndex: 7,
       }}
     >
-      {floats.map((fl) => {
+      {visibleFloats.map((fl) => {
+        const offsetYPx = offsetYById?.get(fl.id) ?? 0;
         const safeLang = ALLOWED_CODE_LANGUAGES.has(fl.kind === 'code' ? fl.language : 'plaintext')
           ? fl.kind === 'code'
             ? fl.language
@@ -670,7 +704,7 @@ const PrintFloatLayer: React.FC<{floats: NotebookPageFloat[]}> = ({floats}) => {
             style={{
               position: 'absolute',
               left: `${fl.x}px`,
-              top: `${fl.y}px`,
+              top: `${fl.y + offsetYPx}px`,
               width: `${fl.width}px`,
             }}
           >
@@ -726,8 +760,8 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
   const isCornell = paperStyle === 'cornell';
   const cornellNotesRef = useRef<HTMLDivElement>(null);
   const cornellLabelRef = useRef<HTMLDivElement>(null);
-  const [cueLayout, setCueLayout] = useState<{
-    placed: Array<{id: string; top: number; text: string}>;
+  const [pairLayout, setPairLayout] = useState<{
+    placed: PlacedCornellPair[];
     orphaned: CornellCueItem[];
   }>({placed: [], orphaned: []});
 
@@ -735,47 +769,88 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
     if (!isCornell) return;
     const cues = page.cornell?.cues ?? [];
     if (cues.length === 0) {
-      setCueLayout({placed: [], orphaned: []});
+      setPairLayout({placed: [], orphaned: []});
       return;
     }
     const container = cornellNotesRef.current;
     if (!container) return;
     const baseRect = container.getBoundingClientRect();
-    const labelHeight = cornellLabelRef.current?.getBoundingClientRect().height ?? 20;
-    const anchorTopById = new Map<string, number>();
+    const labelHeight = cornellLabelRef.current?.getBoundingClientRect().height ?? 27;
+    const ranges = resolveCornellCueRanges(page.content, cues);
+    const pmEl = container.querySelector<HTMLElement>('.ProseMirror');
+    const children = pmEl
+      ? Array.from(pmEl.children).filter((el): el is HTMLElement => el instanceof HTMLElement)
+      : [];
+    const boundsByCueId = new Map<string, CornellPairBlockBounds>();
 
-    for (const cue of cues) {
-      if (!cue.anchorBlockId) continue;
-      const escaped =
-        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-          ? CSS.escape(cue.anchorBlockId)
-          : cue.anchorBlockId.replace(/"/g, '\\"');
-      const target = container.querySelector<HTMLElement>(`[data-block-id="${escaped}"]`);
-      if (!target) continue;
-      const rawTop = Math.max(0, Math.round(target.getBoundingClientRect().top - baseRect.top));
-      anchorTopById.set(cue.id, rawTop);
+    for (const range of ranges) {
+      let minTop = Number.POSITIVE_INFINITY;
+      let maxBottom = Number.NEGATIVE_INFINITY;
+      for (let idx = range.startIndex; idx <= range.endIndex; idx += 1) {
+        const target = children[idx];
+        if (!target) continue;
+        const rect = target.getBoundingClientRect();
+        const topPx = Math.max(0, Math.round(rect.top - baseRect.top));
+        const bottomPx = Math.max(topPx + 1, Math.round(rect.bottom - baseRect.top));
+        if (topPx < minTop) minTop = topPx;
+        if (bottomPx > maxBottom) maxBottom = bottomPx;
+      }
+      if (Number.isFinite(minTop) && Number.isFinite(maxBottom)) {
+        boundsByCueId.set(range.cue.id, {top: minTop, bottom: maxBottom});
+      }
     }
 
-    const orphanCount = cues.filter((c) => !anchorTopById.has(c.id)).length;
+    const orphanCount = cues.filter((c) => c.unlinked || !boundsByCueId.has(c.id)).length;
     const reservedBottom =
       (orphanCount > 0 ? orphanCount * 20 + 18 : 0) + (page.cornell?.cueText ? 44 : 0);
 
-    const laid = layoutCornellCues(cues, anchorTopById, {
-      minTopPx: Math.max(18, Math.ceil(labelHeight) + 2),
+    const laid = layoutCornellPairs(cues, boundsByCueId, {
+      lineHeightPx: A5_LINE_HEIGHT_PX,
+      minCueTopPx: Math.max(A5_LINE_HEIGHT_PX, Math.ceil(labelHeight)),
       maxBottomPx: CORNELL_GEOMETRY.bodyHeightPx - reservedBottom,
-      defaultHeightPx: 22,
-      gapPx: 3,
+      defaultCueHeightPx: A5_LINE_HEIGHT_PX,
+      gapPx: 0,
     });
 
-    setCueLayout({
-      placed: laid.placed.map((p) => ({
-        id: p.cue.id,
-        top: p.renderY,
-        text: p.cue.text,
-      })),
+    setPairLayout({
+      placed: laid.placed,
       orphaned: laid.orphaned,
     });
   }, [isCornell, page.cornell?.cues, page.cornell?.cueText, page.content]);
+
+  const cornellBlockResolution = useMemo(() => {
+    if (!isCornell || pairLayout.placed.length === 0) {
+      return resolveCornellBlocksAndPairs(pairLayout.placed, [], page.cornell?.notesHidden);
+    }
+    const blocks = collectPageCornellBlockRects(page);
+    return resolveCornellBlocksAndPairs(pairLayout.placed, blocks, page.cornell?.notesHidden, {
+      lineHeightPx: A5_LINE_HEIGHT_PX,
+      maxBottomPx: CORNELL_GEOMETRY.bodyHeightPx,
+    });
+  }, [isCornell, pairLayout.placed, page]);
+
+  const effectivePairs = isCornell ? cornellBlockResolution.pairs : pairLayout.placed;
+  const effectiveFrameAdjacency = useMemo(
+    () =>
+      isCornell
+        ? getCornellPairAdjacencyFlags(
+            effectivePairs.map((p) => ({top: p.frameTop, bottom: p.frameBottom})),
+          )
+        : [],
+    [isCornell, effectivePairs],
+  );
+  const effectiveCueAdjacency = useMemo(
+    () =>
+      isCornell
+        ? getCornellPairAdjacencyFlags(
+            effectivePairs.map((p) => ({
+              top: p.cueRenderY,
+              bottom: p.cueRenderY + Math.max(A5_LINE_HEIGHT_PX, p.frameBottom - p.frameTop),
+            })),
+          )
+        : [],
+    [isCornell, effectivePairs],
+  );
 
   const sheetStyle = {
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
@@ -789,8 +864,19 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
       className={`notebook-sheet ntb-print-page paper-${paperStyle} ${showRedMargin && !isCornell ? '' : 'no-margin'}`}
       style={sheetStyle}
     >
-      <PrintImageLayer images={pageImages} layer="below" getAssetUrl={getAssetUrl} />
-      <PrintGraphLayer graphs={page.graphs ?? []} layer="below" />
+      <PrintImageLayer
+        images={pageImages}
+        layer="below"
+        getAssetUrl={getAssetUrl}
+        maskedIds={isCornell ? cornellBlockResolution.maskedImageIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.imageOffsetYById : undefined}
+      />
+      <PrintGraphLayer
+        graphs={page.graphs ?? []}
+        layer="below"
+        maskedIds={isCornell ? cornellBlockResolution.maskedGraphIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.graphOffsetYById : undefined}
+      />
 
       <div
         className="relative z-[3] h-1 w-full shrink-0"
@@ -856,23 +942,57 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
               <div ref={cornellLabelRef} className="ntb-cornell-label">
                 Câu hỏi / Từ khóa
               </div>
-              {cueLayout.placed.map((cue) => (
+              {effectivePairs.map(({cue, frameTop, frameBottom, cueRenderY}, idx) => (
                 <div
                   key={cue.id}
-                  className="ntb-cornell-cue-item"
-                  style={{top: `${cue.top}px`}}
+                  className={`ntb-cornell-cue-card px-1.5 py-1 ${
+                    cue.isContinuation ? 'is-continuation' : ''
+                  } ${effectiveCueAdjacency[idx]?.touchingPrev ? 'is-touching-prev' : ''} ${
+                    effectiveCueAdjacency[idx]?.touchingNext ? 'is-touching-next' : ''
+                  }`}
+                  style={{
+                    top: `${cueRenderY}px`,
+                    minHeight: `${Math.max(A5_LINE_HEIGHT_PX, frameBottom - frameTop)}px`,
+                    fontFamily: 'var(--notebook-default-font)',
+                    fontSize: '12.5px',
+                    lineHeight: '18px',
+                  }}
                 >
-                  <span className="ntb-cornell-cue-dot" />
-                  <span className="ntb-cornell-cue-text">{cue.text}</span>
+                  {cue.isContinuation ? (
+                    <span className="ntb-cornell-cue-text ntb-cornell-cue-cont-text">
+                      {cue.text || 'Câu hỏi'} <span className="italic opacity-80">(tiếp)</span>
+                    </span>
+                  ) : (
+                    <span className="ntb-cornell-cue-text">{cue.text}</span>
+                  )}
                 </div>
               ))}
-              {(cueLayout.orphaned.length > 0 || page.cornell?.cueText) ? (
+              {pairLayout.orphaned
+                .filter((cue) => cue.unlinked && typeof cue.unlinkedTopPx === 'number')
+                .map((cue) => (
+                  <div
+                    key={cue.id}
+                    className="ntb-cornell-cue-card is-unlinked px-1.5 py-0.5"
+                    style={{
+                      top: `${cue.unlinkedTopPx}px`,
+                      fontFamily: 'var(--notebook-default-font)',
+                      fontSize: '12.5px',
+                      lineHeight: '18px',
+                    }}
+                  >
+                    <span className="ntb-cornell-cue-text">{cue.text}</span>
+                  </div>
+                ))}
+              {(pairLayout.orphaned.some((cue) => !(cue.unlinked && typeof cue.unlinkedTopPx === 'number')) ||
+                page.cornell?.cueText) ? (
                 <div className="ntb-cornell-legacy-cue">
-                  {cueLayout.orphaned.map((cue) => (
-                    <div key={cue.id} className="ntb-cornell-orphan-print">
-                      {cue.text}
-                    </div>
-                  ))}
+                  {pairLayout.orphaned
+                    .filter((cue) => !(cue.unlinked && typeof cue.unlinkedTopPx === 'number'))
+                    .map((cue) => (
+                      <div key={cue.id} className="ntb-cornell-orphan-print">
+                        {cue.text}
+                      </div>
+                    ))}
                   {page.cornell?.cueText ? <div>{page.cornell.cueText}</div> : null}
                 </div>
               ) : null}
@@ -883,8 +1003,38 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
               className="ntb-cornell-notes-area notebook-lined-area relative flex-1 overflow-hidden"
               style={{height: `${CORNELL_GEOMETRY.bodyHeightPx}px`}}
             >
+              {effectivePairs.map(({cue, frameTop, frameBottom}, idx) => (
+                <div
+                  key={`frame-${cue.id}`}
+                  className={`ntb-cornell-pair-frame ${cue.isContinuation ? 'is-continuation' : ''} ${
+                    effectiveFrameAdjacency[idx]?.touchingPrev ? 'is-touching-prev' : ''
+                  } ${effectiveFrameAdjacency[idx]?.touchingNext ? 'is-touching-next' : ''}`}
+                  style={{
+                    top: `${frameTop}px`,
+                    height: `${Math.max(A5_LINE_HEIGHT_PX, frameBottom - frameTop)}px`,
+                  }}
+                />
+              ))}
               <div className="ProseMirror">{renderPageBlocks(page.content, revealRedactions)}</div>
-              {page.cornell?.notesHidden && !revealRedactions && (
+              {!revealRedactions &&
+                effectivePairs.map(({cue, frameTop, frameBottom}, idx) => {
+                  if (!isCueAnswerHidden(cue, page.cornell?.notesHidden)) return null;
+                  return (
+                    <div
+                      key={`mask-${cue.id}`}
+                      className={`ntb-cornell-answer-mask ${
+                        effectiveFrameAdjacency[idx]?.touchingPrev ? 'is-touching-prev' : ''
+                      } ${effectiveFrameAdjacency[idx]?.touchingNext ? 'is-touching-next' : ''}`}
+                      style={{
+                        top: `${frameTop}px`,
+                        height: `${Math.max(A5_LINE_HEIGHT_PX, frameBottom - frameTop)}px`,
+                      }}
+                    >
+                      <span>Đáp án đã che</span>
+                    </div>
+                  );
+                })}
+              {effectivePairs.length === 0 && page.cornell?.notesHidden && !revealRedactions && (
                 <div className="ntb-cornell-notes-mask">
                   <span>Đã che cột ghi chú để ôn tập</span>
                 </div>
@@ -916,10 +1066,30 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
         </span>
       </footer>
 
-      <PrintImageLayer images={pageImages} layer="above" getAssetUrl={getAssetUrl} />
-      <PrintGraphLayer graphs={page.graphs ?? []} layer="above" />
-      <PrintTableLayer tables={page.tables ?? []} revealRedactions={revealRedactions} />
-      <PrintFloatLayer floats={page.floats ?? []} />
+      <PrintImageLayer
+        images={pageImages}
+        layer="above"
+        getAssetUrl={getAssetUrl}
+        maskedIds={isCornell ? cornellBlockResolution.maskedImageIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.imageOffsetYById : undefined}
+      />
+      <PrintGraphLayer
+        graphs={page.graphs ?? []}
+        layer="above"
+        maskedIds={isCornell ? cornellBlockResolution.maskedGraphIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.graphOffsetYById : undefined}
+      />
+      <PrintTableLayer
+        tables={page.tables ?? []}
+        revealRedactions={revealRedactions}
+        maskedIds={isCornell ? cornellBlockResolution.maskedTableIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.tableOffsetYById : undefined}
+      />
+      <PrintFloatLayer
+        floats={page.floats ?? []}
+        maskedIds={isCornell ? cornellBlockResolution.maskedFloatIds : undefined}
+        offsetYById={isCornell ? cornellBlockResolution.floatOffsetYById : undefined}
+      />
     </article>
   );
 };

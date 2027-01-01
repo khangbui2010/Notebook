@@ -1,6 +1,6 @@
 import {getSchema} from '@tiptap/core';
 import type {Editor, JSONContent} from '@tiptap/react';
-import {FilePlus2, FolderTree, MoveUpRight} from 'lucide-react';
+import {FilePlus2, FolderTree, HelpCircle, MoveUpRight} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddToTocPopup} from './components/editor/AddToTocPopup';
 import {
@@ -49,7 +49,10 @@ import {createNotebookExtensions} from './editor/extensions';
 import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
 import {serializePresetMarks, type PresetMarkJson} from './editor/extensions/presetMarks';
-import {splitDocIntoA5Pages} from './editor/pagination/overflowEngine';
+import {
+  splitDocIntoA5Pages,
+  splitDocIntoA5PagesWithSplits,
+} from './editor/pagination/overflowEngine';
 import {
   estimateFloatHeightPx,
   estimateTableHeightPx,
@@ -134,12 +137,14 @@ import {
   type NotebookTableBorderStyle,
   type StoredAssetBlob,
   type StoredDraftRecord,
+  type CornellBlockAttachment,
   type StoredNotebookDraftGroup,
   type StoredTrashRecord,
   type TocItem,
 } from './types/notebook';
 import {
   applyPaperStyleToDocument,
+  CORNELL_GEOMETRY,
   getPaperWritingHeightPx,
   remapCornellCuesAcrossPages,
   remapTocAfterPageReflow,
@@ -147,6 +152,49 @@ import {
   type ApplyPaperStyleResult,
   type PaperStyleScope,
 } from './utils/paperStyles';
+import {
+  createCornellPairCue,
+  distributeCornellBlocksAcrossPages,
+  findCueForEndAtBlockIndex,
+  findOverlappingCue,
+  fitNewFloatToCornellNotes,
+  fitNewGraphToCornellNotes,
+  fitNewImageToCornellNotes,
+  fitNewTableToCornellNotes,
+  resolveCornellCueRanges,
+  setCueEndBlock,
+  type CornellMidSplitContinuation,
+} from './utils/cornellPairs';
+
+function applyCornellAttachment<T extends CornellBlockAttachment>(
+  base: T,
+  next: CornellBlockAttachment,
+): T {
+  const out = {...base};
+  if ('cornellPairId' in next) {
+    if (next.cornellPairId) out.cornellPairId = next.cornellPairId;
+    else delete out.cornellPairId;
+  }
+  if ('cornellAnchorBlockId' in next) {
+    if (next.cornellAnchorBlockId) out.cornellAnchorBlockId = next.cornellAnchorBlockId;
+    else delete out.cornellAnchorBlockId;
+  }
+  if ('cornellOffsetY' in next) {
+    if (typeof next.cornellOffsetY === 'number') out.cornellOffsetY = next.cornellOffsetY;
+    else delete out.cornellOffsetY;
+  }
+  return out;
+}
+
+function collectTopLevelBlockIds(content: JSONContent | null | undefined): string[] {
+  const ids: string[] = [];
+  if (!content || !Array.isArray(content.content)) return ids;
+  for (const node of content.content) {
+    const id = node.attrs?.blockId;
+    if (typeof id === 'string' && id) ids.push(id);
+  }
+  return ids;
+}
 import {
   applyCellStyleToRect,
   distributeTableColWidths,
@@ -313,6 +361,11 @@ export default function App() {
     inflowBlock?: InflowBlockContextTarget;
   } | null>(null);
   const [contextMenuPaperSubOpen, setContextMenuPaperSubOpen] = useState(false);
+  const [pendingCueFocus, setPendingCueFocus] = useState<{
+    pageId: string;
+    cueId: string;
+    nonce: number;
+  } | null>(null);
   const [tableCellSelection, setTableCellSelection] = useState<{
     pageId: string;
     tableId: string;
@@ -761,7 +814,7 @@ export default function App() {
         const reflowedPages: NotebookPage[] = [];
         for (const pg of doc.pages) {
           const pgStyle = resolvePagePaperStyle(pg, doc.meta.pageSettings);
-          const chunks = splitDocIntoA5Pages(
+          const {chunks, midSplits} = splitDocIntoA5PagesWithSplits(
             pg.content,
             schema,
             doc.meta.pageSettings.showRedMargin,
@@ -789,7 +842,12 @@ export default function App() {
               graphs: chunkIdx === 0 ? (pg.graphs ?? []) : [],
               floats: chunkIdx === 0 ? (pg.floats ?? []) : [],
             }));
-            reflowedPages.push(...remapCornellCuesAcrossPages(pg.cornell, splitChunkPages));
+            const cueSplit = remapCornellCuesAcrossPages(pg.cornell, splitChunkPages, midSplits);
+            reflowedPages.push(
+              ...(pgStyle === 'cornell'
+                ? distributeCornellBlocksAcrossPages(pg, cueSplit, collectTopLevelBlockIds)
+                : cueSplit),
+            );
           } else {
             reflowedPages.push(pg);
           }
@@ -1308,14 +1366,19 @@ export default function App() {
       const targetPage = current.pages[idx];
       if (!targetPage) return;
 
-      const newTable = createNewTable(rows, cols);
+      const targetStyle = resolvePagePaperStyle(targetPage, current.meta.pageSettings);
+      const isTargetCornell = targetStyle === 'cornell';
+      const rawTable = createNewTable(rows, cols);
+      const newTable = isTargetCornell ? fitNewTableToCornellNotes(rawTable) : rawTable;
       const blockWidth = newTable.colWidths.reduce((s, w) => s + w, 0);
       const blockHeight = estimateTableHeightPx(newTable);
+      const maxContentHeight = isTargetCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
       const preferredY = getPreferredInsertY({
         pageId: targetPage.id,
         blockHeight,
         activeEditor,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
       const placement = resolveSmartPlacement({
         pages: current.pages,
@@ -1325,11 +1388,12 @@ export default function App() {
         height: blockHeight,
         preferredY,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
 
       const nextPages = current.pages.slice();
       if (placement.needsNewPage) {
-        nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+        nextPages.splice(placement.targetPageIndex, 0, createBlankPage(undefined, targetStyle));
       }
       const destPage = nextPages[placement.targetPageIndex];
       if (!destPage) return;
@@ -1404,7 +1468,7 @@ export default function App() {
     (
       pageId: string,
       tableId: string,
-      next: {x: number; y: number; colWidths: number[]},
+      next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]} & CornellBlockAttachment,
     ) => {
       const current = notebookRef.current;
       if (!current) return;
@@ -1419,11 +1483,21 @@ export default function App() {
       const nextPages = current.pages.slice();
       nextPages[idx] = {
         ...nextPages[idx],
-        tables: tables.map((t) =>
-          t.id === tableId
-            ? {...t, x: next.x, y: next.y, colWidths: next.colWidths}
-            : t,
-        ),
+        tables: tables.map((t) => {
+          if (t.id !== tableId) return t;
+          const updated = applyCornellAttachment(
+            {...t, x: next.x, y: next.y, colWidths: next.colWidths},
+            next,
+          );
+          if ('rowHeights' in next) {
+            if (next.rowHeights && next.rowHeights.some((h) => h !== A5_LINE_HEIGHT_PX)) {
+              updated.rowHeights = next.rowHeights.slice();
+            } else {
+              delete updated.rowHeights;
+            }
+          }
+          return updated;
+        }),
       };
 
       const nextDoc: NotebookDocument = {
@@ -1531,9 +1605,18 @@ export default function App() {
       const newRow = table.colWidths.map(() => createEmptyCell());
       const nextRows = table.rows.slice();
       nextRows.splice(safeInsertAt, 0, newRow);
+      const nextRowHeights = table.rowHeights ? table.rowHeights.slice() : undefined;
+      if (nextRowHeights) {
+        nextRowHeights.splice(safeInsertAt, 0, A5_LINE_HEIGHT_PX);
+      }
 
       const nextTables = tables.slice();
-      nextTables[tIdx] = normalizeTableMerges({...table, y: nextY, rows: nextRows});
+      nextTables[tIdx] = normalizeTableMerges({
+        ...table,
+        y: nextY,
+        rows: nextRows,
+        ...(nextRowHeights ? {rowHeights: nextRowHeights} : {}),
+      });
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1672,8 +1755,21 @@ export default function App() {
       if (snap) history.recordBeforeChange(snap);
 
       const nextRows = table.rows.filter((_, r) => r !== rowIndex);
+      const nextRowHeights = table.rowHeights
+        ? table.rowHeights.filter((_, r) => r !== rowIndex)
+        : undefined;
+      const prunedRowHeights =
+        nextRowHeights && nextRowHeights.some((h) => h !== A5_LINE_HEIGHT_PX)
+          ? nextRowHeights
+          : undefined;
+      const nextTableObj = normalizeTableMerges({...table, rows: nextRows});
+      if (prunedRowHeights) {
+        nextTableObj.rowHeights = prunedRowHeights;
+      } else {
+        delete nextTableObj.rowHeights;
+      }
       const nextTables = tables.slice();
-      nextTables[tIdx] = normalizeTableMerges({...table, rows: nextRows});
+      nextTables[tIdx] = nextTableObj;
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1976,14 +2072,19 @@ export default function App() {
       const targetPage = current.pages[idx];
       if (!targetPage) return;
 
-      const newTable = tpl.build();
+      const targetStyle = resolvePagePaperStyle(targetPage, current.meta.pageSettings);
+      const isTargetCornell = targetStyle === 'cornell';
+      const rawTable = tpl.build();
+      const newTable = isTargetCornell ? fitNewTableToCornellNotes(rawTable) : rawTable;
       const blockWidth = newTable.colWidths.reduce((s, w) => s + w, 0);
       const blockHeight = estimateTableHeightPx(newTable);
+      const maxContentHeight = isTargetCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
       const preferredY = getPreferredInsertY({
         pageId: targetPage.id,
         blockHeight,
         activeEditor,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
       const placement = resolveSmartPlacement({
         pages: current.pages,
@@ -1993,6 +2094,7 @@ export default function App() {
         height: blockHeight,
         preferredY,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
 
       const nextPages = current.pages.slice();
@@ -2000,7 +2102,7 @@ export default function App() {
         nextPages.splice(
           placement.targetPageIndex,
           0,
-          createBlankPage(undefined, current.meta.pageSettings.paperStyle),
+          createBlankPage(undefined, targetStyle),
         );
       }
       const destPage = nextPages[placement.targetPageIndex];
@@ -2134,12 +2236,17 @@ export default function App() {
         let lastPlacedY = 0;
 
         for (let i = 0; i < addedPlacements.length; i += 1) {
-          const placement = {...addedPlacements[i]};
+          const startPage = nextPages[searchStartIdx];
+          if (!startPage) continue;
+          const startStyle = resolvePagePaperStyle(startPage, latest.meta.pageSettings);
+          const isStartCornell = startStyle === 'cornell';
+          const maxContentHeight = isStartCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
+          const placement = isStartCornell
+            ? fitNewImageToCornellNotes({...addedPlacements[i]})
+            : {...addedPlacements[i]};
           const blockW = placement.width * A5_PAGE_WIDTH_PX;
           const blockH = placement.height * A5_PAGE_HEIGHT_PX;
           const xPx = placement.x * A5_PAGE_WIDTH_PX;
-          const startPage = nextPages[searchStartIdx];
-          if (!startPage) continue;
 
           const preferredY =
             i === 0
@@ -2148,6 +2255,7 @@ export default function App() {
                   blockHeight: blockH,
                   activeEditor,
                   viewportEl: viewportContainerRef.current,
+                  maxContentHeight,
                 })
               : lastPlacedY;
 
@@ -2160,10 +2268,11 @@ export default function App() {
             preferredY,
             viewportEl: viewportContainerRef.current,
             extraOccupiedByPageId,
+            maxContentHeight,
           });
 
           if (res.needsNewPage) {
-            nextPages.splice(res.targetPageIndex, 0, createBlankPage());
+            nextPages.splice(res.targetPageIndex, 0, createBlankPage(undefined, startStyle));
             addedNewPage = true;
           } else if (res.targetPageIndex !== latestIdx) {
             movedToNextPage = true;
@@ -2243,7 +2352,7 @@ export default function App() {
     (
       pageId: string,
       imageId: string,
-      next: Pick<NotebookPageImage, 'x' | 'y' | 'width' | 'height'>,
+      next: Pick<NotebookPageImage, 'x' | 'y' | 'width' | 'height'> & CornellBlockAttachment,
     ) => {
       const current = notebookRef.current;
       if (!current) return;
@@ -2258,7 +2367,9 @@ export default function App() {
       const nextPages = current.pages.slice();
       nextPages[idx] = {
         ...nextPages[idx],
-        images: imgs.map((img) => (img.id === imageId ? {...img, ...next} : img)),
+        images: imgs.map((img) =>
+          img.id === imageId ? applyCornellAttachment({...img, ...next}, next) : img,
+        ),
       };
 
       const nextDoc: NotebookDocument = {
@@ -2457,6 +2568,7 @@ export default function App() {
       chunks: JSONContent[],
       moveCursorToNext: boolean,
       isPaste: boolean,
+      midSplits: CornellMidSplitContinuation[] = [],
     ) => {
       const current = notebookRef.current;
       if (!current || chunks.length < 2) return;
@@ -2496,10 +2608,15 @@ export default function App() {
           ...nextPages[idx + 1],
           content: overflowChunks[0],
         };
-        remappedBatch = remapCornellCuesAcrossPages(sourcePage.cornell, [
-          updatedPrimary,
-          nextEmpty,
-        ]);
+        const cueSplit = remapCornellCuesAcrossPages(
+          sourcePage.cornell,
+          [updatedPrimary, nextEmpty],
+          midSplits,
+        );
+        remappedBatch =
+          sourceStyle === 'cornell'
+            ? distributeCornellBlocksAcrossPages(sourcePage, cueSplit, collectTopLevelBlockIds)
+            : cueSplit;
         nextPages[idx] = remappedBatch[0];
         nextPages[idx + 1] = remappedBatch[1];
         targetPageIndex = idx + 1;
@@ -2514,10 +2631,15 @@ export default function App() {
             content: chunk,
           };
         });
-        remappedBatch = remapCornellCuesAcrossPages(sourcePage.cornell, [
-          updatedPrimary,
-          ...insertedPages,
-        ]);
+        const cueSplit = remapCornellCuesAcrossPages(
+          sourcePage.cornell,
+          [updatedPrimary, ...insertedPages],
+          midSplits,
+        );
+        remappedBatch =
+          sourceStyle === 'cornell'
+            ? distributeCornellBlocksAcrossPages(sourcePage, cueSplit, collectTopLevelBlockIds)
+            : cueSplit;
         nextPages[idx] = remappedBatch[0];
         const finalInserted = remappedBatch.slice(1);
         nextPages.splice(idx + 1, 0, ...finalInserted);
@@ -3617,6 +3739,182 @@ export default function App() {
       });
     },
     [],
+  );
+
+  const handleAddCornellPairFromContextMenu = useCallback(
+    (pageId: string, ed: Editor, from: number, to: number) => {
+      const current = notebookRef.current;
+      if (!current || ed.isDestroyed) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const doc = ed.state.doc;
+      const maxPos = Math.max(0, doc.content.size);
+      const safeFrom = Math.max(0, Math.min(maxPos, from));
+      const safeTo = Math.max(safeFrom, Math.min(maxPos, to));
+
+      // Collect ALL top-level block positions overlapped by [safeFrom, safeTo]
+      const targetBlockPositions: number[] = [];
+      let cursor = 0;
+      for (let i = 0; i < doc.childCount; i += 1) {
+        const child = doc.child(i);
+        const start = cursor;
+        const end = cursor + child.nodeSize;
+        cursor = end;
+        const overlaps =
+          safeFrom === safeTo
+            ? safeFrom >= start && safeFrom <= end
+            : end > safeFrom && start < safeTo;
+        if (overlaps) {
+          targetBlockPositions.push(start);
+        }
+      }
+      if (targetBlockPositions.length === 0 && doc.childCount > 0) {
+        targetBlockPositions.push(0);
+      }
+      if (targetBlockPositions.length === 0) return;
+
+      const existingBlockIds: string[] = [];
+      for (const pos of targetBlockPositions) {
+        const node = doc.nodeAt(pos);
+        if (node && typeof node.attrs?.blockId === 'string' && node.attrs.blockId) {
+          existingBlockIds.push(node.attrs.blockId);
+        }
+      }
+
+      const existingCornell = current.pages[idx].cornell ?? {cueText: '', summaryText: ''};
+      const existingCues = existingCornell.cues ?? [];
+      const conflict = findOverlappingCue(existingCues, existingBlockIds);
+      if (conflict) {
+        setPendingCueFocus({pageId, cueId: conflict.id, nonce: Date.now()});
+        showToast('Đoạn này đã thuộc một cặp câu hỏi khác.');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      // Assign blockId to every selected block that doesn't have one yet (single transaction)
+      let tr = ed.state.tr;
+      const finalBlockIds: string[] = [];
+      let mutatedDoc = false;
+      for (const pos of targetBlockPositions) {
+        const node = tr.doc.nodeAt(pos);
+        if (!node) continue;
+        let bid = typeof node.attrs?.blockId === 'string' ? node.attrs.blockId : '';
+        if (!bid) {
+          bid = createBlockId();
+          tr = tr.setNodeMarkup(pos, undefined, {...node.attrs, blockId: bid});
+          mutatedDoc = true;
+        }
+        if (!finalBlockIds.includes(bid)) finalBlockIds.push(bid);
+      }
+      if (finalBlockIds.length === 0) return;
+      if (mutatedDoc) {
+        tr = tr.setMeta('ntbBlockIdAssign', true);
+        ed.view.dispatch(tr);
+      }
+
+      const newCue = createCornellPairCue(finalBlockIds, '');
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        content: mutatedDoc ? ed.getJSON() : nextPages[idx].content,
+        cornell: {
+          ...existingCornell,
+          cues: [...existingCues, newCue],
+        },
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      setPendingCueFocus({pageId, cueId: newCue.id, nonce: Date.now()});
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
+  );
+
+  const handleEndCornellAnswerHere = useCallback(
+    (pageId: string, ed: Editor, pos: number) => {
+      const current = notebookRef.current;
+      if (!current || ed.isDestroyed) return;
+      const idx = current.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return;
+
+      const doc = ed.state.doc;
+      const safePos = Math.max(0, Math.min(doc.content.size, pos));
+      let clickedBlockIdx = -1;
+      let clickedBlockPos = -1;
+      let cursor = 0;
+      for (let i = 0; i < doc.childCount; i += 1) {
+        const child = doc.child(i);
+        const start = cursor;
+        const end = cursor + child.nodeSize;
+        cursor = end;
+        if (safePos >= start && safePos <= end) {
+          clickedBlockIdx = i;
+          clickedBlockPos = start;
+          break;
+        }
+      }
+      if (clickedBlockIdx < 0) return;
+
+      const existingCornell = current.pages[idx].cornell ?? {cueText: '', summaryText: ''};
+      const existingCues = existingCornell.cues ?? [];
+      const ranges = resolveCornellCueRanges(ed.getJSON(), existingCues);
+      const targetRange = findCueForEndAtBlockIndex(ranges, clickedBlockIdx);
+      if (!targetRange) {
+        showToast('Chưa có câu hỏi nào ở trên dòng này để kết thúc.');
+        return;
+      }
+
+      const snap = captureSnapshot();
+      if (snap) history.recordBeforeChange(snap);
+
+      const node = doc.nodeAt(clickedBlockPos);
+      if (!node) return;
+      let endBlockId = typeof node.attrs?.blockId === 'string' ? node.attrs.blockId : '';
+      let mutatedDoc = false;
+      if (!endBlockId) {
+        endBlockId = createBlockId();
+        const tr = ed.state.tr
+          .setNodeMarkup(clickedBlockPos, undefined, {...node.attrs, blockId: endBlockId})
+          .setMeta('ntbBlockIdAssign', true);
+        ed.view.dispatch(tr);
+        mutatedDoc = true;
+      }
+
+      const nextCues = setCueEndBlock(existingCues, targetRange.cue.id, endBlockId);
+      const nextPages = current.pages.slice();
+      nextPages[idx] = {
+        ...nextPages[idx],
+        content: mutatedDoc ? ed.getJSON() : nextPages[idx].content,
+        cornell: {
+          ...existingCornell,
+          cues: nextCues,
+        },
+      };
+      const nextDoc: NotebookDocument = {
+        ...current,
+        meta: {...current.meta, updatedAt: new Date().toISOString()},
+        pages: nextPages,
+      };
+      docRevisionRef.current += 1;
+      notebookRef.current = nextDoc;
+      setNotebook(nextDoc);
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      scheduleAutosave(nextDoc, true);
+      showToast('Đã kết thúc khung đáp án tại dòng này.');
+    },
+    [captureSnapshot, history, scheduleAutosave, showToast],
   );
 
   const restorePopupSelection = useCallback((ed: Editor, from: number, to: number) => {
@@ -4744,15 +5042,20 @@ export default function App() {
         return;
       }
 
-      const newGraph = createNewGraph(data);
+      const targetStyle = resolvePagePaperStyle(targetPage, current.meta.pageSettings);
+      const isTargetCornell = targetStyle === 'cornell';
+      const rawGraph = createNewGraph(data);
+      const newGraph = isTargetCornell ? fitNewGraphToCornellNotes(rawGraph) : rawGraph;
       const xPx = newGraph.x * A5_PAGE_WIDTH_PX;
       const blockW = newGraph.width * A5_PAGE_WIDTH_PX;
       const blockH = newGraph.height * A5_PAGE_HEIGHT_PX;
+      const maxContentHeight = isTargetCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
       const preferredY = getPreferredInsertY({
         pageId: targetPage.id,
         blockHeight: blockH,
         activeEditor,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
       const placement = resolveSmartPlacement({
         pages: current.pages,
@@ -4762,11 +5065,12 @@ export default function App() {
         height: blockH,
         preferredY,
         viewportEl: viewportContainerRef.current,
+        maxContentHeight,
       });
 
       const nextPages = current.pages.slice();
       if (placement.needsNewPage) {
-        nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+        nextPages.splice(placement.targetPageIndex, 0, createBlankPage(undefined, targetStyle));
       }
       const destPage = nextPages[placement.targetPageIndex];
       if (!destPage) return;
@@ -4831,7 +5135,7 @@ export default function App() {
     (
       pageId: string,
       graphId: string,
-      next: Pick<NotebookPageGraph, 'x' | 'y' | 'width' | 'height'>,
+      next: Pick<NotebookPageGraph, 'x' | 'y' | 'width' | 'height'> & CornellBlockAttachment,
     ) => {
       const current = notebookRef.current;
       if (!current) return;
@@ -4846,7 +5150,9 @@ export default function App() {
       const nextPages = current.pages.slice();
       nextPages[idx] = {
         ...nextPages[idx],
-        graphs: graphs.map((g) => (g.id === graphId ? {...g, ...next} : g)),
+        graphs: graphs.map((g) =>
+          g.id === graphId ? applyCornellAttachment({...g, ...next}, next) : g,
+        ),
       };
       const nextDoc: NotebookDocument = {
         ...current,
@@ -4898,7 +5204,11 @@ export default function App() {
   );
 
   const handleUpdateFloatGeometry = useCallback(
-    (pageId: string, floatId: string, next: {x: number; y: number; width: number}) => {
+    (
+      pageId: string,
+      floatId: string,
+      next: {x: number; y: number; width: number} & CornellBlockAttachment,
+    ) => {
       const current = notebookRef.current;
       if (!current) return;
       const idx = current.pages.findIndex((p) => p.id === pageId);
@@ -4912,7 +5222,9 @@ export default function App() {
       const nextPages = current.pages.slice();
       nextPages[idx] = {
         ...nextPages[idx],
-        floats: floats.map((f) => (f.id === floatId ? {...f, ...next} : f)),
+        floats: floats.map((f) =>
+          f.id === floatId ? applyCornellAttachment({...f, ...next}, next) : f,
+        ),
       };
       const nextDoc: NotebookDocument = {
         ...current,
@@ -5177,13 +5489,18 @@ export default function App() {
         const targetPage = current.pages[idx];
         if (!targetPage) return;
 
-        const newFloat = createNewMathFloat(latex);
+        const targetStyle = resolvePagePaperStyle(targetPage, current.meta.pageSettings);
+        const isTargetCornell = targetStyle === 'cornell';
+        const rawFloat = createNewMathFloat(latex);
+        const newFloat = isTargetCornell ? fitNewFloatToCornellNotes(rawFloat) : rawFloat;
         const blockHeight = estimateFloatHeightPx(newFloat);
+        const maxContentHeight = isTargetCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
         const preferredY = getPreferredInsertY({
           pageId: targetPage.id,
           blockHeight,
           activeEditor,
           viewportEl: viewportContainerRef.current,
+          maxContentHeight,
         });
         const placement = resolveSmartPlacement({
           pages: current.pages,
@@ -5193,11 +5510,12 @@ export default function App() {
           height: blockHeight,
           preferredY,
           viewportEl: viewportContainerRef.current,
+          maxContentHeight,
         });
 
         const nextPages = current.pages.slice();
         if (placement.needsNewPage) {
-          nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+          nextPages.splice(placement.targetPageIndex, 0, createBlankPage(undefined, targetStyle));
         }
         const destPage = nextPages[placement.targetPageIndex];
         if (!destPage) return;
@@ -5290,13 +5608,18 @@ export default function App() {
     const targetPage = current.pages[idx];
     if (!targetPage) return;
 
-    const newFloat = createNewCodeFloat('javascript', '');
+    const targetStyle = resolvePagePaperStyle(targetPage, current.meta.pageSettings);
+    const isTargetCornell = targetStyle === 'cornell';
+    const rawFloat = createNewCodeFloat('javascript', '');
+    const newFloat = isTargetCornell ? fitNewFloatToCornellNotes(rawFloat) : rawFloat;
     const blockHeight = estimateFloatHeightPx(newFloat);
+    const maxContentHeight = isTargetCornell ? CORNELL_GEOMETRY.bodyHeightPx : undefined;
     const preferredY = getPreferredInsertY({
       pageId: targetPage.id,
       blockHeight,
       activeEditor,
       viewportEl: viewportContainerRef.current,
+      maxContentHeight,
     });
     const placement = resolveSmartPlacement({
       pages: current.pages,
@@ -5306,11 +5629,12 @@ export default function App() {
       height: blockHeight,
       preferredY,
       viewportEl: viewportContainerRef.current,
+      maxContentHeight,
     });
 
     const nextPages = current.pages.slice();
     if (placement.needsNewPage) {
-      nextPages.splice(placement.targetPageIndex, 0, createBlankPage());
+      nextPages.splice(placement.targetPageIndex, 0, createBlankPage(undefined, targetStyle));
     }
     const destPage = nextPages[placement.targetPageIndex];
     if (!destPage) return;
@@ -5594,6 +5918,7 @@ export default function App() {
                     paperStyle={resolvePagePaperStyle(item.page, notebook.meta.pageSettings)}
                     onUpdateCornell={handleUpdateCornell}
                     onToggleCornellNotesHidden={handleToggleCornellNotesHidden}
+                    pendingCueFocus={pendingCueFocus}
                     revealedIds={revealedIds}
                     selectedImageId={
                       selectedImage && selectedImage.pageId === item.page.id
@@ -5877,6 +6202,45 @@ export default function App() {
             </span>
             <kbd className="text-[10px] text-[var(--text-muted)]">Ctrl+Shift+M</kbd>
           </button>
+          {notebook &&
+            resolvePagePaperStyle(
+              notebook.pages.find((p) => p.id === editorContextMenu.pageId),
+              notebook.meta.pageSettings,
+            ) === 'cornell' && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const menu = editorContextMenu;
+                    setEditorContextMenu(null);
+                    handleAddCornellPairFromContextMenu(
+                      menu.pageId,
+                      menu.editor,
+                      menu.from,
+                      menu.to,
+                    );
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                >
+                  <HelpCircle className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.9} />
+                  <span>Thêm câu hỏi</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const menu = editorContextMenu;
+                    setEditorContextMenu(null);
+                    handleEndCornellAnswerHere(menu.pageId, menu.editor, menu.from);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+                >
+                  <HelpCircle className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.9} />
+                  <span>Kết thúc đáp án tại đây</span>
+                </button>
+              </>
+            )}
           {editorContextMenu.inflowBlock && (
             <>
               <div className="my-1 h-px bg-[var(--chrome-border)]" />

@@ -112,6 +112,8 @@ interface PageFloatLayerProps {
   floats: NotebookPageFloat[];
   selectedFloat: SelectedFloatTarget | null;
   flashingFloatId?: string | null;
+  maskedIds?: ReadonlySet<string>;
+  offsetYById?: ReadonlyMap<string, number>;
   focusCodeFloat?: {floatId: string; nonce: number} | null;
   searchQuery?: string;
   onSelectFloat: (target: SelectedFloatTarget | null) => void;
@@ -247,6 +249,8 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
   onEditMathFloat,
   onDockFloatToFlow,
   onDeleteFloat,
+  maskedIds,
+  offsetYById,
 }) => {
   const areaRef = useRef<HTMLDivElement>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
@@ -483,24 +487,34 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
         const safeY = Math.max(0, Math.min(maxY, pos.y));
         const placeToolbarBelow = safeY < 28;
 
+        const isMasked = maskedIds?.has(fl.id) ?? false;
+        const isPreviewing = Boolean(preview && preview.floatId === fl.id);
+        const offsetYPx = isPreviewing ? 0 : offsetYById?.get(fl.id) ?? 0;
+
         return (
           <div
             key={fl.id}
             data-float-id={fl.id}
-            className={`ntb-float-block pointer-events-auto absolute ${
+            aria-hidden={isMasked || undefined}
+            className={`ntb-float-block absolute ${
+              isMasked ? 'pointer-events-none' : 'pointer-events-auto'
+            } ${
               isSel ? 'ring-2 ring-[#1e3a5f]/85 rounded-md' : ''
             } ${flashingFloatId === fl.id ? 'ntb-insert-flash rounded-md' : ''}`}
             style={{
               left: `${pos.x}px`,
-              top: `${safeY}px`,
+              top: `${safeY + offsetYPx}px`,
               width: `${pos.width}px`,
               minHeight: `${floatH}px`,
+              visibility: isMasked ? 'hidden' : 'visible',
             }}
             onMouseDown={(e) => {
+              if (isMasked) return;
               e.stopPropagation();
               onSelectFloat({pageId, floatId: fl.id});
             }}
             onContextMenu={(e) => {
+              if (isMasked) return;
               e.preventDefault();
               e.stopPropagation();
               onSelectFloat({pageId, floatId: fl.id});
@@ -510,7 +524,11 @@ export const PageFloatLayer: React.FC<PageFloatLayerProps> = ({
             {/* Dedicated drag grip handle */}
             <button
               type="button"
-              onPointerDown={(e) => startTransform('move', e, fl)}
+              disabled={isMasked}
+              onPointerDown={(e) => {
+                if (isMasked) return;
+                startTransform('move', e, fl);
+              }}
               className={`absolute -left-2 -top-2 z-20 flex h-5 w-5 cursor-grab items-center justify-center rounded border border-[var(--chrome-border)] bg-[var(--chrome-bg)] text-[var(--text-secondary)] shadow-sm transition-opacity active:cursor-grabbing ${
                 isSel ? 'opacity-100' : 'opacity-65 hover:opacity-100'
               }`}

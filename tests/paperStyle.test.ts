@@ -187,7 +187,11 @@ describe('paperStyles: lined, cornell, blank only and lossless reflow', () => {
 
     const remapped = remapCornellCuesAcrossPages(doc.pages[0].cornell, pages);
     expect(remapped[0].cornell?.cues?.map((c) => c.id)).toEqual(['c-early', 'c-orphan']);
-    expect(remapped[1].cornell?.cues?.map((c) => c.id)).toEqual(['c-late']);
+    const page2Cues = remapped[1].cornell?.cues ?? [];
+    expect(page2Cues).toHaveLength(2);
+    expect(page2Cues[0].isContinuation).toBe(true);
+    expect(page2Cues[0].pairId).toBe('c-early');
+    expect(page2Cues[1].id).toBe('c-late');
   });
 
   it('scales/moves images, tables, graphs, and code floats inside Cornell bounds and never deletes oversized blocks', () => {
@@ -243,7 +247,7 @@ describe('paperStyles: lined, cornell, blank only and lossless reflow', () => {
     });
 
     const p0 = res.document.pages[0];
-    // Image stayed strictly inside Cornell horizontal bounds (x >= 188/620)
+    // Image stayed strictly inside Cornell horizontal bounds (x >= 174/620)
     expect(p0.images![0].x).toBeGreaterThanOrEqual(bounds.minX / 620 - 1e-4);
     expect(p0.images![0].x + p0.images![0].width).toBeLessThanOrEqual(bounds.maxX / 620 + 1e-4);
 
@@ -526,6 +530,48 @@ describe('Cornell anchored cues: block tracking, split dedupe, and collision-fre
     expect(laid.placed[1].renderY).toBe(65);
     // Pulled upward to stay inside maxBottomPx (648 - 24 = 624)
     expect(laid.placed[2].renderY).toBe(624);
+  });
+
+  it('uses exact 170px cue column, 450px notes column, and 6-line summary without losing text on style cycle', () => {
+    expect(CORNELL_GEOMETRY.cueWidthPx).toBe(170);
+    expect(CORNELL_GEOMETRY.notesWidthPx).toBe(450);
+    expect(CORNELL_GEOMETRY.summaryLines).toBe(6);
+    expect(CORNELL_GEOMETRY.bodyHeightPx + CORNELL_GEOMETRY.summaryHeightPx).toBe(810);
+
+    const doc = createNewNotebook('Kiểm thử 3 kiểu giấy', 'navy');
+    doc.pages[0].content = {
+      type: 'doc',
+      content: [{type: 'paragraph', content: [{type: 'text', text: 'Nội dung không bao giờ mất'}]}],
+    };
+    doc.pages[0].cornell = {
+      cueText: '',
+      summaryText: 'Tóm tắt 6 dòng',
+      cues: [{id: 'q1', anchorBlockId: 'b1', text: 'Câu hỏi?'}],
+    };
+
+    const toCornell = applyPaperStyleToDocument({
+      doc,
+      scope: 'page',
+      pageIndex: 0,
+      style: 'cornell',
+    });
+    const toBlank = applyPaperStyleToDocument({
+      doc: toCornell.document,
+      scope: 'page',
+      pageIndex: 0,
+      style: 'blank',
+    });
+    const backLined = applyPaperStyleToDocument({
+      doc: toBlank.document,
+      scope: 'all',
+      pageIndex: 0,
+      style: 'lined',
+    });
+
+    const p0 = backLined.document.pages[0];
+    expect(p0.content.content?.[0].content?.[0].text).toBe('Nội dung không bao giờ mất');
+    expect(p0.cornell?.summaryText).toBe('Tóm tắt 6 dòng');
+    expect(p0.cornell?.cues?.[0].text).toBe('Câu hỏi?');
   });
 });
 

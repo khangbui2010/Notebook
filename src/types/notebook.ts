@@ -37,6 +37,13 @@ export type NotebookTableVAlign = 'top' | 'middle' | 'bottom';
 export interface CornellCueItem {
   id: string;
   anchorBlockId: string;
+  anchorBlockIds?: string[];
+  endBlockId?: string;
+  pairId?: string;
+  isContinuation?: boolean;
+  unlinked?: boolean;
+  unlinkedTopPx?: number;
+  answerHidden?: boolean;
   text: string;
 }
 
@@ -82,7 +89,13 @@ export interface StoredAssetBlob extends NotebookAssetEntry {
  * All position/size fields are ratios (0..1) relative to the A5 page box so
  * 1-page and 2-page spread modes render identically.
  */
-export interface NotebookPageImage {
+export interface CornellBlockAttachment {
+  cornellPairId?: string;
+  cornellAnchorBlockId?: string;
+  cornellOffsetY?: number;
+}
+
+export interface NotebookPageImage extends CornellBlockAttachment {
   id: string;
   assetId: string;
   x: number;
@@ -116,11 +129,12 @@ export interface NotebookPageTableCell {
  * Free-positioned table anchored to the 620 × 877 writing area coordinate grid.
  * `x` is px from page left edge; `y` is px from top of the 30-line writing area (snapped to 27px).
  */
-export interface NotebookPageTable {
+export interface NotebookPageTable extends CornellBlockAttachment {
   id: string;
   x: number;
   y: number;
   colWidths: number[];
+  rowHeights?: number[];
   rows: NotebookPageTableCell[][];
   headerRow?: boolean;
   borderStyle?: NotebookTableBorderStyle;
@@ -183,7 +197,7 @@ export interface GraphFunctionData {
   yMax: number;
 }
 
-export interface NotebookPageGraph {
+export interface NotebookPageGraph extends CornellBlockAttachment {
   id: string;
   x: number; // ratio 0..1 relative to 620 × 877 page box
   y: number;
@@ -196,7 +210,7 @@ export interface NotebookPageGraph {
   plot: GraphFunctionData;
 }
 
-export interface NotebookPageCodeFloat {
+export interface NotebookPageCodeFloat extends CornellBlockAttachment {
   id: string;
   kind: 'code';
   x: number; // px from page left edge
@@ -206,7 +220,7 @@ export interface NotebookPageCodeFloat {
   code: string;
 }
 
-export interface NotebookPageMathFloat {
+export interface NotebookPageMathFloat extends CornellBlockAttachment {
   id: string;
   kind: 'math';
   x: number;
@@ -618,6 +632,23 @@ export function createNewNotebook(name: string, coverColor: string): NotebookDoc
   };
 }
 
+export function sanitizeCornellBlockAttachment(raw: unknown): CornellBlockAttachment {
+  if (typeof raw !== 'object' || raw === null) return {};
+  const obj = raw as Record<string, unknown>;
+  const safeIdRe = /^[a-zA-Z0-9_-]{1,64}$/;
+  const out: CornellBlockAttachment = {};
+  if (typeof obj.cornellPairId === 'string' && safeIdRe.test(obj.cornellPairId)) {
+    out.cornellPairId = obj.cornellPairId;
+  }
+  if (typeof obj.cornellAnchorBlockId === 'string' && safeIdRe.test(obj.cornellAnchorBlockId)) {
+    out.cornellAnchorBlockId = obj.cornellAnchorBlockId;
+  }
+  if (typeof obj.cornellOffsetY === 'number' && Number.isFinite(obj.cornellOffsetY)) {
+    out.cornellOffsetY = Math.max(0, Math.min(A5_CONTENT_HEIGHT_PX, Math.round(obj.cornellOffsetY)));
+  }
+  return out;
+}
+
 function sanitizeImageRatios(raw: unknown): NotebookPageImage | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const obj = raw as Record<string, unknown>;
@@ -638,7 +669,7 @@ function sanitizeImageRatios(raw: unknown): NotebookPageImage | null {
   const y = Math.max(0, Math.min(1 - height, num(obj.y, 0.15)));
   const layer: NotebookImageLayer = obj.layer === 'below' ? 'below' : 'above';
 
-  return {id, assetId, x, y, width, height, layer};
+  return {id, assetId, x, y, width, height, layer, ...sanitizeCornellBlockAttachment(obj)};
 }
 
 const SAFE_COLOR_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
@@ -682,15 +713,57 @@ export function sanitizePageCornell(raw: unknown): NotebookPageCornell | undefin
     for (const rawCue of obj.cues.slice(0, 100)) {
       if (typeof rawCue !== 'object' || rawCue === null) continue;
       const c = rawCue as Record<string, unknown>;
-      const anchorBlockId = typeof c.anchorBlockId === 'string' && safeIdRe.test(c.anchorBlockId)
-        ? c.anchorBlockId
-        : '';
-      if (!anchorBlockId) continue;
+      const unlinked = c.unlinked === true;
+      const rawAnchorIds: string[] = [];
+      if (Array.isArray(c.anchorBlockIds)) {
+        const idSeen = new Set<string>();
+        for (const aid of c.anchorBlockIds.slice(0, 64)) {
+          if (typeof aid === 'string' && safeIdRe.test(aid) && !idSeen.has(aid)) {
+            idSeen.add(aid);
+            rawAnchorIds.push(aid);
+          }
+        }
+      }
+      const singleAnchor =
+        typeof c.anchorBlockId === 'string' && safeIdRe.test(c.anchorBlockId)
+          ? c.anchorBlockId
+          : '';
+      const anchorBlockId = unlinked ? '' : singleAnchor || rawAnchorIds[0] || '';
+      if (!unlinked && !anchorBlockId) continue;
+
+      const anchorBlockIds =
+        !unlinked && rawAnchorIds.length > 1 ? rawAnchorIds : undefined;
+      const rawEndBlockId =
+        !unlinked && typeof c.endBlockId === 'string' && safeIdRe.test(c.endBlockId)
+          ? c.endBlockId
+          : '';
+      const endBlockId = rawEndBlockId || undefined;
       const rawId = typeof c.id === 'string' && safeIdRe.test(c.id) ? c.id : '';
       const id = rawId && !seen.has(rawId) ? rawId : `cue-${createBlockId().slice(4)}`;
       seen.add(id);
+      const rawPairId = typeof c.pairId === 'string' && safeIdRe.test(c.pairId) ? c.pairId : '';
+      const pairId = rawPairId && rawPairId !== id ? rawPairId : undefined;
+      const isContinuation = !unlinked && c.isContinuation === true ? true : undefined;
+      const answerHidden = !unlinked && c.answerHidden === true ? true : undefined;
+      const unlinkedTopPx =
+        unlinked &&
+        typeof c.unlinkedTopPx === 'number' &&
+        Number.isFinite(c.unlinkedTopPx)
+          ? Math.max(0, Math.min(A5_LINE_HEIGHT_PX * 24, Math.round(c.unlinkedTopPx)))
+          : undefined;
       const text = cleanStr(c.text, 1000);
-      cues.push({id, anchorBlockId, text});
+      cues.push({
+        id,
+        anchorBlockId,
+        ...(anchorBlockIds ? {anchorBlockIds} : {}),
+        ...(endBlockId ? {endBlockId} : {}),
+        ...(pairId ? {pairId} : {}),
+        ...(isContinuation ? {isContinuation: true} : {}),
+        ...(unlinked ? {unlinked: true} : {}),
+        ...(unlinkedTopPx !== undefined ? {unlinkedTopPx} : {}),
+        ...(answerHidden ? {answerHidden: true} : {}),
+        text,
+      });
     }
   }
 
@@ -754,6 +827,49 @@ export function sanitizeTableStyleFields(
   return out;
 }
 
+/**
+ * Sanitizes persisted custom table row heights.
+ * - Snaps every entry to a positive multiple of A5_LINE_HEIGHT_PX (27px).
+ * - Clamps total height to A5_CONTENT_HEIGHT_PX (810px) so tables stay on-page.
+ * - Returns undefined when absent or when every row equals the default 27px height.
+ */
+export function sanitizeTableRowHeights(
+  raw: unknown,
+  rowCount: number,
+): number[] | undefined {
+  if (!Array.isArray(raw) || rowCount <= 0) return undefined;
+  const heights = Array.from({length: rowCount}, (_, i) => {
+    const val = raw[i];
+    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+      return A5_LINE_HEIGHT_PX;
+    }
+    const snapped =
+      Math.max(1, Math.round(val / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
+    return Math.min(A5_CONTENT_HEIGHT_PX, snapped);
+  });
+
+  let total = heights.reduce((sum, h) => sum + h, 0);
+  if (total > A5_CONTENT_HEIGHT_PX) {
+    let guard = 0;
+    while (total > A5_CONTENT_HEIGHT_PX && guard < 1000) {
+      guard += 1;
+      let tallestIdx = -1;
+      let tallestH = A5_LINE_HEIGHT_PX;
+      for (let i = heights.length - 1; i >= 0; i -= 1) {
+        if (heights[i] > tallestH) {
+          tallestH = heights[i];
+          tallestIdx = i;
+        }
+      }
+      if (tallestIdx === -1) break;
+      heights[tallestIdx] -= A5_LINE_HEIGHT_PX;
+      total -= A5_LINE_HEIGHT_PX;
+    }
+  }
+
+  return heights.some((h) => h !== A5_LINE_HEIGHT_PX) ? heights : undefined;
+}
+
 function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const obj = raw as Record<string, unknown>;
@@ -807,15 +923,31 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
 
   if (rows.length === 0) return null;
 
+  const rowHeights = sanitizeTableRowHeights(obj.rowHeights, rows.length);
+  const totalRowH = rowHeights
+    ? rowHeights.reduce((s, h) => s + h, 0)
+    : rows.length * A5_LINE_HEIGHT_PX;
   const rawX = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : TABLE_SIDE_PAD_PX;
   const rawY = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 0;
   const maxX = Math.max(TABLE_SIDE_PAD_PX, A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - finalTotalW);
-  const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - A5_LINE_HEIGHT_PX);
+  const maxY = Math.max(
+    0,
+    Math.floor((A5_CONTENT_HEIGHT_PX - Math.min(A5_CONTENT_HEIGHT_PX, totalRowH)) / A5_LINE_HEIGHT_PX) *
+      A5_LINE_HEIGHT_PX,
+  );
   const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
   const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
   const tableStyle = sanitizeTableStyleFields(obj);
 
-  return {id, x, y, colWidths, rows, ...tableStyle};
+  return {
+    id,
+    x,
+    y,
+    colWidths,
+    ...(rowHeights ? {rowHeights} : {}),
+    rows,
+    ...tableStyle,
+  };
 }
 
 export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
@@ -1036,6 +1168,7 @@ export function sanitizePageGraph(raw: unknown): NotebookPageGraph | null {
     ...(title ? {title} : {}),
     network,
     plot,
+    ...sanitizeCornellBlockAttachment(obj),
   };
 }
 
@@ -1056,17 +1189,18 @@ export function sanitizePageFloat(raw: unknown): NotebookPageFloat | null {
   const x = Math.max(TABLE_SIDE_PAD_PX, Math.min(maxX, Math.round(rawX)));
   const y = Math.max(0, Math.min(maxY, Math.round(rawY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX));
 
+  const attachment = sanitizeCornellBlockAttachment(obj);
   if (obj.kind === 'code') {
     const language =
       typeof obj.language === 'string' && /^[a-z0-9_-]{1,32}$/i.test(obj.language)
         ? obj.language.toLowerCase()
         : 'plaintext';
     const code = typeof obj.code === 'string' ? obj.code.replace(/\0/g, '').slice(0, 50_000) : '';
-    return {id, kind: 'code', x, y, width, language, code};
+    return {id, kind: 'code', x, y, width, language, code, ...attachment};
   }
 
   const latex = typeof obj.latex === 'string' ? obj.latex.replace(/\0/g, '').slice(0, 4000) : '';
-  return {id, kind: 'math', x, y, width, latex};
+  return {id, kind: 'math', x, y, width, latex, ...attachment};
 }
 
 function cleanTocText(raw: unknown, maxLen: number): string {

@@ -9,7 +9,9 @@ export type SearchMetaKind =
   | 'tocItem'
   | 'floatCode'
   | 'floatMath'
-  | 'graphTitle';
+  | 'graphTitle'
+  | 'cornellCue'
+  | 'cornellSummary';
 
 export interface SearchMatch {
   pageIndex: number;
@@ -284,6 +286,48 @@ export function findAllMatchesInNotebook(
           metaKind: 'graphTitle',
           graphId: gr.id,
           snippet: gr.title,
+        });
+      }
+    }
+
+    if (page.cornell) {
+      const cues = Array.isArray(page.cornell.cues) ? page.cornell.cues : [];
+      for (const cue of cues) {
+        if (cue.text && findNormalizedRanges(cue.text, needle).length > 0) {
+          matches.push({
+            pageIndex,
+            pageId: page.id,
+            from: 0,
+            to: 0,
+            isMathAtom: false,
+            metaKind: 'cornellCue',
+            snippet: cue.text,
+          });
+        }
+      }
+      if (page.cornell.cueText && findNormalizedRanges(page.cornell.cueText, needle).length > 0) {
+        matches.push({
+          pageIndex,
+          pageId: page.id,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'cornellCue',
+          snippet: page.cornell.cueText,
+        });
+      }
+      if (
+        page.cornell.summaryText &&
+        findNormalizedRanges(page.cornell.summaryText, needle).length > 0
+      ) {
+        matches.push({
+          pageIndex,
+          pageId: page.id,
+          from: 0,
+          to: 0,
+          isMathAtom: false,
+          metaKind: 'cornellSummary',
+          snippet: page.cornell.summaryText,
         });
       }
     }
