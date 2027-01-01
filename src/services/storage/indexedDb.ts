@@ -1,6 +1,7 @@
 import {
   collectReferencedAssetIds,
   normalizeLegacyDraftDocument,
+  sanitizeTableRowLines,
   TRASH_RETENTION_DAYS,
   type DraftKind,
   type NotebookDocument,
@@ -324,11 +325,30 @@ export async function saveActiveDraft(
         }
       }
 
+      const normalizedDocument: NotebookDocument = {
+        ...document,
+        pages: document.pages.map((pg) => {
+          if (!pg.tables || pg.tables.length === 0) return pg;
+          return {
+            ...pg,
+            tables: pg.tables.map((tbl) => {
+              const normalizedLines = sanitizeTableRowLines(
+                tbl.rowLines,
+                tbl.rowHeights,
+                tbl.rows.length,
+              );
+              const {rowHeights: _legacyHeights, rowLines: _oldLines, ...rest} = tbl;
+              return normalizedLines ? {...rest, rowLines: normalizedLines} : rest;
+            }),
+          };
+        }),
+      };
+
       const nextActive: StoredDraftRecord = {
         key: activeKey,
         kind: 'active',
         notebookId,
-        document,
+        document: normalizedDocument,
         fileName,
         savedAt: nowIso,
         isDirtyFromFile,

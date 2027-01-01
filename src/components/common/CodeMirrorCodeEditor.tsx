@@ -54,7 +54,8 @@ import {
   type DecorationSet,
 } from '@codemirror/view';
 import {Check, Copy, Sparkles, WrapText} from 'lucide-react';
-import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import React, {useCallback, useContext, useEffect, useLayoutEffect, useRef, useState} from 'react';
+import {NotebookCodePrefsContext} from '../../editor/code/CodePrefsContext';
 import {
   ALLOWED_CODE_LANGUAGES,
   AUTOCOMPLETE_PREF_KEY,
@@ -171,15 +172,32 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
   const onBlurRef = useRef(onBlur);
   onBlurRef.current = onBlur;
 
+  const notebookCodePrefs = useContext(NotebookCodePrefsContext);
   const [copied, setCopied] = useState(false);
   const [viewReady, setViewReady] = useState(false);
   const [waitingForFlip, setWaitingForFlip] = useState(false);
   const [autocompleteEnabled, setAutocompleteEnabled] = useState<boolean>(() =>
-    readBoolPref(AUTOCOMPLETE_PREF_KEY, true),
+    notebookCodePrefs.autocompleteOverride ?? readBoolPref(AUTOCOMPLETE_PREF_KEY, true),
   );
   const [wordWrapEnabled, setWordWrapEnabled] = useState<boolean>(() =>
-    readBoolPref(WORD_WRAP_PREF_KEY, isFloat),
+    notebookCodePrefs.wordWrapOverride ?? readBoolPref(WORD_WRAP_PREF_KEY, isFloat),
   );
+  const autocompleteEnabledRef = useRef(autocompleteEnabled);
+  autocompleteEnabledRef.current = autocompleteEnabled;
+  const wordWrapEnabledRef = useRef(wordWrapEnabled);
+  wordWrapEnabledRef.current = wordWrapEnabled;
+
+  useEffect(() => {
+    const next =
+      notebookCodePrefs.autocompleteOverride ?? readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
+    setAutocompleteEnabled(next);
+  }, [notebookCodePrefs.autocompleteOverride]);
+
+  useEffect(() => {
+    const next =
+      notebookCodePrefs.wordWrapOverride ?? readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
+    setWordWrapEnabled(next);
+  }, [notebookCodePrefs.wordWrapOverride, isFloat]);
 
   const reportHeight = useCallback(() => {
     const el = rootRef.current;
@@ -239,8 +257,8 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
       const initialDoc = valueRef.current;
       const initialLang = safeLangRef.current;
       const initialDark = detectDarkMode();
-      const initialWrap = readBoolPref(WORD_WRAP_PREF_KEY, isFloat);
-      const initialAuto = readBoolPref(AUTOCOMPLETE_PREF_KEY, true);
+      const initialWrap = wordWrapEnabledRef.current;
+      const initialAuto = autocompleteEnabledRef.current;
 
       const ideKeymap = keymap.of([
         {key: 'Mod-/', run: toggleComment},
@@ -499,7 +517,11 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     e.stopPropagation();
     setAutocompleteEnabled((prev) => {
       const next = !prev;
-      writeBoolPref(AUTOCOMPLETE_PREF_KEY, next);
+      if (notebookCodePrefs.scopedToNotebook) {
+        notebookCodePrefs.onChangeAutocomplete?.(next);
+      } else {
+        writeBoolPref(AUTOCOMPLETE_PREF_KEY, next);
+      }
       return next;
     });
   };
@@ -509,7 +531,11 @@ export const CodeMirrorCodeEditor: React.FC<CodeMirrorCodeEditorProps> = ({
     e.stopPropagation();
     setWordWrapEnabled((prev) => {
       const next = !prev;
-      writeBoolPref(WORD_WRAP_PREF_KEY, next);
+      if (notebookCodePrefs.scopedToNotebook) {
+        notebookCodePrefs.onChangeWordWrap?.(next);
+      } else {
+        writeBoolPref(WORD_WRAP_PREF_KEY, next);
+      }
       return next;
     });
   };

@@ -4,6 +4,7 @@ import {
   A5_LINE_HEIGHT_PX,
   A5_PAGE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
+  getTableRowHeightsPx,
   TABLE_AREA_TOP_PX,
   type NotebookPage,
   type NotebookPageFloat,
@@ -61,7 +62,8 @@ function rectsOverlap(a: PlacedRect, b: PlacedRect, tolerancePx = 2): boolean {
 }
 
 export function estimateTableHeightPx(table: NotebookPageTable): number {
-  return Math.max(1, table.rows.length) * A5_LINE_HEIGHT_PX;
+  const heights = getTableRowHeightsPx(table, A5_LINE_HEIGHT_PX);
+  return Math.max(A5_LINE_HEIGHT_PX, heights.reduce((s, h) => s + h, 0));
 }
 
 export function estimateFloatHeightPx(fl: NotebookPageFloat): number {

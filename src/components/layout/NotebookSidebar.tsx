@@ -221,6 +221,8 @@ interface NotebookSidebarProps {
   activeSearchMatch: SearchMatch | null;
   activeTab?: SidebarTab;
   onChangeTab?: (tab: SidebarTab) => void;
+  collapsedIds?: Set<string>;
+  onChangeCollapsedIds?: (ids: string[]) => void;
   onToggleOpen: () => void;
   onJumpToPage: (pageIndex: number) => void;
   onJumpToTocItem: (item: TocItem, location: ResolvedTocLocation) => void;
@@ -537,6 +539,8 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
     activeSearchMatch,
     activeTab: controlledActiveTab,
     onChangeTab,
+    collapsedIds: controlledCollapsedIds,
+    onChangeCollapsedIds,
     onToggleOpen,
     onJumpToPage,
     onJumpToTocItem,
@@ -560,9 +564,10 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
       },
       [controlledActiveTab, onChangeTab],
     );
-    const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() =>
+    const [internalCollapsedIds, setInternalCollapsedIds] = useState<Set<string>>(() =>
       extractCollapsedIdsFromStorage(notebookId),
     );
+    const collapsedIds = controlledCollapsedIds ?? internalCollapsedIds;
     const [pendingCreate, setPendingCreate] = useState<PendingInlineCreate | null>(null);
     const [renamingId, setRenamingId] = useState<string | null>(null);
     const [attachOpenId, setAttachOpenId] = useState<string | null>(null);
@@ -584,12 +589,14 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
 
     // Reload collapsed branches whenever active notebook changes
     useEffect(() => {
-      setCollapsedIds(extractCollapsedIdsFromStorage(notebookId));
+      if (controlledCollapsedIds === undefined) {
+        setInternalCollapsedIds(extractCollapsedIdsFromStorage(notebookId));
+      }
       setPendingCreate(null);
       setRenamingId(null);
       setAttachOpenId(null);
       setContextMenu(null);
-    }, [notebookId]);
+    }, [notebookId, controlledCollapsedIds]);
 
     useEffect(() => {
       if (!open || activeTab !== 'toc') {
@@ -608,35 +615,37 @@ export const NotebookSidebar: React.FC<NotebookSidebarProps> = React.memo(
 
     const toggleCollapse = useCallback(
       (id: string) => {
-        setCollapsedIds((prev) => {
-          const next = new Set(prev);
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-          saveCollapsedIdsToStorage(notebookId, next);
-          return next;
-        });
+        const next = new Set(collapsedIds);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        if (controlledCollapsedIds === undefined) {
+          setInternalCollapsedIds(next);
+        }
+        saveCollapsedIdsToStorage(notebookId, next);
+        onChangeCollapsedIds?.(Array.from(next));
       },
-      [notebookId],
+      [collapsedIds, controlledCollapsedIds, notebookId, onChangeCollapsedIds],
     );
 
     const ensureExpanded = useCallback(
       (idsToExpand: string[]) => {
         if (idsToExpand.length === 0) return;
-        setCollapsedIds((prev) => {
-          let changed = false;
-          const next = new Set(prev);
-          for (const id of idsToExpand) {
-            if (next.has(id)) {
-              next.delete(id);
-              changed = true;
-            }
+        let changed = false;
+        const next = new Set(collapsedIds);
+        for (const id of idsToExpand) {
+          if (next.has(id)) {
+            next.delete(id);
+            changed = true;
           }
-          if (!changed) return prev;
-          saveCollapsedIdsToStorage(notebookId, next);
-          return next;
-        });
+        }
+        if (!changed) return;
+        if (controlledCollapsedIds === undefined) {
+          setInternalCollapsedIds(next);
+        }
+        saveCollapsedIdsToStorage(notebookId, next);
+        onChangeCollapsedIds?.(Array.from(next));
       },
-      [notebookId],
+      [collapsedIds, controlledCollapsedIds, notebookId, onChangeCollapsedIds],
     );
 
     const blockLocationMap = useMemo(() => buildBlockLocationMap(pages), [pages]);

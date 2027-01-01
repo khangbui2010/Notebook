@@ -137,4 +137,58 @@ describe('indexedDb drafts & trash', () => {
     expect(loaded.has('shared-img')).toBe(true);
     expect(loaded.has('solo-img')).toBe(false);
   });
+
+  it('bản nháp tự lưu giữ nguyên số dòng hàng 1, 3, 2, độ rộng cột, vị trí và ô đã gộp', async () => {
+    const nb = createNewNotebook('Vở bảng nháp', '#2A5182');
+    nb.meta.id = 'nb-table-draft';
+    const c = (id: string) => ({
+      id,
+      content: {type: 'doc' as const, content: [{type: 'paragraph' as const}]},
+    });
+    nb.pages[0].tables = [
+      {
+        id: 'tbl-draft-132',
+        x: 68,
+        y: 135,
+        colWidths: [100, 180, 140],
+        rowLines: [1, 3, 2],
+        rows: [
+          [{...c('c00'), colSpan: 2}, {...c('c01'), mergedInto: 'c00'}, c('c02')],
+          [c('c10'), c('c11'), {...c('c12'), rowSpan: 2}],
+          [c('c20'), c('c21'), {...c('c22'), mergedInto: 'c12'}],
+        ],
+      },
+      {
+        id: 'tbl-draft-legacy-empty',
+        x: 40,
+        y: 432,
+        colWidths: [120, 120],
+        rows: [
+          [c('l00'), c('l01')],
+          [c('l10'), c('l11')],
+        ],
+      },
+    ];
+
+    await saveActiveDraft(nb, 'bang.ntb', true, false);
+    const groups = await getStoredDrafts();
+    const found = groups.find((g) => g.notebookId === 'nb-table-draft');
+    const tables = found?.active?.document.pages[0].tables ?? [];
+    expect(tables).toHaveLength(2);
+
+    const saved = tables[0];
+    expect(saved.x).toBe(68);
+    expect(saved.y).toBe(135);
+    expect(saved.colWidths).toEqual([100, 180, 140]);
+    expect(saved.rowLines).toEqual([1, 3, 2]);
+    expect(saved.rowHeights).toBeUndefined();
+    expect(saved.rows[0][0].colSpan).toBe(2);
+    expect(saved.rows[0][1].mergedInto).toBe('c00');
+    expect(saved.rows[1][2].rowSpan).toBe(2);
+    expect(saved.rows[2][2].mergedInto).toBe('c12');
+
+    // Legacy table without rowLines stays undefined so content drives height as before
+    expect(tables[1].rowLines).toBeUndefined();
+    expect(tables[1].rowHeights).toBeUndefined();
+  });
 });

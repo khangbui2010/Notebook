@@ -3,6 +3,8 @@ import {
   clearNotebookViewState,
   getLastOpenNotebookId,
   loadNotebookViewState,
+  pickNewerViewState,
+  sanitizeNotebookViewState,
   saveNotebookViewState,
   setLastOpenNotebookId,
 } from '../src/utils/viewState';
@@ -122,5 +124,57 @@ describe('viewState', () => {
     expect(loaded?.presetMarks?.[0].attrs).toBeUndefined();
     expect(loaded?.presetMarks?.[1].attrs).toBeUndefined();
     expect(loaded?.lastHighlightColor).toBeUndefined();
+  });
+
+  it('ưu tiên trạng thái có thời gian updatedAt mới hơn giữa local và view.json trong tệp', () => {
+    const older = sanitizeNotebookViewState({
+      pageIndex: 1,
+      cursorPos: 5,
+      layoutMode: 'single',
+      sidebarOpen: false,
+      pageFlipEnabled: true,
+      updatedAt: '2026-01-01T10:00:00.000Z',
+    })!;
+    const newer = sanitizeNotebookViewState({
+      pageIndex: 4,
+      cursorPos: 20,
+      layoutMode: 'spread',
+      sidebarOpen: true,
+      pageFlipEnabled: false,
+      updatedAt: '2026-02-01T10:00:00.000Z',
+    })!;
+
+    expect(pickNewerViewState(older, newer)).toBe(newer);
+    expect(pickNewerViewState(newer, older)).toBe(newer);
+    expect(pickNewerViewState(null, older)).toBe(older);
+    expect(pickNewerViewState(older, null)).toBe(older);
+    expect(pickNewerViewState(null, null)).toBeNull();
+  });
+
+  it('hoạt động an toàn khi môi trường không có localStorage', () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        return undefined;
+      },
+    });
+    try {
+      expect(() =>
+        saveNotebookViewState('nb-no-ls', {
+          pageIndex: 2,
+          cursorPos: 10,
+          layoutMode: 'single',
+        }),
+      ).not.toThrow();
+      expect(loadNotebookViewState('nb-no-ls')).toBeNull();
+      expect(() => clearNotebookViewState('nb-no-ls')).not.toThrow();
+      expect(() => setLastOpenNotebookId('nb-no-ls')).not.toThrow();
+      expect(getLastOpenNotebookId()).toBeNull();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, 'localStorage', originalDescriptor);
+      }
+    }
   });
 });

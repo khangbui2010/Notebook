@@ -501,7 +501,8 @@ export function computeContentMinRowHeights(
 
 /**
  * Merges measured content minimum row heights with persisted custom row heights.
- * Custom heights never shrink below content minimums, and every row stays a multiple of 27px.
+ * Custom heights never shrink below content minimums; odd/fractional legacy values round UP,
+ * and every row stays an exact multiple of 27px.
  */
 export function mergeRowHeightsWithCustom(
   contentMinHeights: readonly number[],
@@ -513,7 +514,7 @@ export function mergeRowHeightsWithCustom(
     if (typeof rawCustom !== 'number' || !Number.isFinite(rawCustom) || rawCustom <= 0) {
       return minH;
     }
-    const snapped = Math.max(1, Math.round(rawCustom / lineH)) * lineH;
+    const snapped = Math.max(1, Math.ceil((rawCustom - 1e-6) / lineH)) * lineH;
     return Math.max(minH, snapped);
   });
 }
@@ -790,6 +791,228 @@ export function scaleTableRowsProportionally(
 }
 
 /**
+ * Resizes a table from the bottom edge by expanding the last row (and shrinking
+ * from the last row upward when dragged up past row minimums).
+ * Example: [3, 1, 1, 1] lines dragged down 2 lines => [3, 1, 1, 3] lines.
+ */
+export function resizeTableRowsFromBottom(
+  baseRowHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  targetTotalHeight: number,
+  tableY: number,
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+): number[] {
+  const count = baseRowHeights.length;
+  if (count === 0) return [];
+  const baseSum = baseRowHeights.reduce((s, h) => s + h, 0);
+  if (baseSum <= 0) return baseRowHeights.slice();
+
+  const floorHeights = enforceMergedCellMinHeights(
+    singleRowMinHeights.map((h) => Math.max(lineH, Math.ceil((h - 0.5) / lineH) * lineH)),
+    mergedCells,
+    lineH,
+  );
+  const minTotal = floorHeights.reduce((s, h) => s + h, 0);
+  const maxAllowed = Math.max(
+    minTotal,
+    Math.floor(Math.max(0, maxContentH - tableY) / lineH) * lineH,
+  );
+  const snappedTarget = Math.max(
+    minTotal,
+    Math.min(maxAllowed, Math.round(targetTotalHeight / lineH) * lineH),
+  );
+
+  const out = baseRowHeights.map((h) => Math.max(lineH, Math.ceil((h - 1e-6) / lineH) * lineH));
+  const currentTotal = out.reduce((s, h) => s + h, 0);
+  const delta = snappedTarget - currentTotal;
+
+  if (delta > 0) {
+    out[count - 1] += delta;
+  } else if (delta < 0) {
+    let toRemove = -delta;
+    for (let i = count - 1; i >= 0 && toRemove > 0; i -= 1) {
+      const rowFloor = getMinAllowedRowHeight(
+        i,
+        out,
+        singleRowMinHeights,
+        mergedCells,
+        lineH,
+      );
+      const canRemove = Math.max(0, out[i] - rowFloor);
+      const take = Math.min(canRemove, toRemove);
+      if (take > 0) {
+        out[i] -= take;
+        toRemove -= take;
+      }
+    }
+  }
+
+  return enforceMergedCellMinHeights(out, mergedCells, lineH);
+}
+
+/**
+ * Resizes a table from the top edge while keeping the bottom edge anchored on a ruled line,
+ * expanding the first row (and shrinking from the first row downward past minimums).
+ */
+export function resizeTableRowsFromTop(
+  baseRowHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  targetTopY: number,
+  anchorBottomY: number,
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+): {y: number; rowHeights: number[]} {
+  const count = baseRowHeights.length;
+  if (count === 0) return {y: 0, rowHeights: []};
+
+  const snappedBottom = Math.max(lineH, Math.round(anchorBottomY / lineH) * lineH);
+  const snappedTop = Math.max(0, Math.round(targetTopY / lineH) * lineH);
+  const desiredHeight = Math.max(lineH, snappedBottom - snappedTop);
+
+  const floorHeights = enforceMergedCellMinHeights(
+    singleRowMinHeights.map((h) => Math.max(lineH, Math.ceil((h - 0.5) / lineH) * lineH)),
+    mergedCells,
+    lineH,
+  );
+  const minTotal = floorHeights.reduce((s, h) => s + h, 0);
+  const maxAllowed = Math.max(minTotal, snappedBottom);
+  const snappedTarget = Math.max(
+    minTotal,
+    Math.min(maxAllowed, Math.round(desiredHeight / lineH) * lineH),
+  );
+
+  const out = baseRowHeights.map((h) => Math.max(lineH, Math.ceil((h - 1e-6) / lineH) * lineH));
+  const currentTotal = out.reduce((s, h) => s + h, 0);
+  const delta = snappedTarget - currentTotal;
+
+  if (delta > 0) {
+    out[0] += delta;
+  } else if (delta < 0) {
+    let toRemove = -delta;
+    for (let i = 0; i < count && toRemove > 0; i += 1) {
+      const rowFloor = getMinAllowedRowHeight(
+        i,
+        out,
+        singleRowMinHeights,
+        mergedCells,
+        lineH,
+      );
+      const canRemove = Math.max(0, out[i] - rowFloor);
+      const take = Math.min(canRemove, toRemove);
+      if (take > 0) {
+        out[i] -= take;
+        toRemove -= take;
+      }
+    }
+  }
+
+  const rowHeights = enforceMergedCellMinHeights(out, mergedCells, lineH);
+  const totalH = rowHeights.reduce((s, h) => s + h, 0);
+  const y = Math.max(0, Math.floor((snappedBottom - totalH) / lineH) * lineH);
+  return {y, rowHeights};
+}
+
+/**
+ * Snaps a table's vertical position to an exact ruled line inside [0, maxContentH - tableHeight].
+ */
+export function snapTableYToLine(
+  targetY: number,
+  tableHeightPx: number,
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+): number {
+  const safeTableH = Math.max(lineH, Math.ceil((tableHeightPx - 1e-6) / lineH) * lineH);
+  const maxY = Math.max(0, Math.floor((maxContentH - safeTableH) / lineH) * lineH);
+  const snapped = Math.round(targetY / lineH) * lineH;
+  return Math.max(0, Math.min(maxY, snapped));
+}
+
+/**
+ * Computes the live dragged position of a table:
+ * `x` stays inside page side pads; `y` jumps immediately to exact ruled lines during drag.
+ */
+export function computeMoveTablePosition(
+  rawX: number,
+  rawY: number,
+  tableWidthPx: number,
+  tableHeightPx: number,
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+  pageW: number = A5_PAGE_WIDTH_PX,
+  sidePad: number = TABLE_SIDE_PAD_PX,
+): {x: number; y: number} {
+  const maxX = Math.max(sidePad, pageW - sidePad - tableWidthPx);
+  const x = Math.max(sidePad, Math.min(maxX, Math.round(rawX)));
+  const y = snapTableYToLine(rawY, tableHeightPx, lineH, maxContentH);
+  return {x, y};
+}
+
+/**
+ * Scales all column widths proportionally while keeping the RIGHT edge anchored at `anchorRightX`.
+ * Clamps `x >= sidePad` and keeps every column `>= minColW`.
+ */
+export function resizeTableColumnsFromLeft(
+  baseColWidths: readonly number[],
+  targetLeftX: number,
+  anchorRightX: number,
+  minColW: number = TABLE_MIN_COL_WIDTH_PX,
+  maxTableW: number = TABLE_MAX_WIDTH_PX,
+  sidePad: number = TABLE_SIDE_PAD_PX,
+): {x: number; colWidths: number[]} {
+  const count = baseColWidths.length;
+  if (count === 0) return {x: sidePad, colWidths: []};
+  const minTotal = count * minColW;
+  const maxFromRight = Math.max(minTotal, Math.min(maxTableW, anchorRightX - sidePad));
+  const clampedTargetW = Math.max(
+    minTotal,
+    Math.min(maxFromRight, Math.round(anchorRightX - targetLeftX)),
+  );
+  const colWidths = scaleTableColumnsProportionally(
+    baseColWidths,
+    clampedTargetW,
+    Math.max(sidePad, anchorRightX - clampedTargetW),
+    minColW,
+    maxTableW,
+    anchorRightX + sidePad,
+    sidePad,
+  );
+  const actualTotalW = colWidths.reduce((s, w) => s + w, 0);
+  const x = Math.max(sidePad, Math.round(anchorRightX - actualTotalW));
+  return {x, colWidths};
+}
+
+/**
+ * Scales all row heights proportionally in exact 27px multiples while keeping the BOTTOM edge
+ * anchored at `anchorBottomY`. `y` always snaps to an exact ruled line >= 0.
+ */
+export function scaleTableRowsFromTop(
+  baseRowHeights: readonly number[],
+  singleRowMinHeights: readonly number[],
+  targetTopY: number,
+  anchorBottomY: number,
+  mergedCells: ReadonlyArray<{row: number; rowSpan: number; naturalHeight: number}> = [],
+  lineH: number = A5_LINE_HEIGHT_PX,
+): {y: number; rowHeights: number[]} {
+  const snappedBottom = Math.max(lineH, Math.round(anchorBottomY / lineH) * lineH);
+  const snappedTop = Math.max(0, Math.round(targetTopY / lineH) * lineH);
+  const desiredHeight = Math.max(lineH, snappedBottom - snappedTop);
+  const rowHeights = scaleTableRowsProportionally(
+    baseRowHeights,
+    singleRowMinHeights,
+    desiredHeight,
+    0,
+    mergedCells,
+    lineH,
+    snappedBottom,
+  );
+  const totalH = rowHeights.reduce((s, h) => s + h, 0);
+  const y = Math.max(0, Math.floor((snappedBottom - totalH) / lineH) * lineH);
+  return {y, rowHeights};
+}
+
+/**
  * Computes non-overlapping horizontal divider segments for the bottom edge of row `rowIndex`,
  * automatically skipping columns that are spanned through by a vertically merged cell.
  */
@@ -887,6 +1110,35 @@ export function getColDividerSegments(
     if (height > 0) segments.push({top, height});
   }
   return segments;
+}
+
+/**
+ * Converts pixel row heights into positive integer ruled-line counts (rounding UP any odd value).
+ */
+export function heightsPxToRowLines(
+  heights: readonly number[],
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  return heights.map((h) => {
+    if (!Number.isFinite(h) || h <= 0) return 1;
+    return Math.max(1, Math.ceil((h - 1e-6) / lineH));
+  });
+}
+
+/**
+ * Returns undefined when every row height is 1 line so `.ntb` stays compact.
+ * Otherwise returns positive integer line counts (1, 2, 3...).
+ */
+export function normalizeRowLinesForStorage(
+  heightsOrLines: readonly number[] | undefined,
+  options?: {isLines?: boolean; lineH?: number},
+): number[] | undefined {
+  if (!heightsOrLines || heightsOrLines.length === 0) return undefined;
+  const lineH = options?.lineH ?? A5_LINE_HEIGHT_PX;
+  const lines = options?.isLines
+    ? heightsOrLines.map((n) => (Number.isFinite(n) && n > 0 ? Math.max(1, Math.ceil(n - 1e-6)) : 1))
+    : heightsPxToRowLines(heightsOrLines, lineH);
+  return lines.some((n) => n !== 1) ? lines : undefined;
 }
 
 /**

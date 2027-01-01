@@ -12,6 +12,7 @@ import {
   A5_LINES_PER_PAGE,
   A5_PAGE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
+  getTableRowHeightsPx,
   TABLE_AREA_TOP_PX,
   type CornellCueItem,
   type NotebookDocument,
@@ -447,17 +448,14 @@ const PrintTableItem: React.FC<{
   revealRedactions: boolean;
 }> = ({table, revealRedactions}) => {
   const [rowHeights, setRowHeights] = useState<number[]>(() =>
-    table.rows.map((_, i) => table.rowHeights?.[i] ?? A5_LINE_HEIGHT_PX),
+    getTableRowHeightsPx(table, A5_LINE_HEIGHT_PX),
   );
   const measureRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   useLayoutEffect(() => {
+    const savedHeights = getTableRowHeightsPx(table, A5_LINE_HEIGHT_PX);
     const nextHeights = table.rows.map((row, rIdx) => {
-      const customH = table.rowHeights?.[rIdx];
-      let maxH =
-        typeof customH === 'number' && Number.isFinite(customH) && customH > 0
-          ? Math.max(1, Math.round(customH / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX
-          : A5_LINE_HEIGHT_PX;
+      let maxH = savedHeights[rIdx] ?? A5_LINE_HEIGHT_PX;
       for (const cell of row) {
         if (!cell || cell.mergedInto) continue;
         const {rowSpan} = getCellSpan(cell);
@@ -556,14 +554,16 @@ const PrintTableItem: React.FC<{
                   textAlign: cell.textAlign ?? 'left',
                   backgroundColor: cell.bgColor ?? undefined,
                   color: readableInk,
-                  borderRight:
-                    borderStyle === 'all' && !isRightEdge
-                      ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
-                      : 'none',
-                  borderBottom:
-                    borderStyle === 'all' && !isBottomEdge
-                      ? `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`
-                      : 'none',
+                  ...(borderStyle === 'all' && !isRightEdge
+                    ? ({
+                        '--ntb-cell-border-r': `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`,
+                      } as React.CSSProperties)
+                    : {}),
+                  ...(borderStyle === 'all' && !isBottomEdge
+                    ? ({
+                        '--ntb-cell-border-b': `${borderWidth}px solid ${borderColor ?? 'var(--table-border)'}`,
+                      } as React.CSSProperties)
+                    : {}),
                 }}
               >
                 <div

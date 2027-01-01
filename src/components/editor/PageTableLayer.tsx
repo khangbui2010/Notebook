@@ -44,6 +44,7 @@ import {
   A5_LINE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
   createEmptyContent,
+  getTableRowHeightsPx,
   TABLE_AREA_TOP_PX,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
@@ -55,6 +56,7 @@ import {
   canMergeRect,
   canSplitCell,
   computeContentMinRowHeights,
+  computeMoveTablePosition,
   expandSelectionToMerges,
   findAnchorCoord,
   getCellSpan,
@@ -63,11 +65,16 @@ import {
   getReadableCellInkColor,
   getRowDividerSegments,
   mergeRowHeightsWithCustom,
-  normalizeRowHeightsForStorage,
+  normalizeRowLinesForStorage,
   resizeSingleColumnWidth,
   resizeSingleRowHeight,
+  resizeTableColumnsFromLeft,
+  resizeTableRowsFromBottom,
+  resizeTableRowsFromTop,
   scaleTableColumnsProportionally,
+  scaleTableRowsFromTop,
   scaleTableRowsProportionally,
+  snapTableYToLine,
   type NormalizedTableRect,
   type TableCellCoord,
   type TableSelectionRange,
@@ -174,7 +181,7 @@ interface PageTableLayerProps {
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
-    next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]},
+    next: {x: number; y: number; colWidths: number[]; rowLines?: number[]; rowHeights?: number[]},
   ) => void;
   onUpdateCellContent: (
     pageId: string,
@@ -733,7 +740,7 @@ interface FloatingTableProps {
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
-    next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]},
+    next: {x: number; y: number; colWidths: number[]; rowLines?: number[]; rowHeights?: number[]},
   ) => void;
   onUpdateCellContent: (
     pageId: string,
@@ -783,7 +790,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
   onOpenContextMenu,
 }) => {
   const [rowHeights, setRowHeights] = useState<number[]>(() =>
-    table.rows.map((_, i) => table.rowHeights?.[i] ?? A5_LINE_HEIGHT_PX),
+    getTableRowHeightsPx(table, A5_LINE_HEIGHT_PX),
   );
   const [dragPreview, setDragPreview] = useState<{
     x: number;
@@ -838,13 +845,12 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     };
   }, [table.id, totalTableHeight, tableHeightsRef]);
 
-  // Ensure table visual Y stays clamped inside 810px writing area even if content grows
-  const clampedDisplayY = Math.max(
-    0,
-    Math.min(
-      Math.max(0, Math.floor((A5_CONTENT_HEIGHT_PX - totalTableHeight) / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX),
-      displayY,
-    ),
+  // Ensure table visual Y stays on an exact ruled line inside 810px writing area even if content grows
+  const clampedDisplayY = snapTableYToLine(
+    displayY,
+    totalTableHeight,
+    A5_LINE_HEIGHT_PX,
+    A5_CONTENT_HEIGHT_PX,
   );
 
   const gridRef = useRef<HTMLDivElement | null>(null);
@@ -884,9 +890,10 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     );
     rowMeasureInfoRef.current = {singleRowMins, mergedCells, contentMinHeights};
 
+    const savedHeightsPx = getTableRowHeightsPx(table, A5_LINE_HEIGHT_PX);
     const nextHeights = mergeRowHeightsWithCustom(
       contentMinHeights,
-      table.rowHeights,
+      savedHeightsPx,
       A5_LINE_HEIGHT_PX,
     );
 
@@ -899,11 +906,11 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
       }
       return nextHeights;
     });
-  }, [table.rows, table.rowHeights]);
+  }, [table.rows, table.rowLines, table.rowHeights]);
 
   useLayoutEffect(() => {
     measureRows();
-  }, [measureRows, displayColWidths, table.rows, table.rowHeights, syncNonce]);
+  }, [measureRows, displayColWidths, table.rows, table.rowLines, table.rowHeights, syncNonce]);
 
   useEffect(() => {
     if (typeof ResizeObserver === 'undefined') return;
@@ -1144,12 +1151,6 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     const grabOffsetX = startLogicalX - startX;
     const grabOffsetY = startLogicalY - startY;
 
-    const maxX = Math.max(
-      TABLE_SIDE_PAD_PX,
-      A5_PAGE_WIDTH_PX - TABLE_SIDE_PAD_PX - tblW,
-    );
-    const maxY = Math.max(0, A5_CONTENT_HEIGHT_PX - tblH);
-
     let lastX = startX;
     let lastY = startY;
     let didMove = false;
@@ -1167,19 +1168,22 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
         const logicalX = ((clientX - rect.left) / rect.width) * A5_PAGE_WIDTH_PX;
         const logicalY = ((clientY - rect.top) / rect.height) * A5_CONTENT_HEIGHT_PX;
-        const nextX = Math.max(
+        // Snap Y directly to ruled lines during drag (never drift mid-line)
+        const {x: nextX, y: nextY} = computeMoveTablePosition(
+          logicalX - grabOffsetX,
+          logicalY - grabOffsetY,
+          tblW,
+          tblH,
+          A5_LINE_HEIGHT_PX,
+          A5_CONTENT_HEIGHT_PX,
+          A5_PAGE_WIDTH_PX,
           TABLE_SIDE_PAD_PX,
-          Math.min(maxX, Math.round(logicalX - grabOffsetX)),
-        );
-        const nextY = Math.max(
-          0,
-          Math.min(maxY, Math.round(logicalY - grabOffsetY)),
         );
 
         if (
           Math.hypot(clientX - startClientX, clientY - startClientY) > 3 ||
           Math.abs(nextX - startX) > 1 ||
-          Math.abs(nextY - startY) > 1
+          nextY !== startY
         ) {
           didMove = true;
         }
@@ -1194,17 +1198,11 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
         setDragPreview(null);
         if (!didMove) return;
 
-        const snappedMaxY = Math.max(
-          0,
-          Math.floor((A5_CONTENT_HEIGHT_PX - tblH) / A5_LINE_HEIGHT_PX) *
-            A5_LINE_HEIGHT_PX,
-        );
-        const snappedY = Math.max(
-          0,
-          Math.min(
-            snappedMaxY,
-            Math.round(lastY / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX,
-          ),
+        const snappedY = snapTableYToLine(
+          lastY,
+          tblH,
+          A5_LINE_HEIGHT_PX,
+          A5_CONTENT_HEIGHT_PX,
         );
         if (lastX === startX && snappedY === startY) return;
 
@@ -1354,7 +1352,7 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
             x: tableX,
             y: tableY,
             colWidths: baseColWidths,
-            rowHeights: normalizeRowHeightsForStorage(latestHeights, A5_LINE_HEIGHT_PX),
+            rowLines: normalizeRowLinesForStorage(latestHeights, {lineH: A5_LINE_HEIGHT_PX}),
           });
         }
       },
@@ -1368,9 +1366,19 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
     );
   };
 
+  type OuterResizeMode =
+    | 'left'
+    | 'right'
+    | 'top'
+    | 'bottom'
+    | 'nw'
+    | 'ne'
+    | 'sw'
+    | 'corner';
+
   const startResizeTableOuter = (
     e: React.PointerEvent<HTMLDivElement>,
-    mode: 'right' | 'bottom' | 'corner',
+    mode: OuterResizeMode,
   ) => {
     if (e.button !== 0) return;
     const layerEl = layerRef.current;
@@ -1380,25 +1388,51 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
 
     e.preventDefault();
     e.stopPropagation();
+    onSelectTable({pageId, tableId: table.id});
 
     const baseColWidths = [...table.colWidths];
     const baseRowHeights = [...rowHeights];
     const {singleRowMins, mergedCells} = rowMeasureInfoRef.current;
-    const tableX = table.x;
-    const tableY = clampedDisplayY;
+    const startX = table.x;
+    const startY = clampedDisplayY;
     const startTotalW = baseColWidths.reduce((s, w) => s + w, 0);
     const startTotalH = baseRowHeights.reduce((s, h) => s + h, 0);
+    const anchorRightX = startX + startTotalW;
+    const anchorBottomY = startY + startTotalH;
 
     const startLogicalX =
       ((e.clientX - startRect.left) / startRect.width) * A5_PAGE_WIDTH_PX;
     const startLogicalY =
       ((e.clientY - startRect.top) / startRect.height) * A5_CONTENT_HEIGHT_PX;
-    const grabOffsetX = startLogicalX - (tableX + startTotalW);
-    const grabOffsetY = startLogicalY - (tableY + startTotalH);
 
+    const affectsLeft = mode === 'left' || mode === 'nw' || mode === 'sw';
+    const affectsRight = mode === 'right' || mode === 'ne' || mode === 'corner';
+    const affectsTop = mode === 'top' || mode === 'nw' || mode === 'ne';
+    const affectsBottom = mode === 'bottom' || mode === 'sw' || mode === 'corner';
+
+    const grabOffsetX = affectsLeft
+      ? startLogicalX - startX
+      : affectsRight
+        ? startLogicalX - anchorRightX
+        : 0;
+    const grabOffsetY = affectsTop
+      ? startLogicalY - startY
+      : affectsBottom
+        ? startLogicalY - anchorBottomY
+        : 0;
+
+    let latestX = startX;
+    let latestY = startY;
     let latestWidths = baseColWidths;
     let latestHeights = baseRowHeights;
-    const cursor = mode === 'right' ? 'ew-resize' : mode === 'bottom' ? 'ns-resize' : 'nwse-resize';
+    const cursor =
+      mode === 'left' || mode === 'right'
+        ? 'ew-resize'
+        : mode === 'top' || mode === 'bottom'
+          ? 'ns-resize'
+          : mode === 'nw' || mode === 'corner'
+            ? 'nwse-resize'
+            : 'nesw-resize';
     setActiveResizeHandle(`edge-${mode}`);
 
     attachDragTracking(
@@ -1410,37 +1444,86 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
         const rect = currentLayerEl.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return;
 
+        let nextX = latestX;
+        let nextY = latestY;
         let nextWidths = latestWidths;
         let nextHeights = latestHeights;
 
-        if (mode === 'right' || mode === 'corner') {
+        if (affectsRight) {
           const logicalX = ((clientX - rect.left) / rect.width) * A5_PAGE_WIDTH_PX;
-          const targetTotalW = logicalX - grabOffsetX - tableX;
-          nextWidths = scaleTableColumnsProportionally(baseColWidths, targetTotalW, tableX);
-        }
-        if (mode === 'bottom' || mode === 'corner') {
-          const logicalY = ((clientY - rect.top) / rect.height) * A5_CONTENT_HEIGHT_PX;
-          const targetTotalH = logicalY - grabOffsetY - tableY;
-          nextHeights = scaleTableRowsProportionally(
-            baseRowHeights,
-            singleRowMins,
-            targetTotalH,
-            tableY,
-            mergedCells,
-            A5_LINE_HEIGHT_PX,
-            A5_CONTENT_HEIGHT_PX,
-          );
+          const targetTotalW = logicalX - grabOffsetX - startX;
+          nextWidths = scaleTableColumnsProportionally(baseColWidths, targetTotalW, startX);
+          nextX = startX;
+        } else if (affectsLeft) {
+          const logicalX = ((clientX - rect.left) / rect.width) * A5_PAGE_WIDTH_PX;
+          const targetLeftX = logicalX - grabOffsetX;
+          const res = resizeTableColumnsFromLeft(baseColWidths, targetLeftX, anchorRightX);
+          nextX = res.x;
+          nextWidths = res.colWidths;
         }
 
+        if (affectsBottom) {
+          const logicalY = ((clientY - rect.top) / rect.height) * A5_CONTENT_HEIGHT_PX;
+          const targetTotalH = logicalY - grabOffsetY - startY;
+          nextHeights =
+            mode === 'bottom'
+              ? resizeTableRowsFromBottom(
+                  baseRowHeights,
+                  singleRowMins,
+                  targetTotalH,
+                  startY,
+                  mergedCells,
+                  A5_LINE_HEIGHT_PX,
+                  A5_CONTENT_HEIGHT_PX,
+                )
+              : scaleTableRowsProportionally(
+                  baseRowHeights,
+                  singleRowMins,
+                  targetTotalH,
+                  startY,
+                  mergedCells,
+                  A5_LINE_HEIGHT_PX,
+                  A5_CONTENT_HEIGHT_PX,
+                );
+          nextY = startY;
+        } else if (affectsTop) {
+          const logicalY = ((clientY - rect.top) / rect.height) * A5_CONTENT_HEIGHT_PX;
+          const targetTopY = logicalY - grabOffsetY;
+          const res =
+            mode === 'top'
+              ? resizeTableRowsFromTop(
+                  baseRowHeights,
+                  singleRowMins,
+                  targetTopY,
+                  anchorBottomY,
+                  mergedCells,
+                  A5_LINE_HEIGHT_PX,
+                )
+              : scaleTableRowsFromTop(
+                  baseRowHeights,
+                  singleRowMins,
+                  targetTopY,
+                  anchorBottomY,
+                  mergedCells,
+                  A5_LINE_HEIGHT_PX,
+                );
+          nextY = res.y;
+          nextHeights = res.rowHeights;
+        }
+
+        const xChanged = nextX !== latestX;
+        const yChanged = nextY !== latestY;
         const wChanged = nextWidths.some((w, i) => w !== latestWidths[i]);
         const hChanged = nextHeights.some((h, i) => h !== latestHeights[i]);
-        if (!wChanged && !hChanged) return;
+        if (!xChanged && !yChanged && !wChanged && !hChanged) return;
 
+        latestX = nextX;
+        latestY = nextY;
         latestWidths = nextWidths;
         latestHeights = nextHeights;
         setDragPreview({
-          x: tableX,
-          y: tableY,
+          x: latestX,
+          y: latestY,
           colWidths: latestWidths,
           rowHeights: latestHeights,
         });
@@ -1448,15 +1531,17 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
       () => {
         setActiveResizeHandle(null);
         setDragPreview(null);
+        const xChanged = latestX !== startX;
+        const yChanged = latestY !== startY;
         const wChanged = latestWidths.some((w, i) => w !== baseColWidths[i]);
         const hChanged = latestHeights.some((h, i) => h !== baseRowHeights[i]);
-        if (wChanged || hChanged) {
+        if (xChanged || yChanged || wChanged || hChanged) {
           onUpdateTableGeometry(pageId, table.id, {
-            x: tableX,
-            y: tableY,
+            x: latestX,
+            y: latestY,
             colWidths: latestWidths,
             ...(hChanged
-              ? {rowHeights: normalizeRowHeightsForStorage(latestHeights, A5_LINE_HEIGHT_PX)}
+              ? {rowLines: normalizeRowLinesForStorage(latestHeights, {lineH: A5_LINE_HEIGHT_PX})}
               : {}),
           });
         }
@@ -1615,8 +1700,8 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
           handleInsideCorner
             ? 'left-1 top-1'
             : handleBelowCorner
-              ? '-left-px top-full mt-0.5'
-              : '-left-px bottom-full mb-0.5'
+              ? '-left-px top-full mt-1.5'
+              : '-left-px bottom-full mb-1.5'
         } ${showHandle ? 'opacity-100' : 'pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100'}`}
       >
         <button
@@ -1652,20 +1737,6 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
           <Trash2 className="h-3 w-3" strokeWidth={2} />
           <span>Xóa bảng</span>
         </button>
-      </div>
-
-      {/* Clickable outer border frame strips (selecting frame enables Delete key) */}
-      <div
-        className="ntb-table-frame-hit"
-        onMouseDown={(e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onSelectTable({pageId, tableId: table.id});
-        }}
-        aria-hidden="true"
-      >
-        <span className="ntb-table-frame-left" />
       </div>
 
       {/* Column select strips (top edge) */}
@@ -1804,8 +1875,12 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
                   textAlign: cell.textAlign ?? 'left',
                   backgroundColor: cell.bgColor ?? undefined,
                   color: readableInk,
-                  borderRight: borderRightVal,
-                  borderBottom: borderBottomVal,
+                  ...(borderRightVal !== 'none'
+                    ? ({'--ntb-cell-border-r': borderRightVal} as React.CSSProperties)
+                    : {}),
+                  ...(borderBottomVal !== 'none'
+                    ? ({'--ntb-cell-border-b': borderBottomVal} as React.CSSProperties)
+                    : {}),
                 }}
                 onPointerEnter={() => handleCellPointerEnter(rowIndex, colIndex)}
                 onMouseDown={(e) => {
@@ -1954,12 +2029,11 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
               activeResizeHandle === `col-${colIdx}` ? 'is-active' : ''
             }`}
             style={{
-              left: `${offsetX - 5}px`,
+              left: `${offsetX - 4}px`,
               top: `${seg.top}px`,
               height: `${seg.height}px`,
             }}
             onPointerDown={(e) => startResizeColumn(e, colIdx)}
-            title="Kéo để đổi độ rộng cột (Esc hủy)"
             aria-hidden="true"
           />
         ));
@@ -1981,47 +2055,81 @@ const FloatingTable: React.FC<FloatingTableProps> = ({
               activeResizeHandle === `row-${rowIdx}` ? 'is-active' : ''
             }`}
             style={{
-              top: `${offsetY - 5}px`,
+              top: `${offsetY - 4}px`,
               left: `${seg.left}px`,
               width: `${seg.width}px`,
             }}
             onPointerDown={(e) => startResizeRow(e, rowIdx)}
-            title="Kéo để đổi chiều cao hàng phía trên (bội số 27px, Esc hủy)"
             aria-hidden="true"
           />
         ));
       })}
 
-      {/* Outer right edge: scale all columns proportionally */}
+      {/* Outer edges: resize table along all 4 sides */}
+      <div
+        data-resize-handle="edge-left"
+        className={`ntb-table-edge-left ${
+          activeResizeHandle === 'edge-left' ? 'is-active' : ''
+        }`}
+        onPointerDown={(e) => startResizeTableOuter(e, 'left')}
+        aria-hidden="true"
+      />
       <div
         data-resize-handle="edge-right"
         className={`ntb-table-edge-right ${
           activeResizeHandle === 'edge-right' ? 'is-active' : ''
         }`}
         onPointerDown={(e) => startResizeTableOuter(e, 'right')}
-        title="Kéo cạnh phải để giãn/thu các cột theo tỉ lệ (Esc hủy)"
         aria-hidden="true"
       />
-
-      {/* Outer bottom edge: scale all rows proportionally */}
+      <div
+        data-resize-handle="edge-top"
+        className={`ntb-table-edge-top ${
+          activeResizeHandle === 'edge-top' ? 'is-active' : ''
+        }`}
+        onPointerDown={(e) => startResizeTableOuter(e, 'top')}
+        aria-hidden="true"
+      />
       <div
         data-resize-handle="edge-bottom"
         className={`ntb-table-edge-bottom ${
           activeResizeHandle === 'edge-bottom' ? 'is-active' : ''
         }`}
         onPointerDown={(e) => startResizeTableOuter(e, 'bottom')}
-        title="Kéo cạnh dưới để giãn/thu các hàng theo tỉ lệ (Esc hủy)"
         aria-hidden="true"
       />
 
-      {/* Bottom-right corner: scale whole table (both columns and rows) proportionally */}
+      {/* Outer corners: resize width & height together */}
+      <div
+        data-resize-handle="edge-nw"
+        className={`ntb-table-corner-resizer is-nw ${
+          activeResizeHandle === 'edge-nw' ? 'is-active' : ''
+        }`}
+        onPointerDown={(e) => startResizeTableOuter(e, 'nw')}
+        aria-hidden="true"
+      />
+      <div
+        data-resize-handle="edge-ne"
+        className={`ntb-table-corner-resizer is-ne ${
+          activeResizeHandle === 'edge-ne' ? 'is-active' : ''
+        }`}
+        onPointerDown={(e) => startResizeTableOuter(e, 'ne')}
+        aria-hidden="true"
+      />
+      <div
+        data-resize-handle="edge-sw"
+        className={`ntb-table-corner-resizer is-sw ${
+          activeResizeHandle === 'edge-sw' ? 'is-active' : ''
+        }`}
+        onPointerDown={(e) => startResizeTableOuter(e, 'sw')}
+        aria-hidden="true"
+      />
       <div
         data-resize-handle="edge-corner"
-        className={`ntb-table-corner-resizer ${
+        className={`ntb-table-corner-resizer is-se ${
           activeResizeHandle === 'edge-corner' ? 'is-active' : ''
         }`}
         onPointerDown={(e) => startResizeTableOuter(e, 'corner')}
-        title="Kéo góc để đổi cỡ cả bảng theo tỉ lệ (Esc hủy)"
         aria-hidden="true"
       />
     </div>

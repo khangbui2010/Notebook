@@ -886,13 +886,24 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
 }
 
 .ntb-table-grid {
+  position: relative;
   box-sizing: border-box;
   background-color: var(--table-bg);
-  border: var(--ntb-table-border-width, 1px) solid
-    var(--ntb-table-border-color, var(--table-border));
+  border: 0;
 }
 
-.ntb-table-grid.border-none {
+.ntb-table-grid::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: var(--ntb-table-border-width, 1px) solid
+    var(--ntb-table-border-color, var(--table-border));
+  pointer-events: none;
+  z-index: 4;
+}
+
+.ntb-table-grid.border-none::after {
   border-color: transparent;
 }
 
@@ -970,6 +981,18 @@ html.dark .notebook-lined-area .ProseMirror .ntb-toc-flash {
   z-index: 3;
 }
 
+/* Zero-shift internal cell borders so borderWidth never reduces row height */
+.ntb-table-cell::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border-right: var(--ntb-cell-border-r, none);
+  border-bottom: var(--ntb-cell-border-b, none);
+  pointer-events: none;
+  z-index: 1;
+}
+
 .ntb-table-cell.ntb-table-header-cell .ProseMirror p,
 .ntb-table-cell.ntb-table-header-cell .ntb-table-cell-static p {
   font-weight: 700;
@@ -1008,8 +1031,8 @@ html.dark .ntb-table-cell[data-cell-bg="true"] span[data-dark-ink] {
 
 .ntb-table-col-select {
   position: absolute;
-  top: -8px;
-  height: 7px;
+  top: -11px;
+  height: 6px;
   border-radius: 2px 2px 0 0;
   background: color-mix(in srgb, var(--accent) 32%, transparent);
   border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
@@ -1024,8 +1047,8 @@ html.dark .ntb-table-cell[data-cell-bg="true"] span[data-dark-ink] {
 
 .ntb-table-row-select {
   position: absolute;
-  left: -8px;
-  width: 7px;
+  left: -11px;
+  width: 6px;
   border-radius: 2px 0 0 2px;
   background: color-mix(in srgb, var(--accent) 32%, transparent);
   border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
@@ -1040,13 +1063,15 @@ html.dark .ntb-table-cell[data-cell-bg="true"] span[data-dark-ink] {
 
 .ntb-table-cell-measure {
   width: 100%;
-  min-height: 26px;
+  min-height: 27px;
+  position: relative;
+  z-index: 2;
 }
 
 .ntb-table-cell .ProseMirror,
 .ntb-table-cell-static {
   outline: none;
-  min-height: 26px;
+  min-height: 27px;
   color: var(--paper-ink);
   font-family: var(--notebook-default-font);
   font-size: 20px;
@@ -1191,7 +1216,7 @@ html.dark .ntb-table-cell .ntb-search-match-active {
 
 .ntb-table-col-resizer {
   position: absolute;
-  width: 10px;
+  width: 8px;
   cursor: col-resize;
   z-index: 5;
   touch-action: none;
@@ -1203,14 +1228,14 @@ html.dark .ntb-table-cell .ntb-search-match-active {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 4px;
+  left: 3px;
   width: 2px;
   background-color: var(--accent);
 }
 
 .ntb-table-row-resizer {
   position: absolute;
-  height: 10px;
+  height: 8px;
   cursor: row-resize;
   z-index: 5;
   touch-action: none;
@@ -1222,17 +1247,39 @@ html.dark .ntb-table-cell .ntb-search-match-active {
   position: absolute;
   left: 0;
   right: 0;
-  top: 4px;
+  top: 3px;
   height: 2px;
+  background-color: var(--accent);
+}
+
+.ntb-table-edge-left {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: -4px;
+  width: 8px;
+  cursor: ew-resize;
+  z-index: 6;
+  touch-action: none;
+}
+
+.ntb-table-edge-left:hover::after,
+.ntb-table-edge-left.is-active::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  bottom: -6px;
+  left: 3px;
+  width: 2px;
   background-color: var(--accent);
 }
 
 .ntb-table-edge-right {
   position: absolute;
-  top: 0;
-  bottom: 10px;
-  right: -5px;
-  width: 10px;
+  top: 6px;
+  bottom: 6px;
+  right: -4px;
+  width: 8px;
   cursor: ew-resize;
   z-index: 6;
   touch-action: none;
@@ -1242,19 +1289,41 @@ html.dark .ntb-table-cell .ntb-search-match-active {
 .ntb-table-edge-right.is-active::after {
   content: "";
   position: absolute;
-  top: 0;
-  bottom: -10px;
-  left: 4px;
+  top: -6px;
+  bottom: -6px;
+  left: 3px;
   width: 2px;
+  background-color: var(--accent);
+}
+
+.ntb-table-edge-top {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: -4px;
+  height: 8px;
+  cursor: ns-resize;
+  z-index: 6;
+  touch-action: none;
+}
+
+.ntb-table-edge-top:hover::after,
+.ntb-table-edge-top.is-active::after {
+  content: "";
+  position: absolute;
+  left: -6px;
+  right: -6px;
+  top: 3px;
+  height: 2px;
   background-color: var(--accent);
 }
 
 .ntb-table-edge-bottom {
   position: absolute;
-  left: 0;
-  right: 10px;
-  bottom: -5px;
-  height: 10px;
+  left: 6px;
+  right: 6px;
+  bottom: -4px;
+  height: 8px;
   cursor: ns-resize;
   z-index: 6;
   touch-action: none;
@@ -1264,42 +1333,84 @@ html.dark .ntb-table-cell .ntb-search-match-active {
 .ntb-table-edge-bottom.is-active::after {
   content: "";
   position: absolute;
-  left: 0;
-  right: -10px;
-  top: 4px;
+  left: -6px;
+  right: -6px;
+  top: 3px;
   height: 2px;
   background-color: var(--accent);
 }
 
 .ntb-table-corner-resizer {
   position: absolute;
-  right: -7px;
-  bottom: -7px;
-  width: 14px;
-  height: 14px;
-  cursor: nwse-resize;
+  width: 12px;
+  height: 12px;
   z-index: 8;
   touch-action: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 3px;
+  border-radius: 2px;
+}
+
+.ntb-table-corner-resizer.is-nw {
+  left: -6px;
+  top: -6px;
+  cursor: nwse-resize;
+}
+
+.ntb-table-corner-resizer.is-ne {
+  right: -6px;
+  top: -6px;
+  cursor: nesw-resize;
+}
+
+.ntb-table-corner-resizer.is-sw {
+  left: -6px;
+  bottom: -6px;
+  cursor: nesw-resize;
+}
+
+.ntb-table-corner-resizer.is-se {
+  right: -6px;
+  bottom: -6px;
+  cursor: nwse-resize;
 }
 
 .ntb-table-corner-resizer::after {
   content: "";
-  width: 8px;
-  height: 8px;
-  border-right: 2px solid var(--accent);
-  border-bottom: 2px solid var(--accent);
-  border-radius: 0 0 2px 0;
+  width: 7px;
+  height: 7px;
   opacity: 0;
   transition: opacity 120ms ease, transform 120ms ease;
 }
 
-.ntb-table-wrap:hover .ntb-table-corner-resizer::after,
-.ntb-table-wrap.is-active .ntb-table-corner-resizer::after,
-.ntb-table-wrap.is-selected .ntb-table-corner-resizer::after,
+.ntb-table-corner-resizer.is-nw::after {
+  border-left: 2px solid var(--accent);
+  border-top: 2px solid var(--accent);
+  border-radius: 2px 0 0 0;
+}
+
+.ntb-table-corner-resizer.is-ne::after {
+  border-right: 2px solid var(--accent);
+  border-top: 2px solid var(--accent);
+  border-radius: 0 2px 0 0;
+}
+
+.ntb-table-corner-resizer.is-sw::after {
+  border-left: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  border-radius: 0 0 0 2px;
+}
+
+.ntb-table-corner-resizer.is-se::after {
+  border-right: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  border-radius: 0 0 2px 0;
+}
+
+.ntb-table-wrap:hover .ntb-table-corner-resizer.is-se::after,
+.ntb-table-wrap.is-active .ntb-table-corner-resizer.is-se::after,
+.ntb-table-wrap.is-selected .ntb-table-corner-resizer.is-se::after,
 .ntb-table-corner-resizer:hover::after,
 .ntb-table-corner-resizer.is-active::after {
   opacity: 0.9;
@@ -2418,7 +2529,9 @@ html.dark .ntb-cornell-cue-item {
 .ntb-print-root .ntb-table-row-select,
 .ntb-print-root .ntb-table-col-resizer,
 .ntb-print-root .ntb-table-row-resizer,
+.ntb-print-root .ntb-table-edge-left,
 .ntb-print-root .ntb-table-edge-right,
+.ntb-print-root .ntb-table-edge-top,
 .ntb-print-root .ntb-table-edge-bottom,
 .ntb-print-root .ntb-table-corner-resizer {
   display: none !important;
@@ -2432,14 +2545,17 @@ html.dark .ntb-cornell-cue-item {
   .ntb-cornell-resize-handle,
   .ntb-table-col-resizer,
   .ntb-table-row-resizer,
+  .ntb-table-edge-left,
   .ntb-table-edge-right,
+  .ntb-table-edge-top,
   .ntb-table-edge-bottom,
   .ntb-table-corner-resizer {
     display: none !important;
   }
 }
 
-.ntb-print-root .ntb-table-grid.border-none {
+.ntb-print-root .ntb-table-grid.border-none,
+.ntb-print-root .ntb-table-grid.border-none::after {
   outline: none !important;
   border-color: transparent !important;
 }

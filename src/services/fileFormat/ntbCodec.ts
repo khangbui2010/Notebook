@@ -26,7 +26,7 @@ import {
   sanitizePageGraph,
   sanitizePaperStyle,
   sanitizeTableCellStyleFields,
-  sanitizeTableRowHeights,
+  sanitizeTableRowLines,
   sanitizeTableStyleFields,
   sanitizeTocItems,
   TABLE_MAX_WIDTH_PX,
@@ -43,12 +43,15 @@ import {
   type NotebookPageIndexEntry,
   type NotebookPageTable,
   type NotebookPageTableCell,
+  type NotebookViewState,
   type StoredAssetBlob,
   type TocItem,
 } from '../../types/notebook';
 import {normalizeTableMerges} from '../../utils/tableOps';
+import {sanitizeNotebookViewState} from '../../utils/viewState';
 
 const MANIFEST_ENTRY = 'manifest.json';
+const VIEW_STATE_ENTRY = 'view.json';
 const LEGACY_CONTENT_ENTRY = 'content.json';
 const PAGES_FOLDER = 'pages';
 const ASSETS_FOLDER = 'assets';
@@ -104,6 +107,7 @@ interface ManifestFileShape extends NotebookMeta {
 export interface UnpackedNotebookResult {
   document: NotebookDocument;
   assets: Map<string, StoredAssetBlob>;
+  viewState?: NotebookViewState | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -464,9 +468,9 @@ function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
 
     const rawId = typeof item.id === 'string' ? item.id : '';
     const id = SAFE_ID_RE.test(rawId) ? rawId : createTableId();
-    const rowHeights = sanitizeTableRowHeights(item.rowHeights, rows.length);
-    const totalRowH = rowHeights
-      ? rowHeights.reduce((s, h) => s + h, 0)
+    const rowLines = sanitizeTableRowLines(item.rowLines, item.rowHeights, rows.length);
+    const totalRowH = rowLines
+      ? rowLines.reduce((s, n) => s + n, 0) * A5_LINE_HEIGHT_PX
       : rows.length * A5_LINE_HEIGHT_PX;
     const rawX = typeof item.x === 'number' && Number.isFinite(item.x) ? item.x : TABLE_SIDE_PAD_PX;
     const rawY = typeof item.y === 'number' && Number.isFinite(item.y) ? item.y : 0;
@@ -486,7 +490,7 @@ function sanitizePageTables(rawTables: unknown): NotebookPageTable[] {
         x,
         y,
         colWidths,
-        ...(rowHeights ? {rowHeights} : {}),
+        ...(rowLines ? {rowLines} : {}),
         rows,
         ...tableStyle,
         ...sanitizeCornellBlockAttachment(item),
@@ -597,6 +601,7 @@ async function readEntryTextWithLimit(
 export async function packNotebookToNtb(
   doc: NotebookDocument,
   assetStore: Map<string, StoredAssetBlob>,
+  viewState?: NotebookViewState | null,
 ): Promise<Blob> {
   const zip = new JSZip();
 
@@ -651,7 +656,13 @@ export async function packNotebookToNtb(
       payload.cornell = page.cornell;
     }
     if (activeImages.length > 0) payload.images = activeImages;
-    if (activeTables.length > 0) payload.tables = activeTables;
+    if (activeTables.length > 0) {
+      payload.tables = activeTables.map((tbl) => {
+        const normalizedLines = sanitizeTableRowLines(tbl.rowLines, tbl.rowHeights, tbl.rows.length);
+        const {rowHeights: _legacyHeights, rowLines: _oldLines, ...rest} = tbl;
+        return normalizedLines ? {...rest, rowLines: normalizedLines} : rest;
+      });
+    }
     if (activeGraphs.length > 0) payload.graphs = activeGraphs;
     if (activeFloats.length > 0) payload.floats = activeFloats;
     zip.file(file, JSON.stringify(payload));
@@ -690,6 +701,15 @@ export async function packNotebookToNtb(
   };
 
   zip.file(MANIFEST_ENTRY, JSON.stringify(manifest, null, 2));
+
+  if (viewState) {
+    const cleanView = sanitizeNotebookViewState(viewState, {
+      fallbackUpdatedAt: new Date().toISOString(),
+    });
+    if (cleanView) {
+      zip.file(VIEW_STATE_ENTRY, JSON.stringify(cleanView, null, 2));
+    }
+  }
 
   return zip.generateAsync({
     type: 'blob',
@@ -782,6 +802,19 @@ export async function unpackNotebookFromNtb(
     typeof rawMeta.name === 'string' && rawMeta.name.trim()
       ? rawMeta.name.trim().replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120)
       : cleanFallback.slice(0, 120);
+
+  // Load optional view.json working state (corrupt or unexpected values are safely ignored)
+  let viewState: NotebookViewState | null = null;
+  const viewEntry = zip.file(VIEW_STATE_ENTRY);
+  if (viewEntry && !viewEntry.dir) {
+    try {
+      const viewText = await readEntryTextWithLimit(viewEntry, MAX_JSON_ENTRY_BYTES, budget);
+      const parsedView = safeJsonParse(viewText);
+      viewState = sanitizeNotebookViewState(parsedView);
+    } catch {
+      viewState = null;
+    }
+  }
 
   // Load & validate binary image assets from `assets/` (if any exist)
   const assetMap = new Map<string, StoredAssetBlob>();
@@ -1001,6 +1034,7 @@ export async function unpackNotebookFromNtb(
         toc,
       },
       assets: assetMap,
+      viewState,
     };
   }
 
@@ -1034,6 +1068,7 @@ export async function unpackNotebookFromNtb(
       ],
     },
     assets: assetMap,
+    viewState,
   };
 }
 

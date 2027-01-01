@@ -5,6 +5,7 @@ import {
   A5_PAGE_WIDTH_PX,
   createBlockId,
   FLOAT_MIN_WIDTH_PX,
+  getTableRowHeightsPx,
   TABLE_AREA_TOP_PX,
   TABLE_MIN_COL_WIDTH_PX,
   TABLE_SIDE_PAD_PX,
@@ -964,9 +965,10 @@ export function collectPageCornellBlockRects(
   }
   for (const tbl of page.tables ?? []) {
     const width = tbl.colWidths.reduce((s, w) => s + w, 0);
-    const fallbackH = tbl.rowHeights?.length
-      ? tbl.rowHeights.reduce((s, h) => s + h, 0)
-      : Math.max(1, tbl.rows.length) * A5_LINE_HEIGHT_PX;
+    const fallbackH = Math.max(
+      A5_LINE_HEIGHT_PX,
+      getTableRowHeightsPx(tbl, A5_LINE_HEIGHT_PX).reduce((s, h) => s + h, 0),
+    );
     const height = measuredHeights?.tables?.[tbl.id] ?? fallbackH;
     out.push({
       id: tbl.id,

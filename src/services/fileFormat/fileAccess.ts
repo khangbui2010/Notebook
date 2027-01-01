@@ -2,6 +2,7 @@ import {
   NTB_FILE_EXTENSION,
   NTB_MIME_TYPE,
   type NotebookDocument,
+  type NotebookViewState,
   type StoredAssetBlob,
 } from '../../types/notebook';
 import {
@@ -17,6 +18,7 @@ export interface OpenedNotebookResult {
   fileName: string;
   fileHandle: FileSystemFileHandle | null;
   lastModified: number | null;
+  viewState?: NotebookViewState | null;
 }
 
 export type SaveConflictReason = 'modified' | 'backup';
@@ -26,6 +28,7 @@ export interface SaveNotebookOptions {
   lastKnownModified?: number | null;
   requireBackupConfirm?: boolean;
   skipOverwriteCheck?: boolean;
+  viewState?: NotebookViewState | null;
 }
 
 export interface SaveNotebookResult {
@@ -236,6 +239,7 @@ function openFileViaInput(): Promise<OpenedNotebookResult | null> {
           fileName: file.name,
           fileHandle: null,
           lastModified: Number.isFinite(file.lastModified) ? file.lastModified : null,
+          viewState: unpacked.viewState ?? null,
         });
       } catch (err) {
         reject(err);
@@ -265,6 +269,7 @@ export async function openNtbFromHandle(
     fileName: file.name,
     fileHandle: handle,
     lastModified: Number.isFinite(file.lastModified) ? file.lastModified : null,
+    viewState: unpacked.viewState ?? null,
   };
 }
 
@@ -334,6 +339,7 @@ export async function saveNtbFile(
     lastKnownModified = null,
     requireBackupConfirm = false,
     skipOverwriteCheck = false,
+    viewState = null,
   } = options;
 
   const suggestedName = existingFileName || sanitizeNtbFileName(document.meta.name);
@@ -414,7 +420,7 @@ export async function saveNtbFile(
 
     let blob: Blob;
     try {
-      blob = await packNotebookToNtb(document, assetStore);
+      blob = await packNotebookToNtb(document, assetStore, viewState);
     } catch (error) {
       return {
         saved: false,
@@ -496,7 +502,7 @@ export async function saveNtbFile(
     const pickedName = pickedHandle.name || suggestedName;
     let blob: Blob;
     try {
-      blob = await packNotebookToNtb(document, assetStore);
+      blob = await packNotebookToNtb(document, assetStore, viewState);
     } catch (error) {
       return {
         saved: false,
@@ -541,7 +547,7 @@ export async function saveNtbFile(
   // Download fallback ONLY when the browser lacks File System Access API
   let blob: Blob;
   try {
-    blob = await packNotebookToNtb(document, assetStore);
+    blob = await packNotebookToNtb(document, assetStore, viewState);
   } catch (error) {
     return {
       saved: false,

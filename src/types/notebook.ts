@@ -134,6 +134,9 @@ export interface NotebookPageTable extends CornellBlockAttachment {
   x: number;
   y: number;
   colWidths: number[];
+  /** Integer number of ruled lines (1, 2, 3...) per row. Omitted when all rows are 1 line. */
+  rowLines?: number[];
+  /** @deprecated Legacy pixel row heights kept only for reading older notebooks. */
   rowHeights?: number[];
   rows: NotebookPageTableCell[][];
   headerRow?: boolean;
@@ -323,6 +326,10 @@ export interface NotebookViewState {
   ribbonTab?: NotebookRibbonTab;
   sidebarOpen?: boolean;
   sidebarTab?: NotebookSidebarTab;
+  collapsedTocIds?: string[];
+  pageFlipEnabled?: boolean;
+  codeWordWrap?: boolean;
+  codeAutocomplete?: boolean;
   presetMarks?: NotebookPresetMark[] | null;
   lastHighlightColor?: string;
   updatedAt: string;
@@ -828,8 +835,101 @@ export function sanitizeTableStyleFields(
 }
 
 /**
+ * Converts a pixel height to a positive integer number of ruled lines, always rounding UP
+ * so odd/fractional heights never clip content.
+ */
+export function pxToLineCountCeil(
+  heightPx: number,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number {
+  if (!Number.isFinite(heightPx) || heightPx <= 0) return 1;
+  return Math.max(1, Math.ceil((heightPx - 1e-6) / lineH));
+}
+
+/**
+ * Sanitizes persisted custom table row line counts (`rowLines`) or legacy pixel heights (`rowHeights`).
+ * - Every entry is a positive integer number of lines (odd/fractional values round UP).
+ * - Clamps total lines to maxLines (30 lines = 810px) so tables never exceed the page.
+ * - Returns undefined when absent or when every row equals the default 1 line.
+ */
+export function sanitizeTableRowLines(
+  rawLines: unknown,
+  rawLegacyHeights: unknown,
+  rowCount: number,
+  lineH: number = A5_LINE_HEIGHT_PX,
+  maxContentH: number = A5_CONTENT_HEIGHT_PX,
+): number[] | undefined {
+  if (rowCount <= 0) return undefined;
+  const maxLines = Math.max(rowCount, Math.floor(maxContentH / lineH));
+
+  let lines: number[] | null = null;
+  if (Array.isArray(rawLines)) {
+    lines = Array.from({length: rowCount}, (_, i) => {
+      const val = rawLines[i];
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+        return 1;
+      }
+      return Math.min(maxLines, Math.max(1, Math.ceil(val - 1e-6)));
+    });
+  } else if (Array.isArray(rawLegacyHeights)) {
+    lines = Array.from({length: rowCount}, (_, i) => {
+      const val = rawLegacyHeights[i];
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+        return 1;
+      }
+      return Math.min(maxLines, pxToLineCountCeil(val, lineH));
+    });
+  }
+
+  if (!lines) return undefined;
+
+  let total = lines.reduce((sum, n) => sum + n, 0);
+  if (total > maxLines) {
+    let guard = 0;
+    while (total > maxLines && guard < 1000) {
+      guard += 1;
+      let tallestIdx = -1;
+      let tallestN = 1;
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (lines[i] > tallestN) {
+          tallestN = lines[i];
+          tallestIdx = i;
+        }
+      }
+      if (tallestIdx === -1) break;
+      lines[tallestIdx] -= 1;
+      total -= 1;
+    }
+  }
+
+  return lines.some((n) => n !== 1) ? lines : undefined;
+}
+
+/**
+ * Returns the integer number of ruled lines for every row of a table.
+ */
+export function getTableRowLines(
+  table: Pick<NotebookPageTable, 'rows' | 'rowLines' | 'rowHeights'>,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  const rowCount = table.rows.length;
+  const sanitized = sanitizeTableRowLines(table.rowLines, table.rowHeights, rowCount, lineH);
+  return sanitized ?? Array.from({length: rowCount}, () => 1);
+}
+
+/**
+ * Returns the pixel height (exact multiple of lineH) for every row of a table.
+ */
+export function getTableRowHeightsPx(
+  table: Pick<NotebookPageTable, 'rows' | 'rowLines' | 'rowHeights'>,
+  lineH: number = A5_LINE_HEIGHT_PX,
+): number[] {
+  return getTableRowLines(table, lineH).map((n) => n * lineH);
+}
+
+/**
  * Sanitizes persisted custom table row heights.
- * - Snaps every entry to a positive multiple of A5_LINE_HEIGHT_PX (27px).
+ * - Rounds every entry UP to a positive multiple of A5_LINE_HEIGHT_PX (27px).
  * - Clamps total height to A5_CONTENT_HEIGHT_PX (810px) so tables stay on-page.
  * - Returns undefined when absent or when every row equals the default 27px height.
  */
@@ -837,37 +937,8 @@ export function sanitizeTableRowHeights(
   raw: unknown,
   rowCount: number,
 ): number[] | undefined {
-  if (!Array.isArray(raw) || rowCount <= 0) return undefined;
-  const heights = Array.from({length: rowCount}, (_, i) => {
-    const val = raw[i];
-    if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
-      return A5_LINE_HEIGHT_PX;
-    }
-    const snapped =
-      Math.max(1, Math.round(val / A5_LINE_HEIGHT_PX)) * A5_LINE_HEIGHT_PX;
-    return Math.min(A5_CONTENT_HEIGHT_PX, snapped);
-  });
-
-  let total = heights.reduce((sum, h) => sum + h, 0);
-  if (total > A5_CONTENT_HEIGHT_PX) {
-    let guard = 0;
-    while (total > A5_CONTENT_HEIGHT_PX && guard < 1000) {
-      guard += 1;
-      let tallestIdx = -1;
-      let tallestH = A5_LINE_HEIGHT_PX;
-      for (let i = heights.length - 1; i >= 0; i -= 1) {
-        if (heights[i] > tallestH) {
-          tallestH = heights[i];
-          tallestIdx = i;
-        }
-      }
-      if (tallestIdx === -1) break;
-      heights[tallestIdx] -= A5_LINE_HEIGHT_PX;
-      total -= A5_LINE_HEIGHT_PX;
-    }
-  }
-
-  return heights.some((h) => h !== A5_LINE_HEIGHT_PX) ? heights : undefined;
+  const lines = sanitizeTableRowLines(undefined, raw, rowCount, A5_LINE_HEIGHT_PX, A5_CONTENT_HEIGHT_PX);
+  return lines ? lines.map((n) => n * A5_LINE_HEIGHT_PX) : undefined;
 }
 
 function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
@@ -923,9 +994,9 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
 
   if (rows.length === 0) return null;
 
-  const rowHeights = sanitizeTableRowHeights(obj.rowHeights, rows.length);
-  const totalRowH = rowHeights
-    ? rowHeights.reduce((s, h) => s + h, 0)
+  const rowLines = sanitizeTableRowLines(obj.rowLines, obj.rowHeights, rows.length);
+  const totalRowH = rowLines
+    ? rowLines.reduce((s, n) => s + n, 0) * A5_LINE_HEIGHT_PX
     : rows.length * A5_LINE_HEIGHT_PX;
   const rawX = typeof obj.x === 'number' && Number.isFinite(obj.x) ? obj.x : TABLE_SIDE_PAD_PX;
   const rawY = typeof obj.y === 'number' && Number.isFinite(obj.y) ? obj.y : 0;
@@ -944,9 +1015,10 @@ function sanitizeDraftTable(raw: unknown): NotebookPageTable | null {
     x,
     y,
     colWidths,
-    ...(rowHeights ? {rowHeights} : {}),
+    ...(rowLines ? {rowLines} : {}),
     rows,
     ...tableStyle,
+    ...sanitizeCornellBlockAttachment(obj),
   };
 }
 

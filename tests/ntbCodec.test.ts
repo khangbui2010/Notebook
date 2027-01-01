@@ -482,4 +482,149 @@ describe('ntbCodec', () => {
     expect(unpacked.document.toc?.[0].anchorPageId).toBe(p1.id);
     expect(unpacked.document.toc?.[1].anchorPageId).toBe(p2.id);
   });
+
+  it('lưu và mở lại đầy đủ view.json trong .ntb khi môi trường không có localStorage', async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        return undefined;
+      },
+    });
+    try {
+      const {doc, assets} = makeRichNotebook();
+      const savedView = {
+        pageIndex: 1,
+        pageId: 'page-beta',
+        cursorPos: 27,
+        scrollLeft: 18,
+        scrollTop: 240,
+        layoutMode: 'spread' as const,
+        fitToScreen: false,
+        manualZoom: 1.25,
+        ribbonTab: 'view' as const,
+        sidebarOpen: true,
+        sidebarTab: 'bookmarks' as const,
+        collapsedTocIds: ['toc-1'],
+        pageFlipEnabled: false,
+        codeWordWrap: true,
+        codeAutocomplete: false,
+        presetMarks: [
+          {type: 'bold'},
+          {type: 'italic'},
+          {type: 'underline'},
+          {
+            type: 'textStyle',
+            attrs: {fontFamily: 'Be Vietnam Pro', fontSize: '22px', color: '#dc2626'},
+          },
+          {type: 'highlight', attrs: {color: '#fef08a'}},
+        ],
+        lastHighlightColor: '#fef08a',
+        updatedAt: '2026-06-15T08:30:00.000Z',
+      };
+
+      const blob = await packNotebookToNtb(doc, assets, savedView);
+      const zip = await JSZip.loadAsync(blob);
+      expect(zip.file('view.json')).not.toBeNull();
+
+      const unpacked = await unpackNotebookFromNtb(blob, 'rich.ntb');
+      expect(unpacked.viewState).toEqual(savedView);
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, 'localStorage', originalDescriptor);
+      }
+    }
+  });
+
+  it('bỏ qua view.json hỏng hoặc chứa giá trị lạ và vẫn mở tệp .ntb bình thường', async () => {
+    // 1. Corrupt JSON inside view.json
+    const corruptZip = new JSZip();
+    corruptZip.file(
+      'manifest.json',
+      JSON.stringify({
+        id: 'nb-corrupt-view',
+        name: 'Vở view hỏng',
+        formatVersion: 2,
+        pages: [{id: 'pg1', file: 'pages/page-pg1.json'}],
+      }),
+    );
+    corruptZip.file('pages/page-pg1.json', JSON.stringify({type: 'doc', content: [{type: 'paragraph'}]}));
+    corruptZip.file('view.json', '{broken json!!!');
+
+    const unpackedCorrupt = await unpackNotebookFromNtb(await corruptZip.generateAsync({type: 'blob'}));
+    expect(unpackedCorrupt.document.meta.name).toBe('Vở view hỏng');
+    expect(unpackedCorrupt.viewState).toBeNull();
+
+    // 2. Non-object root value in view.json
+    const arrayZip = new JSZip();
+    arrayZip.file(
+      'manifest.json',
+      JSON.stringify({
+        id: 'nb-array-view',
+        name: 'Vở view mảng',
+        formatVersion: 2,
+        pages: [{id: 'pg1', file: 'pages/page-pg1.json'}],
+      }),
+    );
+    arrayZip.file('pages/page-pg1.json', JSON.stringify({type: 'doc', content: [{type: 'paragraph'}]}));
+    arrayZip.file('view.json', '["not","an","object"]');
+
+    const unpackedArray = await unpackNotebookFromNtb(await arrayZip.generateAsync({type: 'blob'}));
+    expect(unpackedArray.document.meta.name).toBe('Vở view mảng');
+    expect(unpackedArray.viewState).toBeNull();
+
+    // 3. Weird/invalid field values are stripped safely while valid fields stay intact
+    const weirdZip = new JSZip();
+    weirdZip.file(
+      'manifest.json',
+      JSON.stringify({
+        id: 'nb-weird-view',
+        name: 'Vở view lạ',
+        formatVersion: 2,
+        pages: [{id: 'pg1', file: 'pages/page-pg1.json'}],
+      }),
+    );
+    weirdZip.file('pages/page-pg1.json', JSON.stringify({type: 'doc', content: [{type: 'paragraph'}]}));
+    weirdZip.file(
+      'view.json',
+      JSON.stringify({
+        pageIndex: 'abc',
+        pageId: '../evil',
+        cursorPos: -10,
+        layoutMode: '3d',
+        fitToScreen: 'yes',
+        manualZoom: 'huge',
+        ribbonTab: 'hack',
+        sidebarOpen: 1,
+        sidebarTab: 'unknown',
+        collapsedTocIds: [123, '', '../bad', 'toc-ok', 'toc-ok'],
+        pageFlipEnabled: 'false',
+        codeWordWrap: 'on',
+        codeAutocomplete: null,
+        presetMarks: [
+          {type: 'script'},
+          {type: 'textStyle', attrs: {color: 'url(evil)', fontSize: '999px'}},
+        ],
+        lastHighlightColor: 'javascript:alert(1)',
+        updatedAt: 'not-a-date',
+      }),
+    );
+
+    const unpackedWeird = await unpackNotebookFromNtb(await weirdZip.generateAsync({type: 'blob'}));
+    expect(unpackedWeird.document.meta.name).toBe('Vở view lạ');
+    expect(unpackedWeird.viewState).toEqual({
+      pageIndex: 0,
+      cursorPos: 1,
+      layoutMode: 'single',
+      collapsedTocIds: ['toc-ok'],
+      presetMarks: [{type: 'textStyle'}],
+      updatedAt: '1970-01-01T00:00:00.000Z',
+    });
+
+    // 4. Legacy .ntb without view.json opens normally
+    const {doc, assets} = makeRichNotebook();
+    const noViewBlob = await packNotebookToNtb(doc, assets);
+    const noViewUnpacked = await unpackNotebookFromNtb(noViewBlob);
+    expect(noViewUnpacked.viewState).toBeNull();
+  });
 });

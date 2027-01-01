@@ -177,7 +177,7 @@ interface NotebookEditorProps {
   onUpdateTableGeometry: (
     pageId: string,
     tableId: string,
-    next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]} & CornellBlockAttachment,
+    next: {x: number; y: number; colWidths: number[]; rowLines?: number[]; rowHeights?: number[]} & CornellBlockAttachment,
   ) => void;
   onUpdateTableCellContent: (
     pageId: string,
@@ -604,7 +604,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     (
       targetPageId: string,
       tableId: string,
-      next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]},
+      next: {x: number; y: number; colWidths: number[]; rowLines?: number[]; rowHeights?: number[]},
     ) => {
       if (!isCornell) {
         onUpdateTableGeometry(targetPageId, tableId, next);
@@ -614,6 +614,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       const tbl = (page.tables ?? []).find((t) => t.id === tableId);
       const width = next.colWidths.reduce((s, w) => s + w, 0);
       const height =
+        next.rowLines?.reduce((s, n) => s + n * A5_LINE_HEIGHT_PX, 0) ||
         next.rowHeights?.reduce((s, h) => s + h, 0) ||
         domEl?.offsetHeight ||
         Math.max(1, tbl?.rows.length ?? 2) * A5_LINE_HEIGHT_PX;

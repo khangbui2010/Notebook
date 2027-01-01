@@ -10,6 +10,7 @@ export interface PageFlipState {
 
 function readStoredPreference(): boolean {
   try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
     const raw = window.localStorage.getItem(PAGE_FLIP_STORAGE_KEY);
     if (raw === '0' || raw === 'false') return false;
     return true;
@@ -19,7 +20,8 @@ function readStoredPreference(): boolean {
 }
 
 export function usePageFlip() {
-  const [enabled, setEnabledState] = useState<boolean>(() => readStoredPreference());
+  const [globalEnabled, setGlobalEnabledState] = useState<boolean>(() => readStoredPreference());
+  const [notebookOverride, setNotebookOverride] = useState<boolean | undefined>(undefined);
   const [prefersReducedMotion, setPrefersReducedMotion] = useState<boolean>(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return false;
@@ -29,6 +31,8 @@ export function usePageFlip() {
   const [flipState, setFlipState] = useState<PageFlipState | null>(null);
   const timerRef = useRef<number | null>(null);
   const parityRef = useRef<'a' | 'b'>('a');
+
+  const enabled = notebookOverride !== undefined ? notebookOverride : globalEnabled;
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -54,22 +58,41 @@ export function usePageFlip() {
     };
   }, []);
 
-  const setEnabled = useCallback(
-    (next: boolean) => {
-      setEnabledState(next);
-      try {
-        window.localStorage.setItem(PAGE_FLIP_STORAGE_KEY, next ? '1' : '0');
-      } catch {
-        // Ignore storage errors
+  const applyNotebookOverride = useCallback(
+    (override: boolean | undefined) => {
+      setNotebookOverride(override);
+      if (override === false) {
+        clearFlip();
       }
-      if (!next) clearFlip();
     },
     [clearFlip],
   );
 
-  const toggleEnabled = useCallback(() => {
-    setEnabled(!enabled);
-  }, [enabled, setEnabled]);
+  const setEnabled = useCallback(
+    (next: boolean, options?: {scopedToNotebook?: boolean}) => {
+      if (options?.scopedToNotebook || notebookOverride !== undefined) {
+        setNotebookOverride(next);
+      } else {
+        setGlobalEnabledState(next);
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(PAGE_FLIP_STORAGE_KEY, next ? '1' : '0');
+          }
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      if (!next) clearFlip();
+    },
+    [clearFlip, notebookOverride],
+  );
+
+  const toggleEnabled = useCallback(
+    (options?: {scopedToNotebook?: boolean}) => {
+      setEnabled(!enabled, options);
+    },
+    [enabled, setEnabled],
+  );
 
   const effectiveEnabled = enabled && !prefersReducedMotion;
 
@@ -93,9 +116,12 @@ export function usePageFlip() {
 
   return {
     enabled,
+    notebookOverride,
     prefersReducedMotion,
     effectiveEnabled,
     flipState: effectiveEnabled ? flipState : null,
+    applyNotebookOverride,
+    setEnabled,
     toggleEnabled,
     triggerFlip,
     clearFlip,

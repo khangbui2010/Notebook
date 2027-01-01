@@ -45,6 +45,15 @@ import {
   type PrintJobOptions,
 } from './components/print/PrintDocument';
 import {StartScreen} from './components/screens/StartScreen';
+import {
+  NotebookCodePrefsContext,
+  type NotebookCodePrefsContextValue,
+} from './editor/code/CodePrefsContext';
+import {
+  AUTOCOMPLETE_PREF_KEY,
+  readBoolPref,
+  WORD_WRAP_PREF_KEY,
+} from './editor/code/codeConfig';
 import {createNotebookExtensions} from './editor/extensions';
 import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
 import type {MathEditEventDetail} from './editor/extensions/math';
@@ -117,8 +126,10 @@ import {
   createNewNotebook,
   createNewTable,
   createTocItemId,
+  getTableRowLines,
   isPageEmpty,
   migratePageTitlesToToc,
+  sanitizeTableRowLines,
   TABLE_MAX_WIDTH_PX,
   TABLE_MIN_COL_WIDTH_PX,
   TABLE_SIDE_PAD_PX,
@@ -135,6 +146,7 @@ import {
   type NotebookRibbonTab,
   type NotebookSidebarTab,
   type NotebookTableBorderStyle,
+  type NotebookViewState,
   type StoredAssetBlob,
   type StoredDraftRecord,
   type CornellBlockAttachment,
@@ -211,9 +223,11 @@ import {
 import {
   collectAllBlockIdsInPages,
   collectSubtreeIds,
+  extractCollapsedIdsFromStorage,
   getLastTocParentId,
   getNonRedactedTextForToc,
   moveTocItem as moveTocItemInArray,
+  saveCollapsedIdsToStorage,
   saveLastTocParentId,
   type ResolvedTocLocation,
 } from './utils/tocTree';
@@ -221,6 +235,7 @@ import {
   clearNotebookViewState,
   getLastOpenNotebookId,
   loadNotebookViewState,
+  pickNewerViewState,
   saveNotebookViewState,
   setLastOpenNotebookId,
 } from './utils/viewState';
@@ -334,6 +349,11 @@ export default function App() {
     }
   });
   const [sidebarTab, setSidebarTab] = useState<NotebookSidebarTab>('toc');
+  const [collapsedTocIds, setCollapsedTocIds] = useState<string[]>([]);
+  const [codeWordWrapOverride, setCodeWordWrapOverride] = useState<boolean | undefined>(undefined);
+  const [codeAutocompleteOverride, setCodeAutocompleteOverride] = useState<boolean | undefined>(
+    undefined,
+  );
   const [ribbonTab, setRibbonTab] = useState<NotebookRibbonTab>('home');
   const [checkingStartupNotebook, setCheckingStartupNotebook] = useState<boolean>(() =>
     Boolean(getLastOpenNotebookId()),
@@ -447,6 +467,11 @@ export default function App() {
   const ribbonTabRef = useRef<NotebookRibbonTab>('home');
   const sidebarOpenRef = useRef(sidebarOpen);
   const sidebarTabRef = useRef<NotebookSidebarTab>('toc');
+  const collapsedTocIdsRef = useRef<string[]>([]);
+  const codeWordWrapRef = useRef<boolean | undefined>(undefined);
+  const codeAutocompleteRef = useRef<boolean | undefined>(undefined);
+  const pageFlipEnabledRef = useRef<boolean>(pageFlip.enabled);
+  pageFlipEnabledRef.current = pageFlip.enabled;
   const lastKnownCursorPosRef = useRef<number>(1);
   const lastKnownScrollRef = useRef<{scrollLeft: number; scrollTop: number}>({
     scrollLeft: 0,
@@ -614,6 +639,62 @@ export default function App() {
     return presetMarksRef.current;
   }, []);
 
+  const buildCurrentViewState = useCallback(
+    (doc: NotebookDocument, options?: {includeDefaults?: boolean}): NotebookViewState => {
+      const ed = activeEditorRef.current;
+      if (ed && !ed.isDestroyed) {
+        lastKnownCursorPosRef.current = Math.max(1, ed.state.selection.from);
+      }
+
+      const pendingScroll = pendingScrollRestoreRef.current;
+      const viewportEl = viewportContainerRef.current;
+      let scrollLeft = lastKnownScrollRef.current.scrollLeft;
+      let scrollTop = lastKnownScrollRef.current.scrollTop;
+      if (pendingScroll) {
+        scrollLeft = pendingScroll.scrollLeft;
+        scrollTop = pendingScroll.scrollTop;
+      } else if (viewportEl) {
+        scrollLeft = viewportEl.scrollLeft;
+        scrollTop = viewportEl.scrollTop;
+        lastKnownScrollRef.current = {scrollLeft, scrollTop};
+      }
+
+      const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
+      const page = doc.pages[clampedIdx];
+      const includeDefaults = Boolean(options?.includeDefaults);
+      const resolvedCodeWordWrap = includeDefaults
+        ? (codeWordWrapRef.current ?? readBoolPref(WORD_WRAP_PREF_KEY, false))
+        : codeWordWrapRef.current;
+      const resolvedCodeAutocomplete = includeDefaults
+        ? (codeAutocompleteRef.current ?? readBoolPref(AUTOCOMPLETE_PREF_KEY, true))
+        : codeAutocompleteRef.current;
+
+      return {
+        pageIndex: clampedIdx,
+        pageId: page?.id,
+        cursorPos: lastKnownCursorPosRef.current,
+        scrollLeft,
+        scrollTop,
+        layoutMode: viewLayoutModeRef.current,
+        fitToScreen: fitToScreenRef.current,
+        manualZoom: manualZoomRef.current,
+        ribbonTab: ribbonTabRef.current,
+        sidebarOpen: sidebarOpenRef.current,
+        sidebarTab: sidebarTabRef.current,
+        collapsedTocIds: collapsedTocIdsRef.current,
+        pageFlipEnabled: pageFlipEnabledRef.current,
+        ...(resolvedCodeWordWrap !== undefined ? {codeWordWrap: resolvedCodeWordWrap} : {}),
+        ...(resolvedCodeAutocomplete !== undefined
+          ? {codeAutocomplete: resolvedCodeAutocomplete}
+          : {}),
+        presetMarks: readCurrentPresetMarksForViewState(),
+        lastHighlightColor: lastHighlightColorRef.current,
+        updatedAt: new Date().toISOString(),
+      };
+    },
+    [readCurrentPresetMarksForViewState],
+  );
+
   const flushViewState = useCallback(() => {
     if (viewStateSaveTimerRef.current !== null) {
       window.clearTimeout(viewStateSaveTimerRef.current);
@@ -622,43 +703,10 @@ export default function App() {
     const doc = notebookRef.current;
     if (!doc) return;
 
-    const ed = activeEditorRef.current;
-    if (ed && !ed.isDestroyed) {
-      lastKnownCursorPosRef.current = Math.max(1, ed.state.selection.from);
-    }
-
-    const pendingScroll = pendingScrollRestoreRef.current;
-    const viewportEl = viewportContainerRef.current;
-    let scrollLeft = lastKnownScrollRef.current.scrollLeft;
-    let scrollTop = lastKnownScrollRef.current.scrollTop;
-    if (pendingScroll) {
-      scrollLeft = pendingScroll.scrollLeft;
-      scrollTop = pendingScroll.scrollTop;
-    } else if (viewportEl) {
-      scrollLeft = viewportEl.scrollLeft;
-      scrollTop = viewportEl.scrollTop;
-      lastKnownScrollRef.current = {scrollLeft, scrollTop};
-    }
-
-    const clampedIdx = Math.max(0, Math.min(doc.pages.length - 1, currentPageIndexRef.current));
-    const page = doc.pages[clampedIdx];
-    saveNotebookViewState(doc.meta.id, {
-      pageIndex: clampedIdx,
-      pageId: page?.id,
-      cursorPos: lastKnownCursorPosRef.current,
-      scrollLeft,
-      scrollTop,
-      layoutMode: viewLayoutModeRef.current,
-      fitToScreen: fitToScreenRef.current,
-      manualZoom: manualZoomRef.current,
-      ribbonTab: ribbonTabRef.current,
-      sidebarOpen: sidebarOpenRef.current,
-      sidebarTab: sidebarTabRef.current,
-      presetMarks: readCurrentPresetMarksForViewState(),
-      lastHighlightColor: lastHighlightColorRef.current,
-    });
+    const currentView = buildCurrentViewState(doc);
+    saveNotebookViewState(doc.meta.id, currentView);
     setLastOpenNotebookId(doc.meta.id);
-  }, [readCurrentPresetMarksForViewState]);
+  }, [buildCurrentViewState]);
 
   const scheduleViewStateSave = useCallback(() => {
     if (!notebookRef.current) return;
@@ -791,7 +839,11 @@ export default function App() {
       nextHandle: FileSystemFileHandle | null,
       nextFileName: string | null,
       markDirty: boolean,
-      options?: {lastModified?: number | null; fromBackup?: boolean},
+      options?: {
+        lastModified?: number | null;
+        fromBackup?: boolean;
+        viewState?: NotebookViewState | null;
+      },
     ) => {
       cancelPendingAutosave();
       flushViewState();
@@ -873,8 +925,12 @@ export default function App() {
       const nextLastModified = options?.lastModified ?? null;
       const fromBackup = Boolean(options?.fromBackup);
 
-      // Restore per-notebook reading position & 1/2-page mode from app storage (never dirties .ntb)
-      const savedView = loadNotebookViewState(normalizedDoc.meta.id);
+      // Restore per-notebook reading position & preferences: pick newer between localStorage and embedded view.json
+      const localView = loadNotebookViewState(normalizedDoc.meta.id);
+      const embeddedView = options?.viewState ?? null;
+      const savedView = pickNewerViewState(localView, embeddedView);
+      const usedEmbeddedView = savedView !== null && savedView === embeddedView;
+
       let restoredPageIndex = 0;
       let matchedSavedPage = false;
       if (savedView && normalizedDoc.pages.length > 0) {
@@ -915,12 +971,19 @@ export default function App() {
         }
       }
       const restoredSidebarTab: NotebookSidebarTab = savedView?.sidebarTab ?? 'toc';
+      const restoredCollapsedTocIds: string[] =
+        savedView?.collapsedTocIds !== undefined
+          ? savedView.collapsedTocIds
+          : Array.from(extractCollapsedIdsFromStorage(normalizedDoc.meta.id));
+      const restoredPageFlipOverride = savedView?.pageFlipEnabled;
+      const restoredCodeWordWrapOverride = savedView?.codeWordWrap;
+      const restoredCodeAutocompleteOverride = savedView?.codeAutocomplete;
       const restoredHighlightColor =
         savedView?.lastHighlightColor ?? HIGHLIGHT_COLORS[0].value;
       const restoredPresetMarks: PresetMarkJson[] | null =
         savedView?.presetMarks !== undefined ? savedView.presetMarks : null;
       const restoredScrollLeft = !restoredFitToScreen ? (savedView?.scrollLeft ?? 0) : 0;
-      const restoredScrollTop = !restoredFitToScreen ? (savedView?.scrollTop ?? 0) : 0;
+      const restoredScrollTop = savedView?.scrollTop ?? 0;
       const hasSavedScroll = restoredScrollLeft > 0 || restoredScrollTop > 0;
 
       docRevisionRef.current += 1;
@@ -941,6 +1004,19 @@ export default function App() {
       sidebarOpenRef.current = restoredSidebarOpen;
       setSidebarTab(restoredSidebarTab);
       sidebarTabRef.current = restoredSidebarTab;
+      setCollapsedTocIds(restoredCollapsedTocIds);
+      collapsedTocIdsRef.current = restoredCollapsedTocIds;
+      setCodeWordWrapOverride(restoredCodeWordWrapOverride);
+      codeWordWrapRef.current = restoredCodeWordWrapOverride;
+      setCodeAutocompleteOverride(restoredCodeAutocompleteOverride);
+      codeAutocompleteRef.current = restoredCodeAutocompleteOverride;
+      pageFlip.applyNotebookOverride(restoredPageFlipOverride);
+      if (restoredPageFlipOverride !== undefined) {
+        pageFlipEnabledRef.current = restoredPageFlipOverride;
+      }
+      if (usedEmbeddedView && embeddedView) {
+        saveNotebookViewState(normalizedDoc.meta.id, embeddedView, embeddedView.updatedAt);
+      }
       setCurrentPageIndex(restoredPageIndex);
       currentPageIndexRef.current = restoredPageIndex;
       lastKnownCursorPosRef.current = restoredCursorPos;
@@ -1006,6 +1082,7 @@ export default function App() {
       clearPageFlip,
       flushViewState,
       history,
+      pageFlip.applyNotebookOverride,
       persistDraftSafely,
       replaceAssetStore,
     ],
@@ -1022,7 +1099,11 @@ export default function App() {
           result.fileHandle,
           result.fileName,
           false,
-          {lastModified: result.lastModified, fromBackup: false},
+          {
+            lastModified: result.lastModified,
+            fromBackup: false,
+            viewState: result.viewState ?? null,
+          },
         );
         showToast(`Đã mở tệp ${result.fileName}`);
       },
@@ -1046,7 +1127,11 @@ export default function App() {
         pending.fileHandle,
         pending.fileName,
         false,
-        {lastModified: pending.lastModified, fromBackup: false},
+        {
+          lastModified: pending.lastModified,
+          fromBackup: false,
+          viewState: pending.viewState ?? null,
+        },
       );
       return;
     }
@@ -1468,7 +1553,7 @@ export default function App() {
     (
       pageId: string,
       tableId: string,
-      next: {x: number; y: number; colWidths: number[]; rowHeights?: number[]} & CornellBlockAttachment,
+      next: {x: number; y: number; colWidths: number[]; rowLines?: number[]; rowHeights?: number[]} & CornellBlockAttachment,
     ) => {
       const current = notebookRef.current;
       if (!current) return;
@@ -1489,13 +1574,32 @@ export default function App() {
             {...t, x: next.x, y: next.y, colWidths: next.colWidths},
             next,
           );
-          if ('rowHeights' in next) {
-            if (next.rowHeights && next.rowHeights.some((h) => h !== A5_LINE_HEIGHT_PX)) {
-              updated.rowHeights = next.rowHeights.slice();
+          if ('rowLines' in next || 'rowHeights' in next) {
+            const normalizedLines = sanitizeTableRowLines(
+              next.rowLines,
+              next.rowHeights,
+              t.rows.length,
+              A5_LINE_HEIGHT_PX,
+              A5_CONTENT_HEIGHT_PX,
+            );
+            if (normalizedLines) {
+              updated.rowLines = normalizedLines;
             } else {
-              delete updated.rowHeights;
+              delete updated.rowLines;
             }
+            delete updated.rowHeights;
           }
+          const rowLines = getTableRowLines(updated, A5_LINE_HEIGHT_PX);
+          const totalH = rowLines.reduce((s, n) => s + n, 0) * A5_LINE_HEIGHT_PX;
+          const maxY = Math.max(
+            0,
+            Math.floor((A5_CONTENT_HEIGHT_PX - Math.min(A5_CONTENT_HEIGHT_PX, totalH)) / A5_LINE_HEIGHT_PX) *
+              A5_LINE_HEIGHT_PX,
+          );
+          updated.y = Math.max(
+            0,
+            Math.min(maxY, Math.round(updated.y / A5_LINE_HEIGHT_PX) * A5_LINE_HEIGHT_PX),
+          );
           return updated;
         }),
       };
@@ -1605,18 +1709,27 @@ export default function App() {
       const newRow = table.colWidths.map(() => createEmptyCell());
       const nextRows = table.rows.slice();
       nextRows.splice(safeInsertAt, 0, newRow);
-      const nextRowHeights = table.rowHeights ? table.rowHeights.slice() : undefined;
-      if (nextRowHeights) {
-        nextRowHeights.splice(safeInsertAt, 0, A5_LINE_HEIGHT_PX);
+      const currentRowLines = sanitizeTableRowLines(
+        table.rowLines,
+        table.rowHeights,
+        table.rows.length,
+        A5_LINE_HEIGHT_PX,
+        A5_CONTENT_HEIGHT_PX,
+      );
+      const nextRowLines = currentRowLines ? currentRowLines.slice() : undefined;
+      if (nextRowLines) {
+        nextRowLines.splice(safeInsertAt, 0, 1);
       }
 
       const nextTables = tables.slice();
-      nextTables[tIdx] = normalizeTableMerges({
+      const insertedTable = normalizeTableMerges({
         ...table,
         y: nextY,
         rows: nextRows,
-        ...(nextRowHeights ? {rowHeights: nextRowHeights} : {}),
+        ...(nextRowLines ? {rowLines: nextRowLines} : {}),
       });
+      delete insertedTable.rowHeights;
+      nextTables[tIdx] = insertedTable;
       const nextPages = current.pages.slice();
       nextPages[idx] = {...nextPages[idx], tables: nextTables};
 
@@ -1755,19 +1868,27 @@ export default function App() {
       if (snap) history.recordBeforeChange(snap);
 
       const nextRows = table.rows.filter((_, r) => r !== rowIndex);
-      const nextRowHeights = table.rowHeights
-        ? table.rowHeights.filter((_, r) => r !== rowIndex)
+      const currentRowLines = sanitizeTableRowLines(
+        table.rowLines,
+        table.rowHeights,
+        table.rows.length,
+        A5_LINE_HEIGHT_PX,
+        A5_CONTENT_HEIGHT_PX,
+      );
+      const nextRowLines = currentRowLines
+        ? currentRowLines.filter((_, r) => r !== rowIndex)
         : undefined;
-      const prunedRowHeights =
-        nextRowHeights && nextRowHeights.some((h) => h !== A5_LINE_HEIGHT_PX)
-          ? nextRowHeights
+      const prunedRowLines =
+        nextRowLines && nextRowLines.some((n) => n !== 1)
+          ? nextRowLines
           : undefined;
       const nextTableObj = normalizeTableMerges({...table, rows: nextRows});
-      if (prunedRowHeights) {
-        nextTableObj.rowHeights = prunedRowHeights;
+      if (prunedRowLines) {
+        nextTableObj.rowLines = prunedRowLines;
       } else {
-        delete nextTableObj.rowHeights;
+        delete nextTableObj.rowLines;
       }
+      delete nextTableObj.rowHeights;
       const nextTables = tables.slice();
       nextTables[tIdx] = nextTableObj;
       const nextPages = current.pages.slice();
@@ -2768,6 +2889,8 @@ export default function App() {
         meta: {...current.meta, updatedAt: new Date().toISOString()},
       };
 
+      const viewStateToSave = buildCurrentViewState(toSave, {includeDefaults: true});
+
       try {
         const result = await saveNtbFile(
           toSave,
@@ -2779,6 +2902,7 @@ export default function App() {
             lastKnownModified: lastKnownFileModifiedRef.current,
             requireBackupConfirm: needsOverwriteConfirmFromBackupRef.current,
             skipOverwriteCheck: saveOptions?.skipOverwriteCheck,
+            viewState: viewStateToSave,
           },
         );
 
@@ -2886,7 +3010,7 @@ export default function App() {
         return false;
       }
     },
-    [cancelPendingAutosave, persistDraftSafely, showToast],
+    [buildCurrentViewState, cancelPendingAutosave, persistDraftSafely, showToast],
   );
 
   const performOpenFile = useCallback(async () => {
@@ -2900,7 +3024,11 @@ export default function App() {
         result.fileHandle,
         result.fileName,
         false,
-        {lastModified: result.lastModified, fromBackup: false},
+        {
+          lastModified: result.lastModified,
+          fromBackup: false,
+          viewState: result.viewState ?? null,
+        },
       );
       showToast(
         `Đã mở "${result.document.meta.name}" (${result.document.pages.length} trang)`,
@@ -2919,6 +3047,11 @@ export default function App() {
       if (action === 'home') {
         cancelPendingAutosave();
         flushViewState();
+        pageFlip.applyNotebookOverride(undefined);
+        setCodeWordWrapOverride(undefined);
+        codeWordWrapRef.current = undefined;
+        setCodeAutocompleteOverride(undefined);
+        codeAutocompleteRef.current = undefined;
         setLastOpenNotebookId(null);
         pendingScrollRestoreRef.current = null;
         setPendingScrollRestore(null);
@@ -2962,6 +3095,11 @@ export default function App() {
       if (action === 'home') {
         cancelPendingAutosave();
         flushViewState();
+        pageFlip.applyNotebookOverride(undefined);
+        setCodeWordWrapOverride(undefined);
+        codeWordWrapRef.current = undefined;
+        setCodeAutocompleteOverride(undefined);
+        codeAutocompleteRef.current = undefined;
         setLastOpenNotebookId(null);
         pendingScrollRestoreRef.current = null;
         setPendingScrollRestore(null);
@@ -3271,18 +3409,15 @@ export default function App() {
     showToast(`Đã xóa trang ${deleteIdx + 1}.`);
   }, [captureSnapshot, history, scheduleAutosave, showToast]);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('ntb-sidebar-open', sidebarOpen ? '1' : '0');
-    } catch {
-      // Ignore storage errors in restricted environments
-    }
-  }, [sidebarOpen]);
-
   const handleToggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => {
       const next = !prev;
       sidebarOpenRef.current = next;
+      try {
+        window.localStorage.setItem('ntb-sidebar-open', next ? '1' : '0');
+      } catch {
+        // Ignore storage errors in restricted environments
+      }
       flushViewState();
       return next;
     });
@@ -3295,6 +3430,62 @@ export default function App() {
       flushViewState();
     },
     [flushViewState],
+  );
+
+  const handleCollapsedTocIdsChange = useCallback(
+    (ids: string[]) => {
+      setCollapsedTocIds(ids);
+      collapsedTocIdsRef.current = ids;
+      const doc = notebookRef.current;
+      if (doc) {
+        saveCollapsedIdsToStorage(doc.meta.id, new Set(ids));
+      }
+      scheduleViewStateSave();
+    },
+    [scheduleViewStateSave],
+  );
+
+  const handleTogglePageFlip = useCallback(() => {
+    const next = !pageFlipEnabledRef.current;
+    pageFlipEnabledRef.current = next;
+    pageFlip.setEnabled(next, {scopedToNotebook: true});
+    scheduleViewStateSave();
+  }, [pageFlip, scheduleViewStateSave]);
+
+  const handleCodeWordWrapChange = useCallback(
+    (next: boolean) => {
+      setCodeWordWrapOverride(next);
+      codeWordWrapRef.current = next;
+      scheduleViewStateSave();
+    },
+    [scheduleViewStateSave],
+  );
+
+  const handleCodeAutocompleteChange = useCallback(
+    (next: boolean) => {
+      setCodeAutocompleteOverride(next);
+      codeAutocompleteRef.current = next;
+      scheduleViewStateSave();
+    },
+    [scheduleViewStateSave],
+  );
+
+  const collapsedTocIdsSet = useMemo(() => new Set(collapsedTocIds), [collapsedTocIds]);
+
+  const codePrefsValue = useMemo<NotebookCodePrefsContextValue>(
+    () => ({
+      wordWrapOverride: codeWordWrapOverride,
+      autocompleteOverride: codeAutocompleteOverride,
+      scopedToNotebook: true,
+      onChangeWordWrap: handleCodeWordWrapChange,
+      onChangeAutocomplete: handleCodeAutocompleteChange,
+    }),
+    [
+      codeWordWrapOverride,
+      codeAutocompleteOverride,
+      handleCodeWordWrapChange,
+      handleCodeAutocompleteChange,
+    ],
   );
 
   const handleChangeRibbonTab = useCallback(
@@ -4678,6 +4869,7 @@ export default function App() {
           loadFileHandleForNotebook(target.notebookId),
         ]);
         const isOnlyBackup = !group.active && Boolean(group.backup);
+        const savedView = loadNotebookViewState(target.notebookId);
         const result = await saveNtbFile(
           target.document,
           assets,
@@ -4686,6 +4878,7 @@ export default function App() {
           {
             lastKnownModified: storedHandle?.lastKnownModified ?? null,
             requireBackupConfirm: isOnlyBackup,
+            viewState: savedView,
           },
         );
         if (result.cancelled) return;
@@ -5779,7 +5972,7 @@ export default function App() {
             onJumpToPage={(idx) => jumpToPage(idx, true)}
             onChangeLayoutMode={handleChangeLayoutMode}
             onToggleRedMargin={handleToggleRedMargin}
-            onTogglePageFlip={pageFlip.toggleEnabled}
+            onTogglePageFlip={handleTogglePageFlip}
             onChangeTheme={setThemePreference}
             onZoomIn={handleZoomIn}
             onZoomOut={handleZoomOut}
@@ -5876,6 +6069,8 @@ export default function App() {
               activeSearchMatch={activeSearchMatch}
               activeTab={sidebarTab}
               onChangeTab={handleChangeSidebarTab}
+              collapsedIds={collapsedTocIdsSet}
+              onChangeCollapsedIds={handleCollapsedTocIdsChange}
               onToggleOpen={handleToggleSidebar}
               onJumpToPage={(idx) => jumpToPage(idx, true)}
               onJumpToTocItem={handleJumpToTocItem}
@@ -5903,6 +6098,7 @@ export default function App() {
                 onFitZoomChange={setFitZoom}
                 onWheelZoom={handleSetZoomPreset}
               >
+              <NotebookCodePrefsContext.Provider value={codePrefsValue}>
                 {visibleEntries.map((item) => (
                   <NotebookEditor
                     key={item.page.id}
@@ -6005,6 +6201,7 @@ export default function App() {
                     onToast={showToast}
                   />
                 ))}
+              </NotebookCodePrefsContext.Provider>
 
                 {layoutMode === 'spread' && visibleEntries.length === 1 && (
                   <div className="notebook-sheet notebook-sheet-right flex flex-col items-center justify-center bg-[var(--paper-blank-bg)] text-center">
