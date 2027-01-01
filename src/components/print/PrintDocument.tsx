@@ -13,6 +13,7 @@ import {
   A5_PAGE_HEIGHT_PX,
   A5_PAGE_WIDTH_PX,
   TABLE_AREA_TOP_PX,
+  type CornellCueItem,
   type NotebookDocument,
   type NotebookPage,
   type NotebookPageFloat,
@@ -22,6 +23,7 @@ import {
 } from '../../types/notebook';
 import {
   CORNELL_GEOMETRY,
+  layoutCornellCues,
   resolvePagePaperStyle,
 } from '../../utils/paperStyles';
 import {
@@ -723,31 +725,57 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
   const paperStyle = resolvePagePaperStyle(page, {paperStyle: defaultPaperStyle});
   const isCornell = paperStyle === 'cornell';
   const cornellNotesRef = useRef<HTMLDivElement>(null);
-  const [cueOffsets, setCueOffsets] = useState<Array<{id: string; top: number; text: string}>>([]);
+  const cornellLabelRef = useRef<HTMLDivElement>(null);
+  const [cueLayout, setCueLayout] = useState<{
+    placed: Array<{id: string; top: number; text: string}>;
+    orphaned: CornellCueItem[];
+  }>({placed: [], orphaned: []});
 
   useLayoutEffect(() => {
     if (!isCornell) return;
     const cues = page.cornell?.cues ?? [];
     if (cues.length === 0) {
-      setCueOffsets([]);
+      setCueLayout({placed: [], orphaned: []});
       return;
     }
     const container = cornellNotesRef.current;
     if (!container) return;
     const baseRect = container.getBoundingClientRect();
-    let prevBottom = 2;
-    const next: Array<{id: string; top: number; text: string}> = [];
+    const labelHeight = cornellLabelRef.current?.getBoundingClientRect().height ?? 20;
+    const anchorTopById = new Map<string, number>();
+
     for (const cue of cues) {
-      const target = container.querySelector<HTMLElement>(
-        `[data-block-id="${cue.anchorBlockId.replace(/"/g, '\\"')}"]`,
-      );
-      const rawTop = target ? target.getBoundingClientRect().top - baseRect.top : prevBottom;
-      const clampedTop = Math.max(prevBottom, Math.min(CORNELL_GEOMETRY.bodyHeightPx - 24, rawTop));
-      next.push({id: cue.id, top: clampedTop, text: cue.text});
-      prevBottom = clampedTop + 22;
+      if (!cue.anchorBlockId) continue;
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(cue.anchorBlockId)
+          : cue.anchorBlockId.replace(/"/g, '\\"');
+      const target = container.querySelector<HTMLElement>(`[data-block-id="${escaped}"]`);
+      if (!target) continue;
+      const rawTop = Math.max(0, Math.round(target.getBoundingClientRect().top - baseRect.top));
+      anchorTopById.set(cue.id, rawTop);
     }
-    setCueOffsets(next);
-  }, [isCornell, page.cornell?.cues, page.content]);
+
+    const orphanCount = cues.filter((c) => !anchorTopById.has(c.id)).length;
+    const reservedBottom =
+      (orphanCount > 0 ? orphanCount * 20 + 18 : 0) + (page.cornell?.cueText ? 44 : 0);
+
+    const laid = layoutCornellCues(cues, anchorTopById, {
+      minTopPx: Math.max(18, Math.ceil(labelHeight) + 2),
+      maxBottomPx: CORNELL_GEOMETRY.bodyHeightPx - reservedBottom,
+      defaultHeightPx: 22,
+      gapPx: 3,
+    });
+
+    setCueLayout({
+      placed: laid.placed.map((p) => ({
+        id: p.cue.id,
+        top: p.renderY,
+        text: p.cue.text,
+      })),
+      orphaned: laid.orphaned,
+    });
+  }, [isCornell, page.cornell?.cues, page.cornell?.cueText, page.content]);
 
   const sheetStyle = {
     '--line-h': `${A5_LINE_HEIGHT_PX}px`,
@@ -825,8 +853,10 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
               className="ntb-cornell-cue-col relative shrink-0 overflow-hidden"
               style={{width: `${CORNELL_GEOMETRY.cueWidthPx}px`}}
             >
-              <div className="ntb-cornell-label">Câu hỏi / Từ khóa</div>
-              {cueOffsets.map((cue) => (
+              <div ref={cornellLabelRef} className="ntb-cornell-label">
+                Câu hỏi / Từ khóa
+              </div>
+              {cueLayout.placed.map((cue) => (
                 <div
                   key={cue.id}
                   className="ntb-cornell-cue-item"
@@ -836,8 +866,15 @@ const PrintSheet: React.FC<PrintSheetProps> = ({
                   <span className="ntb-cornell-cue-text">{cue.text}</span>
                 </div>
               ))}
-              {page.cornell?.cueText ? (
-                <div className="ntb-cornell-legacy-cue">{page.cornell.cueText}</div>
+              {(cueLayout.orphaned.length > 0 || page.cornell?.cueText) ? (
+                <div className="ntb-cornell-legacy-cue">
+                  {cueLayout.orphaned.map((cue) => (
+                    <div key={cue.id} className="ntb-cornell-orphan-print">
+                      {cue.text}
+                    </div>
+                  ))}
+                  {page.cornell?.cueText ? <div>{page.cornell.cueText}</div> : null}
+                </div>
               ) : null}
             </div>
 

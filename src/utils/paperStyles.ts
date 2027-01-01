@@ -290,6 +290,89 @@ export function remapCornellCuesAcrossPages(
   });
 }
 
+export interface PlacedCornellCue {
+  cue: CornellCueItem;
+  /** Exact vertical offset (px) of the anchored paragraph inside the notes area. */
+  anchorY: number;
+  /** Final collision-free vertical offset (px) inside the cue column coordinate space. */
+  renderY: number;
+  height: number;
+}
+
+export interface CornellCueLayoutResult {
+  placed: PlacedCornellCue[];
+  orphaned: CornellCueItem[];
+}
+
+/**
+ * Computes exact, sorted, collision-free vertical placement for anchored Cornell cues.
+ * Shared between NotebookEditor and PrintDocument so screen and PDF output stay aligned.
+ */
+export function layoutCornellCues(
+  cues: CornellCueItem[],
+  anchorTopByCueId: ReadonlyMap<string, number>,
+  options: {
+    minTopPx?: number;
+    maxBottomPx?: number;
+    heightsByCueId?: ReadonlyMap<string, number>;
+    defaultHeightPx?: number;
+    gapPx?: number;
+  } = {},
+): CornellCueLayoutResult {
+  const minTopPx = options.minTopPx ?? 20;
+  const maxBottomPx = options.maxBottomPx ?? CORNELL_GEOMETRY.bodyHeightPx;
+  const defaultHeightPx = options.defaultHeightPx ?? 24;
+  const gapPx = options.gapPx ?? 3;
+
+  const anchored: Array<{cue: CornellCueItem; anchorY: number; height: number}> = [];
+  const orphaned: CornellCueItem[] = [];
+
+  for (const cue of cues) {
+    const rawY = cue.anchorBlockId ? anchorTopByCueId.get(cue.id) : undefined;
+    if (rawY === undefined) {
+      orphaned.push(cue);
+      continue;
+    }
+    const measuredH = options.heightsByCueId?.get(cue.id);
+    const height =
+      typeof measuredH === 'number' && Number.isFinite(measuredH) && measuredH > 0
+        ? Math.ceil(measuredH)
+        : defaultHeightPx;
+    anchored.push({cue, anchorY: rawY, height});
+  }
+
+  anchored.sort((a, b) => a.anchorY - b.anchorY);
+
+  // Forward pass: keep each cue at its line (never above column header or previous cue)
+  let minNextY = minTopPx;
+  const placed: PlacedCornellCue[] = anchored.map((entry) => {
+    const renderY = Math.max(minNextY, entry.anchorY);
+    minNextY = renderY + entry.height + gapPx;
+    return {
+      cue: entry.cue,
+      anchorY: entry.anchorY,
+      renderY,
+      height: entry.height,
+    };
+  });
+
+  // Backward pass: if the stack overflows `maxBottomPx`, pull overlapping tail upward
+  // while keeping cues below `minTopPx` and non-overlapping.
+  if (placed.length > 0) {
+    let nextCeiling = Math.max(minTopPx, maxBottomPx);
+    for (let i = placed.length - 1; i >= 0; i -= 1) {
+      const item = placed[i];
+      const maxTop = nextCeiling - item.height;
+      if (item.renderY > maxTop) {
+        item.renderY = Math.max(minTopPx, maxTop);
+      }
+      nextCeiling = item.renderY - gapPx;
+    }
+  }
+
+  return {placed, orphaned};
+}
+
 /**
  * Remaps TOC items after pages are split/inserted so every entry still points
  * to its exact text block (or original page) with the updated page number.

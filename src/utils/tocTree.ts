@@ -337,20 +337,50 @@ export function getNonRedactedTextForToc(editor: Editor): string {
   return parts.join('').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
+function isJsonBlockEmpty(node: JSONContent | undefined): boolean {
+  if (!node) return true;
+  if (node.type !== 'paragraph') return false;
+  if (!Array.isArray(node.content) || node.content.length === 0) return true;
+  return node.content.every((child) => {
+    if (child.type === 'text') {
+      return !child.text || child.text.length === 0;
+    }
+    return false;
+  });
+}
+
 /**
- * Ensures any blockId appears at most once across a list of split JSONContent chunks
- * (keeps the first occurrence so TOC anchors stay attached to the start of split paragraphs).
+ * Ensures any blockId appears at most once across a list of split JSONContent chunks.
+ * If an earlier chunk holds only an empty stub paragraph with that blockId and a later
+ * chunk holds the actual content, transfers the blockId to the content-bearing node so
+ * anchored Cornell cues and TOC entries move cleanly with their text.
  */
 export function dedupeBlockIdsAcrossChunks(chunks: JSONContent[]): JSONContent[] {
-  const seen = new Set<string>();
-  return chunks.map((chunk) => {
+  const bestLocation = new Map<string, {chunkIdx: number; nodeIdx: number; isEmpty: boolean}>();
+
+  chunks.forEach((chunk, chunkIdx) => {
+    if (!Array.isArray(chunk.content)) return;
+    chunk.content.forEach((node, nodeIdx) => {
+      const bid = node?.attrs?.blockId;
+      if (typeof bid !== 'string' || !bid) return;
+      const isEmpty = isJsonBlockEmpty(node);
+      const prev = bestLocation.get(bid);
+      if (!prev) {
+        bestLocation.set(bid, {chunkIdx, nodeIdx, isEmpty});
+      } else if (prev.isEmpty && !isEmpty) {
+        bestLocation.set(bid, {chunkIdx, nodeIdx, isEmpty: false});
+      }
+    });
+  });
+
+  return chunks.map((chunk, chunkIdx) => {
     if (!Array.isArray(chunk.content)) return chunk;
     let changed = false;
-    const nextContent = chunk.content.map((node) => {
+    const nextContent = chunk.content.map((node, nodeIdx) => {
       const bid = node?.attrs?.blockId;
       if (typeof bid !== 'string' || !bid) return node;
-      if (!seen.has(bid)) {
-        seen.add(bid);
+      const winner = bestLocation.get(bid);
+      if (winner && winner.chunkIdx === chunkIdx && winner.nodeIdx === nodeIdx) {
         return node;
       }
       changed = true;

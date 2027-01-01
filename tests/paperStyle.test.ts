@@ -12,15 +12,21 @@ import {
   createNewNotebook,
   createNewTable,
 } from '../src/types/notebook';
+import {Schema} from '@tiptap/pm/model';
+import {EditorState, TextSelection} from '@tiptap/pm/state';
+import {joinBackward, splitBlock} from '@tiptap/pm/commands';
+import {BlockId} from '../src/editor/extensions/blockId';
 import {
   applyPaperStyleToDocument,
   CORNELL_GEOMETRY,
   getWritingBoundsPx,
+  layoutCornellCues,
   PAPER_STYLE_OPTIONS,
   remapCornellCuesAcrossPages,
   remapTocAfterPageReflow,
   resolvePagePaperStyle,
 } from '../src/utils/paperStyles';
+import {dedupeBlockIdsAcrossChunks} from '../src/utils/tocTree';
 
 function makeParagraphs(count: number): JSONContent {
   return {
@@ -345,3 +351,181 @@ describe('paperStyles: lined, cornell, blank only and lossless reflow', () => {
     });
   });
 });
+
+describe('Cornell anchored cues: block tracking, split dedupe, and collision-free layout', () => {
+  const testSchema = new Schema({
+    nodes: {
+      doc: {content: 'block+'},
+      paragraph: {
+        group: 'block',
+        content: 'inline*',
+        attrs: {blockId: {default: null}},
+      },
+      text: {group: 'inline'},
+    },
+  });
+
+  function createBlockIdState(paragraphs: Array<{text: string; blockId?: string | null}>): EditorState {
+    const doc = testSchema.node(
+      'doc',
+      null,
+      paragraphs.map((p) =>
+        testSchema.node(
+          'paragraph',
+          {blockId: p.blockId ?? null},
+          p.text ? [testSchema.text(p.text)] : [],
+        ),
+      ),
+    );
+    const plugins = BlockId.config.addProseMirrorPlugins!.call({
+      name: BlockId.name,
+      options: {types: ['paragraph']},
+      storage: {},
+      editor: null as any,
+      type: null as any,
+      parent: null as any,
+    });
+    return EditorState.create({doc, schema: testSchema, plugins});
+  }
+
+  function snapshotParagraphs(state: EditorState) {
+    const out: Array<{text: string; blockId: string | null}> = [];
+    state.doc.forEach((node) => {
+      out.push({text: node.textContent, blockId: node.attrs.blockId ?? null});
+    });
+    return out;
+  }
+
+  it('moves blockId down with the line when pressing Enter at the start of a cued paragraph', () => {
+    let state = createBlockIdState([{text: 'Dòng quan trọng', blockId: 'cue-anchor-1'}]);
+    // Put cursor at position 1 (start of paragraph 1, right before "Dòng")
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 1)));
+    splitBlock(state, (tr) => {
+      state = state.apply(tr);
+    });
+
+    expect(snapshotParagraphs(state)).toEqual([
+      {text: '', blockId: null},
+      {text: 'Dòng quan trọng', blockId: 'cue-anchor-1'},
+    ]);
+  });
+
+  it('keeps blockId on the first line without duplicating when splitting in the middle or end', () => {
+    let state = createBlockIdState([{text: 'Xin chào thế giới', blockId: 'cue-anchor-2'}]);
+    // Split right after "Xin chào"
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 9)));
+    splitBlock(state, (tr) => {
+      state = state.apply(tr);
+    });
+
+    expect(snapshotParagraphs(state)).toEqual([
+      {text: 'Xin chào', blockId: 'cue-anchor-2'},
+      {text: ' thế giới', blockId: null},
+    ]);
+  });
+
+  it('preserves blockId when pressing Backspace at the start of a cued line into an empty line above', () => {
+    let state = createBlockIdState([
+      {text: '', blockId: null},
+      {text: 'Nội dung cần nhớ', blockId: 'cue-anchor-3'},
+    ]);
+    // Cursor at start of paragraph 2 (pos 3: doc -> <p></p> is size 2, start of p2 is 3)
+    state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)));
+    joinBackward(state, (tr) => {
+      state = state.apply(tr);
+    });
+
+    expect(snapshotParagraphs(state)).toEqual([
+      {text: 'Nội dung cần nhớ', blockId: 'cue-anchor-3'},
+    ]);
+  });
+
+  it('transfers blockId out of an empty stub chunk to the real content chunk on page split', () => {
+    const chunks: JSONContent[] = [
+      {
+        type: 'doc',
+        content: [
+          {type: 'paragraph', content: [{type: 'text', text: 'Trang 1'}]},
+          {type: 'paragraph', attrs: {blockId: 'blk-moved'}},
+        ],
+      },
+      {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            attrs: {blockId: 'blk-moved'},
+            content: [{type: 'text', text: 'Đoạn chuyển sang trang 2'}],
+          },
+        ],
+      },
+    ];
+
+    const deduped = dedupeBlockIdsAcrossChunks(chunks);
+    expect(deduped[0].content?.[1].attrs?.blockId).toBeUndefined();
+    expect(deduped[1].content?.[0].attrs?.blockId).toBe('blk-moved');
+
+    // When a real paragraph splits with text in both chunks, keep blockId on chunk 0
+    const nonEmptySplit: JSONContent[] = [
+      {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            attrs: {blockId: 'blk-split'},
+            content: [{type: 'text', text: 'Nửa đầu'}],
+          },
+        ],
+      },
+      {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            attrs: {blockId: 'blk-split'},
+            content: [{type: 'text', text: 'Nửa sau'}],
+          },
+        ],
+      },
+    ];
+    const dedupedSplit = dedupeBlockIdsAcrossChunks(nonEmptySplit);
+    expect(dedupedSplit[0].content?.[0].attrs?.blockId).toBe('blk-split');
+    expect(dedupedSplit[1].content?.[0].attrs?.blockId).toBeUndefined();
+  });
+
+  it('sorts Cornell cues by line position, respects header/bottom bounds, avoids multi-line overlap, and separates orphans', () => {
+    const cues = [
+      {id: 'late', anchorBlockId: 'b-late', text: 'Câu hỏi cuối'},
+      {id: 'first', anchorBlockId: 'b-first', text: 'Câu hỏi dòng 1 rất dài nhiều dòng'},
+      {id: 'second', anchorBlockId: 'b-second', text: 'Câu hỏi dòng 2'},
+      {id: 'orphan', anchorBlockId: 'deleted', text: 'Câu hỏi mất dòng'},
+    ];
+    const anchorTop = new Map<string, number>([
+      ['first', 0],
+      ['second', 27],
+      ['late', 640],
+    ]);
+    const heights = new Map<string, number>([
+      ['first', 40],
+      ['second', 24],
+      ['late', 24],
+    ]);
+
+    const laid = layoutCornellCues(cues, anchorTop, {
+      minTopPx: 22,
+      maxBottomPx: 648,
+      heightsByCueId: heights,
+      gapPx: 3,
+    });
+
+    expect(laid.orphaned.map((c) => c.id)).toEqual(['orphan']);
+    expect(laid.placed.map((p) => p.cue.id)).toEqual(['first', 'second', 'late']);
+    // Clamped below header
+    expect(laid.placed[0].renderY).toBe(22);
+    // Pushed below tall multi-line first cue (22 + 40 + 3 = 65)
+    expect(laid.placed[1].renderY).toBe(65);
+    // Pulled upward to stay inside maxBottomPx (648 - 24 = 624)
+    expect(laid.placed[2].renderY).toBe(624);
+  });
+});
+

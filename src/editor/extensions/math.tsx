@@ -123,12 +123,18 @@ const MathBlockView: React.FC<NodeViewProps> = ({node, getPos, selected}) => {
     );
   };
 
+  const blockId =
+    typeof node.attrs.blockId === 'string' && node.attrs.blockId
+      ? node.attrs.blockId
+      : undefined;
+
   return (
     <NodeViewWrapper
       as="div"
       ref={wrapperRef}
       className={`ntb-math-block ${selected ? 'is-selected' : ''}`}
       data-math-mode="block"
+      data-block-id={blockId}
       contentEditable={false}
       onClick={handleClick}
       title="Bấm để sửa công thức toán"

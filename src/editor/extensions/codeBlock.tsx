@@ -113,11 +113,17 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({
     [updateAttributes],
   );
 
+  const blockId =
+    typeof node.attrs.blockId === 'string' && node.attrs.blockId
+      ? node.attrs.blockId
+      : undefined;
+
   return (
     <NodeViewWrapper
       as="div"
       ref={wrapperRef}
       className="ntb-code-block-outer"
+      data-block-id={blockId}
       contentEditable={false}
     >
       <CodeMirrorCodeEditor
