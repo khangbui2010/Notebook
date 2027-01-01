@@ -1,6 +1,6 @@
 import {getSchema} from '@tiptap/core';
 import type {Editor, JSONContent} from '@tiptap/react';
-import {FilePlus2, FolderTree, HelpCircle, MoveUpRight} from 'lucide-react';
+import {Copy, FilePlus2, FolderTree, HelpCircle, MoveUpRight, Pencil, Trash2} from 'lucide-react';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AddToTocPopup} from './components/editor/AddToTocPopup';
 import {
@@ -25,6 +25,9 @@ import {ConfirmPaperStyleAllModal} from './components/modals/ConfirmPaperStyleAl
 import {DeletePageModal} from './components/modals/DeletePageModal';
 import {DeleteTocModal} from './components/modals/DeleteTocModal';
 import {
+  ExportImagesModal,
+} from './components/modals/ExportImagesModal';
+import {
   ExportPdfModal,
   type ExportPdfOptions,
 } from './components/modals/ExportPdfModal';
@@ -40,10 +43,12 @@ import {PermanentDeleteModal} from './components/modals/PermanentDeleteModal';
 import {ShortcutsModal} from './components/modals/ShortcutsModal';
 import {TrashNotebookModal} from './components/modals/TrashNotebookModal';
 import {UnsavedChangesModal} from './components/modals/UnsavedChangesModal';
+import {ImageExportRunner} from './components/print/ImageExportRunner';
 import {
   PrintDocument,
   type PrintJobOptions,
 } from './components/print/PrintDocument';
+import type {ExportImagesOptions} from './services/export/exportImages';
 import {StartScreen} from './components/screens/StartScreen';
 import {
   NotebookCodePrefsContext,
@@ -56,7 +61,13 @@ import {
 } from './editor/code/codeConfig';
 import {createNotebookExtensions} from './editor/extensions';
 import {DEFAULT_FONT_SIZE, FONT_SIZES, HIGHLIGHT_COLORS} from './editor/fonts';
-import type {MathEditEventDetail} from './editor/extensions/math';
+import type {MathContextMenuEventDetail, MathEditEventDetail} from './editor/extensions/math';
+import {
+  applyMathOrSelectionValueFormat,
+  extractFontSizePx,
+  getSelectedMathState,
+  sanitizeMathFormatAttrs,
+} from './editor/extensions/mathFormat';
 import {serializePresetMarks, type PresetMarkJson} from './editor/extensions/presetMarks';
 import {
   splitDocIntoA5Pages,
@@ -340,6 +351,9 @@ export default function App() {
   const [showDeletePageModal, setShowDeletePageModal] = useState(false);
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [showExportPdfModal, setShowExportPdfModal] = useState(false);
+  const [showExportImagesModal, setShowExportImagesModal] = useState(false);
+  const [imageExportJob, setImageExportJob] = useState<ExportImagesOptions | null>(null);
+  const [imageExportProgress, setImageExportProgress] = useState<string | null>(null);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {
@@ -379,6 +393,15 @@ export default function App() {
     from: number;
     to: number;
     inflowBlock?: InflowBlockContextTarget;
+  } | null>(null);
+  const [mathContextMenu, setMathContextMenu] = useState<{
+    pageId: string;
+    editor: Editor;
+    pos: number;
+    mode: 'inline' | 'block';
+    latex: string;
+    x: number;
+    y: number;
   } | null>(null);
   const [contextMenuPaperSubOpen, setContextMenuPaperSubOpen] = useState(false);
   const [pendingCueFocus, setPendingCueFocus] = useState<{
@@ -1053,6 +1076,10 @@ export default function App() {
       setSearchQuery('');
       setSearchActiveIndex(0);
       setShowExportPdfModal(false);
+      setShowExportImagesModal(false);
+      setImageExportJob(null);
+      setImageExportProgress(null);
+      setMathContextMenu(null);
       setPrintJob(null);
       clearPageFlip();
       setSyncNonce((n) => n + 1);
@@ -3131,6 +3158,10 @@ export default function App() {
         setSearchQuery('');
         setSearchActiveIndex(0);
         setShowExportPdfModal(false);
+        setShowExportImagesModal(false);
+        setImageExportJob(null);
+        setImageExportProgress(null);
+        setMathContextMenu(null);
         setPrintJob(null);
         clearPageFlip();
         history.resetHistory();
@@ -4195,6 +4226,26 @@ export default function App() {
     };
   }, [editorContextMenu]);
 
+  // Close math formula right-click menu when clicking elsewhere, scrolling, or pressing Escape
+  useEffect(() => {
+    if (!mathContextMenu) return;
+    const close = () => setMathContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMathContextMenu(null);
+    };
+    const timer = window.setTimeout(() => {
+      window.addEventListener('mousedown', close);
+      window.addEventListener('scroll', close, true);
+      window.addEventListener('keydown', onKey);
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [mathContextMenu]);
+
   const handleStepFontSize = useCallback(
     (delta: 1 | -1) => {
       if (!activeEditor || activeEditor.isDestroyed) return;
@@ -4205,9 +4256,14 @@ export default function App() {
       const textStyleAttrs = storedMarksList
         ? (storedMarksList.find((m) => m.type.name === 'textStyle')?.attrs ?? {})
         : activeEditor.getAttributes('textStyle');
-      const raw = typeof textStyleAttrs.fontSize === 'string' ? textStyleAttrs.fontSize : '';
-      const match = raw.match(/(\d+)/);
-      const current = match ? Number.parseInt(match[1], 10) : DEFAULT_FONT_SIZE;
+      const selectedMath = getSelectedMathState(activeEditor);
+      const singleMathFormat =
+        selectedMath && selectedMath.kind === 'single' ? selectedMath.format : null;
+      const raw = singleMathFormat
+        ? (singleMathFormat.fontSize ?? '')
+        : (typeof textStyleAttrs.fontSize === 'string' ? textStyleAttrs.fontSize : '');
+      const parsed = extractFontSizePx(raw);
+      const current = parsed !== null ? Math.round(parsed) : DEFAULT_FONT_SIZE;
 
       let next = current;
       if (delta === 1) {
@@ -4218,6 +4274,7 @@ export default function App() {
         next = smaller ?? FONT_SIZES[0];
       }
 
+      if (applyMathOrSelectionValueFormat(activeEditor, 'fontSize', `${next}px`)) return;
       activeEditor
         .chain()
         .focus(undefined, {scrollIntoView: false})
@@ -4229,6 +4286,17 @@ export default function App() {
 
   const handleToggleHighlight = useCallback(() => {
     if (!activeEditor || activeEditor.isDestroyed) return;
+    const selectedMath = getSelectedMathState(activeEditor);
+    if (selectedMath && selectedMath.kind === 'single') {
+      const nextColor = selectedMath.format.highlight ? null : lastHighlightColorRef.current;
+      applyMathOrSelectionValueFormat(activeEditor, 'highlight', nextColor);
+      return;
+    }
+    if (selectedMath && selectedMath.kind === 'range') {
+      const nextColor = activeEditor.isActive('highlight') ? null : lastHighlightColorRef.current;
+      applyMathOrSelectionValueFormat(activeEditor, 'highlight', nextColor);
+      return;
+    }
     if (activeEditor.isActive('highlight')) {
       activeEditor
         .chain()
@@ -4291,6 +4359,7 @@ export default function App() {
         showNewModal ||
         showDeletePageModal ||
         showExportPdfModal ||
+        showExportImagesModal ||
         showShortcutsModal ||
         bookmarkModal?.open ||
         deleteTocModal !== null ||
@@ -4629,6 +4698,7 @@ export default function App() {
     showNewModal,
     showDeletePageModal,
     showExportPdfModal,
+    showExportImagesModal,
     showShortcutsModal,
     bookmarkModal,
     deleteTocModal,
@@ -4652,6 +4722,7 @@ export default function App() {
         showNewModal ||
         showDeletePageModal ||
         showExportPdfModal ||
+        showExportImagesModal ||
         showShortcutsModal ||
         trashModal !== null ||
         permanentDeleteModal !== null ||
@@ -4680,6 +4751,7 @@ export default function App() {
     showNewModal,
     showDeletePageModal,
     showExportPdfModal,
+    showExportImagesModal,
     showShortcutsModal,
     trashModal,
     permanentDeleteModal,
@@ -5162,12 +5234,30 @@ export default function App() {
 
   const handleEditMath = useCallback(
     (_pageId: string, ed: Editor, detail: MathEditEventDetail) => {
+      setMathContextMenu(null);
       setMathModal({
         open: true,
         editor: ed,
         editPos: detail.pos,
         initialLatex: detail.latex,
         initialMode: detail.mode,
+      });
+    },
+    [],
+  );
+
+  const handleOpenMathContextMenu = useCallback(
+    (pageId: string, ed: Editor, detail: MathContextMenuEventDetail) => {
+      setEditorContextMenu(null);
+      setContextMenuPaperSubOpen(false);
+      setMathContextMenu({
+        pageId,
+        editor: ed,
+        pos: detail.pos,
+        mode: detail.mode,
+        latex: detail.latex,
+        x: detail.x,
+        y: detail.y,
       });
     },
     [],
@@ -5660,12 +5750,24 @@ export default function App() {
 
       if (typeof editPos === 'number') {
         if (!targetEditor || targetEditor.isDestroyed) return;
-        const nodeJson: JSONContent =
-          mode === 'block'
-            ? {type: 'mathBlock', attrs: {latex}}
-            : {type: 'mathInline', attrs: {latex}};
         const existingNode = targetEditor.state.doc.nodeAt(editPos);
         if (existingNode) {
+          const preservedFormat = sanitizeMathFormatAttrs(existingNode.attrs);
+          const nextAttrs: Record<string, unknown> = {
+            ...preservedFormat,
+            latex,
+          };
+          if (
+            mode === 'block' &&
+            typeof existingNode.attrs?.blockId === 'string' &&
+            existingNode.attrs.blockId
+          ) {
+            nextAttrs.blockId = existingNode.attrs.blockId;
+          }
+          const nodeJson: JSONContent =
+            mode === 'block'
+              ? {type: 'mathBlock', attrs: nextAttrs}
+              : {type: 'mathInline', attrs: nextAttrs};
           targetEditor
             .chain()
             .focus()
@@ -5965,6 +6067,7 @@ export default function App() {
             onSave={() => void handleSave(false)}
             onSaveAs={() => void handleSave(true)}
             onExportPdf={() => setShowExportPdfModal(true)}
+            onExportImages={() => setShowExportImagesModal(true)}
             onAddPage={handleAddPage}
             onToggleBookmark={() => {
               if (currentPageObj) handleToggleBookmark(currentPageObj.id);
@@ -6138,6 +6241,7 @@ export default function App() {
                     onConsumeFocus={handleConsumeFocus}
                     onConsumeFlash={handleConsumeFlash}
                     onOpenEditorContextMenu={handleOpenEditorContextMenu}
+                    onMathContextMenu={handleOpenMathContextMenu}
                     onActivate={handleActivatePage}
                     onPageContentChange={handlePageContentChange}
                     onPageOverflow={handlePageOverflow}
@@ -6561,6 +6665,79 @@ export default function App() {
         }
       />
 
+      {mathContextMenu && (
+        <div
+          className="fixed z-50 min-w-[180px] rounded-lg border border-[var(--chrome-border)] bg-[var(--chrome-bg)] p-1 shadow-xl"
+          style={{
+            left: `${Math.min(mathContextMenu.x, window.innerWidth - 196)}px`,
+            top: `${Math.min(mathContextMenu.y, window.innerHeight - 130)}px`,
+          }}
+          role="menu"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const menu = mathContextMenu;
+              setMathContextMenu(null);
+              handleEditMath(menu.pageId, menu.editor, {
+                pos: menu.pos,
+                mode: menu.mode,
+                latex: menu.latex,
+              });
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+          >
+            <Pencil className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.9} />
+            <span>Sửa</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const latex = mathContextMenu.latex;
+              setMathContextMenu(null);
+              if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                void navigator.clipboard
+                  .writeText(latex)
+                  .then(() => showToast('Đã sao chép LaTeX.'))
+                  .catch(() => showToast('Không thể sao chép LaTeX.'));
+              } else {
+                showToast('Trình duyệt không hỗ trợ sao chép tự động.');
+              }
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--chrome-hover)]"
+          >
+            <Copy className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.9} />
+            <span>Sao chép LaTeX</span>
+          </button>
+          <div className="my-1 h-px bg-[var(--chrome-border)]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const menu = mathContextMenu;
+              setMathContextMenu(null);
+              if (!menu.editor.isDestroyed) {
+                const targetNode = menu.editor.state.doc.nodeAt(menu.pos);
+                if (targetNode) {
+                  const tr = menu.editor.state.tr.delete(
+                    menu.pos,
+                    menu.pos + targetNode.nodeSize,
+                  );
+                  menu.editor.view.dispatch(tr);
+                }
+              }
+            }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-[var(--surface-danger-ink)] hover:bg-[var(--surface-danger-bg)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.9} />
+            <span>Xóa</span>
+          </button>
+        </div>
+      )}
+
       <ExportPdfModal
         open={showExportPdfModal && Boolean(notebook)}
         notebookName={notebook?.meta.name ?? ''}
@@ -6577,12 +6754,48 @@ export default function App() {
         onClose={() => setShowExportPdfModal(false)}
       />
 
+      <ExportImagesModal
+        open={showExportImagesModal && Boolean(notebook)}
+        notebookName={notebook?.meta.name ?? ''}
+        totalPages={notebook?.pages.length ?? 1}
+        currentPageNumber={currentPageIndex + 1}
+        isExporting={imageExportJob !== null}
+        progressLabel={imageExportProgress}
+        onExport={(options: ExportImagesOptions) => {
+          setImageExportProgress('Đang chuẩn bị...');
+          setImageExportJob(options);
+        }}
+        onClose={() => {
+          if (!imageExportJob) setShowExportImagesModal(false);
+        }}
+      />
+
       {notebook && printJob && (
         <PrintDocument
           notebook={notebook}
           job={printJob}
           getAssetUrl={getAssetUrl}
           onDone={() => setPrintJob(null)}
+        />
+      )}
+
+      {notebook && imageExportJob && (
+        <ImageExportRunner
+          notebook={notebook}
+          job={imageExportJob}
+          getAssetUrl={getAssetUrl}
+          onProgress={(label) => setImageExportProgress(label)}
+          onSuccess={(message) => {
+            setShowExportImagesModal(false);
+            showToast(message);
+          }}
+          onError={(message) => {
+            showToast(`Lỗi xuất ảnh: ${message}`);
+          }}
+          onDone={() => {
+            setImageExportJob(null);
+            setImageExportProgress(null);
+          }}
         />
       )}
 

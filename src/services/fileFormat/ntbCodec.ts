@@ -257,7 +257,21 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
           : '';
         const latex = rawLatex.replace(/\0/g, '').slice(0, MAX_LATEX_LENGTH).trim();
         if (!latex) return null;
-        return {type: 'mathInline', attrs: {latex}};
+        const attrs: Record<string, unknown> = {latex};
+        if (isRecord(node.attrs)) {
+          const fontFamily = sanitizeFontFamily(node.attrs.fontFamily);
+          if (fontFamily) attrs.fontFamily = fontFamily;
+          const fontSize = sanitizeFontSize(node.attrs.fontSize);
+          if (fontSize) attrs.fontSize = fontSize;
+          const color = sanitizeColor(node.attrs.color);
+          if (color) attrs.color = color;
+          if (node.attrs.bold === true) attrs.bold = true;
+          if (node.attrs.italic === true) attrs.italic = true;
+          if (node.attrs.underline === true) attrs.underline = true;
+          const highlight = sanitizeColor(node.attrs.highlight);
+          if (highlight) attrs.highlight = highlight;
+        }
+        return {type: 'mathInline', attrs};
       }
       case 'mathBlock': {
         const rawLatex = isRecord(node.attrs) && typeof node.attrs.latex === 'string'
@@ -265,10 +279,23 @@ export function sanitizeNotebookContent(rawContent: unknown): JSONContent {
           : '';
         const latex = rawLatex.replace(/\0/g, '').slice(0, MAX_LATEX_LENGTH).trim();
         if (!latex) return null;
-        const rawBlockId = isRecord(node.attrs) ? node.attrs.blockId : null;
         const attrs: Record<string, unknown> = {latex};
-        if (typeof rawBlockId === 'string' && SAFE_ID_RE.test(rawBlockId)) {
-          attrs.blockId = rawBlockId;
+        if (isRecord(node.attrs)) {
+          const rawBlockId = node.attrs.blockId;
+          if (typeof rawBlockId === 'string' && SAFE_ID_RE.test(rawBlockId)) {
+            attrs.blockId = rawBlockId;
+          }
+          const fontFamily = sanitizeFontFamily(node.attrs.fontFamily);
+          if (fontFamily) attrs.fontFamily = fontFamily;
+          const fontSize = sanitizeFontSize(node.attrs.fontSize);
+          if (fontSize) attrs.fontSize = fontSize;
+          const color = sanitizeColor(node.attrs.color);
+          if (color) attrs.color = color;
+          if (node.attrs.bold === true) attrs.bold = true;
+          if (node.attrs.italic === true) attrs.italic = true;
+          if (node.attrs.underline === true) attrs.underline = true;
+          const highlight = sanitizeColor(node.attrs.highlight);
+          if (highlight) attrs.highlight = highlight;
         }
         return {type: 'mathBlock', attrs};
       }

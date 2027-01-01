@@ -28,6 +28,7 @@ import {
   Grid3x3,
   Heading,
   Highlighter,
+  Image as ImageIcon,
   ImagePlus,
   IndentDecrease,
   IndentIncrease,
@@ -67,6 +68,13 @@ import {
   NOTEBOOK_FONTS,
   resolveFontCssFamily,
 } from '../../editor/fonts';
+import {
+  applyMathOrSelectionValueFormat,
+  extractFontSizePx,
+  getSelectedMathState,
+  hasLatexTextCommand,
+  toggleMathOrSelectionBoolFormat,
+} from '../../editor/extensions/mathFormat';
 import {
   A5_LINES_PER_PAGE,
   type NotebookLayoutMode,
@@ -136,6 +144,7 @@ interface ToolbarProps {
   onSave: () => void;
   onSaveAs: () => void;
   onExportPdf: () => void;
+  onExportImages: () => void;
   onAddPage: () => void;
   onToggleBookmark: () => void;
   onJumpToPage: (pageIndex: number) => void;
@@ -225,6 +234,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onSave,
   onSaveAs,
   onExportPdf,
+  onExportImages,
   onAddPage,
   onToggleBookmark,
   onJumpToPage,
@@ -380,8 +390,24 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     ? (storedMarksList.find((m) => m.type.name === 'highlight')?.attrs ?? {})
     : (editor?.getAttributes('highlight') ?? {});
 
+  const selectedMathState = getSelectedMathState(editor);
+  const singleMathFormat =
+    selectedMathState && selectedMathState.kind === 'single' ? selectedMathState.format : null;
+  const fontSelectDisabled = (() => {
+    if (!selectedMathState) return false;
+    if (selectedMathState.kind === 'single') {
+      return !hasLatexTextCommand(selectedMathState.latex);
+    }
+    if (selectedMathState.hasText) return false;
+    return !selectedMathState.positions.some((item) =>
+      hasLatexTextCommand(typeof item.node.attrs.latex === 'string' ? item.node.attrs.latex : ''),
+    );
+  })();
+
   const activeFontLabel = (() => {
-    const raw = typeof textStyleAttrs.fontFamily === 'string' ? textStyleAttrs.fontFamily : '';
+    const raw = singleMathFormat
+      ? (singleMathFormat.fontFamily ?? '')
+      : (typeof textStyleAttrs.fontFamily === 'string' ? textStyleAttrs.fontFamily : '');
     if (!raw) return DEFAULT_FONT_FAMILY;
     const normalized = raw.toLowerCase();
     const match = NOTEBOOK_FONTS.find(
@@ -393,19 +419,29 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   })();
 
   const activeFontSize = (() => {
+    if (singleMathFormat) {
+      const parsed = extractFontSizePx(singleMathFormat.fontSize);
+      return parsed !== null ? Math.round(parsed) : DEFAULT_FONT_SIZE;
+    }
     const raw = typeof textStyleAttrs.fontSize === 'string' ? textStyleAttrs.fontSize : '';
     const match = raw.match(/(\d+)/);
     return match ? Number.parseInt(match[1], 10) : DEFAULT_FONT_SIZE;
   })();
 
-  const activeColor =
-    typeof textStyleAttrs.color === 'string' ? textStyleAttrs.color : '#1F242B';
-  const activeHighlight =
-    typeof highlightAttrs.color === 'string' ? highlightAttrs.color : null;
+  const activeColor = singleMathFormat
+    ? (singleMathFormat.color ?? '#1F242B')
+    : (typeof textStyleAttrs.color === 'string' ? textStyleAttrs.color : '#1F242B');
+  const activeHighlight = singleMathFormat
+    ? (singleMathFormat.highlight ?? null)
+    : (typeof highlightAttrs.color === 'string' ? highlightAttrs.color : null);
 
-  const isBold = editor?.isActive('bold') ?? false;
-  const isItalic = editor?.isActive('italic') ?? false;
-  const isUnderline = editor?.isActive('underline') ?? false;
+  const isBold = singleMathFormat ? Boolean(singleMathFormat.bold) : (editor?.isActive('bold') ?? false);
+  const isItalic = singleMathFormat
+    ? Boolean(singleMathFormat.italic)
+    : (editor?.isActive('italic') ?? false);
+  const isUnderline = singleMathFormat
+    ? Boolean(singleMathFormat.underline)
+    : (editor?.isActive('underline') ?? false);
   const isRedaction = editor?.isActive('redaction') ?? false;
 
   const bookmarkedPages = pages
@@ -413,13 +449,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     .filter((item) => item.page.bookmarked);
 
   const handleFontChange = (label: string) => {
-    if (!editor) return;
+    if (!editor || fontSelectDisabled) return;
     const cssFamily = resolveFontCssFamily(label);
+    if (applyMathOrSelectionValueFormat(editor, 'fontFamily', cssFamily)) return;
     editor.chain().focus(undefined, {scrollIntoView: false}).setFontFamily(cssFamily).run();
   };
 
   const handleSizeChange = (size: number) => {
     if (!editor) return;
+    if (applyMathOrSelectionValueFormat(editor, 'fontSize', `${size}px`)) return;
     editor.chain().focus(undefined, {scrollIntoView: false}).setFontSize(`${size}px`).run();
   };
 
@@ -655,6 +693,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               <span>Xuất PDF</span>
             </button>
 
+            <button
+              type="button"
+              onMouseDown={preventFocusLoss}
+              onClick={onExportImages}
+              className={labeledBtnClass(false)}
+              title="Xuất trang hiện tại, khoảng trang hoặc tất cả thành ảnh PNG/JPG (offline)"
+            >
+              <ImageIcon className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.8} />
+              <span>Xuất ảnh</span>
+            </button>
+
             {!isInstalled && (
               <>
                 <Divider />
@@ -709,10 +758,17 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             {/* Font & Cỡ chữ */}
             <select
               value={activeFontLabel}
+              disabled={fontSelectDisabled}
               onChange={(e) => handleFontChange(e.target.value)}
-              className="h-8 max-w-[168px] shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60"
+              className="h-8 max-w-[168px] shrink-0 cursor-pointer rounded border border-[var(--chrome-border)] bg-[var(--surface-input)] px-2 text-xs text-[var(--text-primary)] outline-none transition-colors hover:border-[var(--accent)]/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-[var(--chrome-border)]"
               aria-label="Phông chữ"
-              title="Chọn phông chữ tiếng Việt"
+              title={
+                fontSelectDisabled
+                  ? 'Công thức không có \\text{...} để đổi phông chữ'
+                  : selectedMathState
+                    ? 'Đổi phông chữ cho phần \\text{...} trong công thức'
+                    : 'Chọn phông chữ tiếng Việt'
+              }
             >
               {NOTEBOOK_FONTS.map((font) => (
                 <option
@@ -745,7 +801,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleBold().run()}
+              onClick={() => {
+                if (!editor) return;
+                if (toggleMathOrSelectionBoolFormat(editor, 'bold')) return;
+                editor.chain().focus(undefined, {scrollIntoView: false}).toggleBold().run();
+              }}
               className={iconBtnClass(isBold)}
               title="In đậm (Ctrl+B)"
               aria-label="In đậm"
@@ -756,7 +816,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleItalic().run()}
+              onClick={() => {
+                if (!editor) return;
+                if (toggleMathOrSelectionBoolFormat(editor, 'italic')) return;
+                editor.chain().focus(undefined, {scrollIntoView: false}).toggleItalic().run();
+              }}
               className={iconBtnClass(isItalic)}
               title="In nghiêng (Ctrl+I)"
               aria-label="In nghiêng"
@@ -767,7 +831,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <button
               type="button"
               onMouseDown={preventFocusLoss}
-              onClick={() => editor?.chain().focus(undefined, {scrollIntoView: false}).toggleUnderline().run()}
+              onClick={() => {
+                if (!editor) return;
+                if (toggleMathOrSelectionBoolFormat(editor, 'underline')) return;
+                editor.chain().focus(undefined, {scrollIntoView: false}).toggleUnderline().run();
+              }}
               className={iconBtnClass(isUnderline)}
               title="Gạch chân (Ctrl+U)"
               aria-label="Gạch chân"
@@ -788,6 +856,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               clearLabel="Mặc định"
               onSelect={(color) => {
                 if (!editor) return;
+                if (applyMathOrSelectionValueFormat(editor, 'color', color)) return;
                 if (color) {
                   editor.chain().focus(undefined, {scrollIntoView: false}).setColor(color).run();
                 } else {
@@ -812,8 +881,9 @@ export const Toolbar: React.FC<ToolbarProps> = ({
               clearLabel="Xóa nền"
               onSelect={(color) => {
                 if (!editor) return;
+                if (color) onHighlightColorPicked(color);
+                if (applyMathOrSelectionValueFormat(editor, 'highlight', color)) return;
                 if (color) {
-                  onHighlightColorPicked(color);
                   editor
                     .chain()
                     .focus(undefined, {scrollIntoView: false})

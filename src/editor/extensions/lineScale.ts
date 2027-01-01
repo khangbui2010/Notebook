@@ -1,18 +1,10 @@
 import {Extension} from '@tiptap/core';
 import {Plugin, PluginKey} from '@tiptap/pm/state';
 import {Decoration, DecorationSet} from '@tiptap/pm/view';
-import {LARGE_FONT_SIZE_THRESHOLD} from '../fonts';
+import {computeParagraphLineSpan, extractFontSizePx} from './mathFormat';
 import {isTallInlineLatex} from './math';
 
 const lineScalePluginKey = new PluginKey('notebookLineScale');
-
-function extractFontSizePx(raw: unknown): number | null {
-  if (typeof raw !== 'string') return null;
-  const match = raw.match(/(\d+(?:\.\d+)?)\s*px/i);
-  if (!match) return null;
-  const parsed = Number.parseFloat(match[1]);
-  return Number.isFinite(parsed) ? parsed : null;
-}
 
 function buildLineScaleDecorations(doc: any): DecorationSet {
   const decorations: Decoration[] = [];
@@ -29,6 +21,10 @@ function buildLineScaleDecorations(doc: any): DecorationSet {
         if (isTallInlineLatex(latex)) {
           hasTallMath = true;
         }
+        const mathSize = extractFontSizePx(child.attrs?.fontSize);
+        if (mathSize !== null && mathSize > maxFontSize) {
+          maxFontSize = mathSize;
+        }
         return;
       }
       if (!child.marks || child.marks.length === 0) return;
@@ -42,10 +38,11 @@ function buildLineScaleDecorations(doc: any): DecorationSet {
       }
     });
 
-    if (maxFontSize >= LARGE_FONT_SIZE_THRESHOLD || hasTallMath) {
+    const span = computeParagraphLineSpan(maxFontSize, hasTallMath);
+    if (span >= 2) {
       decorations.push(
         Decoration.node(offset, offset + node.nodeSize, {
-          'data-line-span': '2',
+          'data-line-span': String(span),
         }),
       );
     }

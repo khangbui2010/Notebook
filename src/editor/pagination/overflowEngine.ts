@@ -13,6 +13,7 @@ import {
 import {CORNELL_GEOMETRY} from '../../utils/paperStyles';
 import {LineScale} from '../extensions/lineScale';
 import {renderLatexIntoElement} from '../extensions/math';
+import {applyMathFormatToElement, readMathFormatFromElement} from '../extensions/mathFormat';
 import {dedupeBlockIdsAcrossChunks} from '../../utils/tocTree';
 import type {CornellMidSplitContinuation} from '../../utils/cornellPairs';
 
@@ -20,12 +21,14 @@ function hydrateMeasureMath(root: HTMLElement, lineSpacing: number): void {
   const inlineEls = root.querySelectorAll<HTMLElement>('.ntb-math-inline');
   inlineEls.forEach((el) => {
     const latex = el.getAttribute('data-latex') ?? '';
+    applyMathFormatToElement(el, readMathFormatFromElement(el));
     renderLatexIntoElement(el, latex, false);
   });
 
   const blockEls = root.querySelectorAll<HTMLElement>('.ntb-math-block');
   blockEls.forEach((el) => {
     const latex = el.getAttribute('data-latex') ?? '';
+    applyMathFormatToElement(el, readMathFormatFromElement(el));
     el.style.height = 'auto';
     renderLatexIntoElement(el, latex, true);
     const naturalH = el.getBoundingClientRect().height;

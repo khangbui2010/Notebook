@@ -333,6 +333,16 @@ html.dark {
   top: var(--large-shift-y, 13.5px);
 }
 
+/* Very large inline formulas/text (>= 40px or tall latex >= 28px) take 3× ruled line height */
+.notebook-lined-area .ProseMirror p[data-line-span="3"] {
+  line-height: calc(var(--line-h) * 3);
+  min-height: calc(var(--line-h) * 3);
+  padding-top: 0;
+  padding-bottom: 0;
+  position: relative;
+  top: var(--large-shift-y, 13.5px);
+}
+
 /*
  * CRITICAL: Inline font-family / font-size / mark spans use line-height: 0 and
  * vertical-align: baseline so changing font or size NEVER expands the line box
@@ -436,7 +446,7 @@ html.dark .notebook-lined-area .ProseMirror p.is-editor-empty:first-child::befor
 }
 
 /* KaTeX Math formulas (inline & ruled-line-snapped block) */
-.notebook-lined-area .ProseMirror .ntb-math-inline {
+.notebook-sheet .ProseMirror .ntb-math-inline {
   display: inline-block;
   vertical-align: baseline;
   line-height: 1;
@@ -445,28 +455,36 @@ html.dark .notebook-lined-area .ProseMirror p.is-editor-empty:first-child::befor
   border-radius: 4px;
   cursor: pointer;
   color: var(--paper-ink);
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease;
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-inline .katex {
+.notebook-sheet .ProseMirror .ntb-math-inline-inner,
+.notebook-sheet .ProseMirror .ntb-math-block-inner {
+  position: relative;
+  display: inline-block;
+}
+
+.notebook-sheet .ProseMirror .ntb-math-inline .katex {
   font-size: 1.02em;
   line-height: 1;
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-inline:hover {
+.notebook-sheet .ProseMirror .ntb-math-inline:hover {
   background-color: rgba(30, 58, 95, 0.08);
 }
 
-html.dark .notebook-lined-area .ProseMirror .ntb-math-inline:hover {
+html.dark .notebook-sheet .ProseMirror .ntb-math-inline:hover {
   background-color: rgba(185, 212, 248, 0.14);
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-inline.is-selected {
+.notebook-sheet .ProseMirror .ntb-math-inline.is-selected {
   background-color: var(--chrome-active);
-  box-shadow: 0 0 0 1.5px var(--accent);
+  outline: 1.5px solid var(--accent);
+  outline-offset: 3px;
+  box-shadow: none;
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-block {
+.notebook-sheet .ProseMirror .ntb-math-block {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -478,24 +496,93 @@ html.dark .notebook-lined-area .ProseMirror .ntb-math-inline:hover {
   overflow-x: auto;
   overflow-y: hidden;
   color: var(--paper-ink);
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease;
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-block-inner .katex-display {
+.notebook-sheet .ProseMirror .ntb-math-block-inner .katex-display {
   margin: 0 !important;
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-block:hover {
+.notebook-sheet .ProseMirror .ntb-math-block:hover {
   background-color: rgba(30, 58, 95, 0.06);
 }
 
-html.dark .notebook-lined-area .ProseMirror .ntb-math-block:hover {
+html.dark .notebook-sheet .ProseMirror .ntb-math-block:hover {
   background-color: rgba(185, 212, 248, 0.1);
 }
 
-.notebook-lined-area .ProseMirror .ntb-math-block.is-selected {
+.notebook-sheet .ProseMirror .ntb-math-block.is-selected {
   background-color: var(--chrome-active);
-  box-shadow: 0 0 0 1.5px var(--accent);
+  outline: 1.5px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+/* Math formatting states (inline & block) */
+.notebook-sheet .ProseMirror .ntb-math-inline.is-highlighted,
+.notebook-sheet .ProseMirror .ntb-math-block.is-highlighted {
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.notebook-sheet .ProseMirror .ntb-math-inline.is-highlighted .katex,
+.notebook-sheet .ProseMirror .ntb-math-block.is-highlighted .katex {
+  color: inherit;
+}
+
+.notebook-sheet .ProseMirror .ntb-math-inline.is-bold .katex,
+.notebook-sheet .ProseMirror .ntb-math-block.is-bold .katex {
+  font-weight: 700;
+  -webkit-text-stroke: 0.35px currentColor;
+}
+
+.notebook-sheet .ProseMirror .ntb-math-inline.is-italic .katex,
+.notebook-sheet .ProseMirror .ntb-math-block.is-italic .katex,
+.notebook-sheet .ProseMirror .ntb-math-inline.is-italic .katex .mord,
+.notebook-sheet .ProseMirror .ntb-math-block.is-italic .katex .mord,
+.notebook-sheet .ProseMirror .ntb-math-inline.is-italic .katex .text,
+.notebook-sheet .ProseMirror .ntb-math-block.is-italic .katex .text {
+  font-style: italic;
+}
+
+/* Apply ribbon font strictly to \text{...} segments; symbols, variables & numbers stay in KaTeX math fonts */
+.notebook-sheet .ProseMirror .ntb-math-inline[data-math-text-font] .katex .text,
+.notebook-sheet .ProseMirror .ntb-math-inline[data-math-text-font] .katex .text .mord:not(.mathnormal):not(.mathit):not(.mathrm):not(.mathbf):not(.amsrm):not(.mathbb):not(.mathfrak):not(.mathcal):not(.mathscr),
+.notebook-sheet .ProseMirror .ntb-math-inline[data-math-text-font] .katex .text .textrm,
+.notebook-sheet .ProseMirror .ntb-math-inline[data-math-text-font] .katex .text .textsf,
+.notebook-sheet .ProseMirror .ntb-math-inline[data-math-text-font] .katex .text .texttt,
+.notebook-sheet .ProseMirror .ntb-math-block[data-math-text-font] .katex .text,
+.notebook-sheet .ProseMirror .ntb-math-block[data-math-text-font] .katex .text .mord:not(.mathnormal):not(.mathit):not(.mathrm):not(.mathbf):not(.amsrm):not(.mathbb):not(.mathfrak):not(.mathcal):not(.mathscr),
+.notebook-sheet .ProseMirror .ntb-math-block[data-math-text-font] .katex .text .textrm,
+.notebook-sheet .ProseMirror .ntb-math-block[data-math-text-font] .katex .text .textsf,
+.notebook-sheet .ProseMirror .ntb-math-block[data-math-text-font] .katex .text .texttt {
+  font-family: var(--math-text-font);
+}
+
+/* Use a pseudo-element on the shrink-wrapped inner wrapper because KaTeX's
+   inline-block spans ignore text-decoration: underline. Zero layout shift,
+   matches exact formula width (including block math) and color via currentColor. */
+.notebook-sheet .ProseMirror .ntb-math-inline.is-underline .ntb-math-inline-inner::after,
+.notebook-sheet .ProseMirror .ntb-math-block.is-underline .ntb-math-block-inner::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1.5px;
+  height: max(1px, 0.068em);
+  background-color: currentColor;
+  border-radius: 0.5px;
+  pointer-events: none;
+}
+
+html.dark .notebook-sheet .ProseMirror .ntb-math-inline[data-dark-ink]:not(.is-highlighted),
+html.dark .notebook-sheet .ProseMirror .ntb-math-block[data-dark-ink]:not(.is-highlighted) {
+  color: var(--dark-ink) !important;
+}
+
+html.dark .notebook-sheet .ProseMirror .ntb-math-inline.is-highlighted:not([data-color]),
+html.dark .notebook-sheet .ProseMirror .ntb-math-block.is-highlighted:not([data-color]) {
+  color: #1f242b;
 }
 
 .ntb-mathlive-field {
@@ -1646,14 +1733,71 @@ a:focus-visible {
   z-index: -1;
 }
 
-/* Always force light ink & light code block palette inside PDF export */
+/* Always force light ink & light code block palette inside PDF/image export */
+.ntb-image-export-root {
+  --desk-bg: #ebe6da;
+  --chrome-bg: #faf7f0;
+  --chrome-border: #d8d0c0;
+  --chrome-hover: #efe9dc;
+  --chrome-active: #e3ebf3;
+  --chrome-active-ink: #1e3a5f;
+  --surface-input: #ffffff;
+  --surface-card: #ffffff;
+  --text-primary: #1f242b;
+  --text-secondary: #585f68;
+  --text-muted: #787f87;
+  --accent: #1e3a5f;
+  --paper-bg: #fffdf7;
+  --paper-blank-bg: #f8f4ea;
+  --paper-rule: #c4d8e8;
+  --paper-rule-header: #a8c4dc;
+  --paper-margin: #df8282;
+  --paper-margin-soft: #efc2c2;
+  --paper-ink: #1f242b;
+  --paper-header-muted: #6b7280;
+  --paper-spine-border: #d5cebe;
+  --paper-border: #dfd8c8;
+  --tape-bg: #2f3844;
+  --tape-hover: #3c4755;
+  --tape-stripe: rgba(255, 255, 255, 0.06);
+  --tape-border: #1e252d;
+  --table-bg: rgba(255, 253, 247, 0.94);
+  --table-border: #7a8fa6;
+  --table-border-active: #1e3a5f;
+  --table-handle-bg: #1e3a5f;
+  --table-handle-ink: #ffffff;
+  --table-cell-focus: transparent;
+  --graph-bg: rgba(255, 255, 255, 0.94);
+  --graph-border: #cbd5e1;
+  --graph-grid: rgba(100, 116, 139, 0.22);
+  --graph-axis: #334155;
+  --graph-edge: #475569;
+  color-scheme: light;
+
+  position: fixed;
+  left: -10000px;
+  top: 0;
+  width: 620px;
+  opacity: 1;
+  pointer-events: none;
+  z-index: -1;
+}
+
 .ntb-print-root .notebook-lined-area .ProseMirror span[data-dark-ink],
-.ntb-print-root .ntb-table-cell span[data-dark-ink] {
+.ntb-print-root .ntb-table-cell span[data-dark-ink],
+.ntb-print-root .ntb-math-inline[data-dark-ink],
+.ntb-print-root .ntb-math-block[data-dark-ink],
+.ntb-image-export-root .notebook-lined-area .ProseMirror span[data-dark-ink],
+.ntb-image-export-root .ntb-table-cell span[data-dark-ink],
+.ntb-image-export-root .ntb-math-inline[data-dark-ink],
+.ntb-image-export-root .ntb-math-block[data-dark-ink] {
   color: inherit !important;
 }
 
 .ntb-print-root .notebook-lined-area .ProseMirror mark,
-.ntb-print-root .ntb-table-cell mark {
+.ntb-print-root .ntb-table-cell mark,
+.ntb-image-export-root .notebook-lined-area .ProseMirror mark,
+.ntb-image-export-root .ntb-table-cell mark {
   mix-blend-mode: multiply !important;
   filter: none !important;
 }
@@ -1661,8 +1805,28 @@ a:focus-visible {
 .ntb-print-root .notebook-lined-area .ProseMirror mark,
 .ntb-print-root .notebook-lined-area .ProseMirror mark span,
 .ntb-print-root .ntb-table-cell mark,
-.ntb-print-root .ntb-table-cell mark span {
+.ntb-print-root .ntb-table-cell mark span,
+.ntb-image-export-root .notebook-lined-area .ProseMirror mark,
+.ntb-image-export-root .notebook-lined-area .ProseMirror mark span,
+.ntb-image-export-root .ntb-table-cell mark,
+.ntb-image-export-root .ntb-table-cell mark span {
   color: inherit !important;
+}
+
+.ntb-image-export-root .notebook-lined-area .ProseMirror .ntb-code-block,
+.ntb-image-export-root .ntb-float-code-block {
+  --code-bg: #f8f6f0 !important;
+  --code-header-bg: #ebe6da !important;
+  --code-border: #d5cdbc !important;
+  --code-ink: #1f242b !important;
+  --code-muted: #5f6773 !important;
+  --tok-comment: #008000 !important;
+  --tok-keyword: #0000ff !important;
+  --tok-type: #267f99 !important;
+  --tok-string: #a31515 !important;
+  --tok-number: #098658 !important;
+  --tok-title: #795e26 !important;
+  --tok-attr: #001080 !important;
 }
 
 .ntb-print-root .notebook-lined-area .ProseMirror .ntb-code-block,

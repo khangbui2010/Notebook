@@ -72,7 +72,7 @@ function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
   return [h * 360, s * 100, l * 100];
 }
 
-function toReadableDarkColor(rawColor: string): string | null {
+export function toReadableDarkColor(rawColor: string): string | null {
   const rgb = parseRgb(rawColor);
   if (!rgb) return null;
   const [r, g, b] = rgb;

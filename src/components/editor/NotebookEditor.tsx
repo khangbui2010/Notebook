@@ -5,7 +5,7 @@ import {Bookmark, Eye, EyeOff, Plus, Unlink, X} from 'lucide-react';
 import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {getCoverOption} from '../../constants/covers';
 import {createNotebookExtensions} from '../../editor/extensions';
-import type {MathEditEventDetail} from '../../editor/extensions/math';
+import type {MathContextMenuEventDetail, MathEditEventDetail} from '../../editor/extensions/math';
 import {
   deserializePresetMarks,
   filterPresetMarks,
@@ -151,6 +151,11 @@ interface NotebookEditorProps {
     clientX: number,
     clientY: number,
     inflowBlock?: InflowBlockContextTarget,
+  ) => void;
+  onMathContextMenu?: (
+    pageId: string,
+    editor: Editor,
+    detail: MathContextMenuEventDetail,
   ) => void;
   onActivate: (pageIndex: number, editor: Editor) => void;
   onPageContentChange: (
@@ -466,6 +471,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
   onConsumeFocus,
   onConsumeFlash,
   onOpenEditorContextMenu,
+  onMathContextMenu,
   onActivate,
   onPageContentChange,
   onPageOverflow,
@@ -664,6 +670,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onInsertImageFiles,
     onSelectImage,
     onEditMath,
+    onMathContextMenu,
     onFocusTableCell,
     onSelectTable,
     onUpdateCornell,
@@ -682,6 +689,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
     onInsertImageFiles,
     onSelectImage,
     onEditMath,
+    onMathContextMenu,
     onFocusTableCell,
     onSelectTable,
     onUpdateCornell,
@@ -1098,12 +1106,21 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
       currentProps.onActivate(currentProps.pageIndex, editor);
       currentProps.onEditMath(currentProps.page.id, editor, custom.detail);
     };
+    const handleMathContextMenuEvent = (event: Event) => {
+      const custom = event as CustomEvent<MathContextMenuEventDetail>;
+      if (!custom.detail) return;
+      const currentProps = latestPropsRef.current;
+      currentProps.onActivate(currentProps.pageIndex, editor);
+      currentProps.onMathContextMenu?.(currentProps.page.id, editor, custom.detail);
+    };
     dom.addEventListener('ntb-edit-math', handleEditMathEvent);
+    dom.addEventListener('ntb-math-context-menu', handleMathContextMenuEvent);
     return () => {
       dom.removeEventListener('compositionend', handleCompositionEnd);
       window.removeEventListener('pointerup', handleWindowPointerUp);
       window.removeEventListener('pointercancel', handleWindowPointerUp);
       dom.removeEventListener('ntb-edit-math', handleEditMathEvent);
+      dom.removeEventListener('ntb-math-context-menu', handleMathContextMenuEvent);
     };
   }, [editor, checkAndHandleOverflow]);
 
@@ -3050,7 +3067,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
                 onContextMenu={(e) => {
                   if (!editor || editor.isDestroyed) return;
                   const target = e.target as HTMLElement | null;
-                  if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
+                  if (target?.closest('.ntb-table-wrap, .ntb-float-block, .ntb-math-inline, .ntb-math-block, button, input, select, textarea')) return;
                   e.preventDefault();
                   onActivate(pageIndex, editor);
                   onOpenEditorContextMenu(page.id, editor, e.clientX, e.clientY);
@@ -3171,7 +3188,7 @@ export const NotebookEditor: React.FC<NotebookEditorProps> = ({
           onContextMenu={(e) => {
             if (!editor || editor.isDestroyed) return;
             const target = e.target as HTMLElement | null;
-            if (target?.closest('.ntb-table-wrap, .ntb-float-block, button, input, select, textarea')) return;
+            if (target?.closest('.ntb-table-wrap, .ntb-float-block, .ntb-math-inline, .ntb-math-block, button, input, select, textarea')) return;
             e.preventDefault();
             onActivate(pageIndex, editor);
 

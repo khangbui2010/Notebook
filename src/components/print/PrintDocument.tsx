@@ -5,7 +5,12 @@ import {createPortal} from 'react-dom';
 import {getCoverOption} from '../../constants/covers';
 import {ALLOWED_CODE_LANGUAGES, CODE_LANGUAGES, lowlight} from '../../editor/extensions/codeBlock';
 import {isTallInlineLatex, renderLatexIntoElement} from '../../editor/extensions/math';
-import {LARGE_FONT_SIZE_THRESHOLD} from '../../editor/fonts';
+import {
+  buildMathDomAttributes,
+  computeParagraphLineSpan,
+  extractFontSizePx,
+  sanitizeMathFormatAttrs,
+} from '../../editor/extensions/mathFormat';
 import {
   A5_CONTENT_HEIGHT_PX,
   A5_LINE_HEIGHT_PX,
@@ -60,12 +65,12 @@ interface PrintDocumentProps {
   onDone: () => void;
 }
 
-interface BaselineMetrics {
+export interface BaselineMetrics {
   baselineY: number;
   largeShiftY: number;
 }
 
-function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
+export function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
   if (typeof document === 'undefined') {
     return {
       baselineY: Math.round(lineHeight * 0.74),
@@ -120,51 +125,70 @@ function measurePrintBaselineMetrics(lineHeight: number): BaselineMetrics {
   };
 }
 
-function extractFontSizePx(raw: unknown): number | null {
-  if (typeof raw !== 'string') return null;
-  const match = raw.match(/(\d+(?:\.\d+)?)\s*px/i);
-  if (!match) return null;
-  const parsed = Number.parseFloat(match[1]);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function paragraphNeedsDoubleSpan(node: JSONContent): boolean {
-  if (!Array.isArray(node.content)) return false;
+function getParagraphLineSpan(node: JSONContent): 1 | 2 | 3 {
+  if (!Array.isArray(node.content)) return 1;
+  let maxFontSize = 0;
+  let hasTallMath = false;
   for (const child of node.content) {
     if (child.type === 'mathInline') {
       const latex = typeof child.attrs?.latex === 'string' ? child.attrs.latex : '';
-      if (isTallInlineLatex(latex)) return true;
+      if (isTallInlineLatex(latex)) hasTallMath = true;
+      const mathSize = extractFontSizePx(child.attrs?.fontSize);
+      if (mathSize !== null && mathSize > maxFontSize) maxFontSize = mathSize;
       continue;
     }
     if (Array.isArray(child.marks)) {
       for (const mark of child.marks) {
         if (mark.type === 'textStyle') {
           const size = extractFontSizePx(mark.attrs?.fontSize);
-          if (size !== null && size >= LARGE_FONT_SIZE_THRESHOLD) return true;
+          if (size !== null && size > maxFontSize) maxFontSize = size;
         }
       }
     }
   }
-  return false;
+  return computeParagraphLineSpan(maxFontSize, hasTallMath);
 }
 
-const PrintMathInline: React.FC<{latex: string}> = ({latex}) => {
+const PrintMathInline: React.FC<{latex: string; attrs?: Record<string, unknown>}> = ({
+  latex,
+  attrs,
+}) => {
   const ref = useRef<HTMLSpanElement>(null);
+  const format = sanitizeMathFormatAttrs(attrs);
+  const {style, classNames, dataMathTextFont} = buildMathDomAttributes(format, {
+    forDarkLift: false,
+    latex,
+  });
+
   useEffect(() => {
     if (!ref.current) return;
     renderLatexIntoElement(ref.current, latex, false);
-  }, [latex]);
+  }, [latex, format.fontFamily, format.fontSize, format.bold, format.italic, format.underline]);
 
   return (
-    <span className="ntb-math-inline" data-math-mode="inline">
-      <span ref={ref} />
+    <span
+      className={['ntb-math-inline', ...classNames].filter(Boolean).join(' ')}
+      style={style}
+      data-math-mode="inline"
+      data-math-text-font={dataMathTextFont}
+      data-underline={format.underline ? 'true' : undefined}
+    >
+      <span ref={ref} className="ntb-math-inline-inner" />
     </span>
   );
 };
 
-const PrintMathBlock: React.FC<{latex: string}> = ({latex}) => {
+const PrintMathBlock: React.FC<{latex: string; attrs?: Record<string, unknown>}> = ({
+  latex,
+  attrs,
+}) => {
   const outerRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
+  const format = sanitizeMathFormatAttrs(attrs);
+  const {style, classNames, dataMathTextFont} = buildMathDomAttributes(format, {
+    forDarkLift: false,
+    latex,
+  });
 
   useEffect(() => {
     const outer = outerRef.current;
@@ -174,10 +198,25 @@ const PrintMathBlock: React.FC<{latex: string}> = ({latex}) => {
     const naturalH = inner.offsetHeight;
     const lines = Math.max(2, Math.ceil((naturalH + 8) / A5_LINE_HEIGHT_PX));
     outer.style.height = `${lines * A5_LINE_HEIGHT_PX}px`;
-  }, [latex]);
+  }, [
+    latex,
+    format.fontFamily,
+    format.fontSize,
+    format.bold,
+    format.italic,
+    format.underline,
+    format.highlight,
+  ]);
 
   return (
-    <div ref={outerRef} className="ntb-math-block" data-math-mode="block">
+    <div
+      ref={outerRef}
+      className={['ntb-math-block', ...classNames].filter(Boolean).join(' ')}
+      style={style}
+      data-math-mode="block"
+      data-math-text-font={dataMathTextFont}
+      data-underline={format.underline ? 'true' : undefined}
+    >
       <div ref={innerRef} className="ntb-math-block-inner" />
     </div>
   );
@@ -270,7 +309,7 @@ function renderInlineNode(
 
   if (node.type === 'mathInline') {
     const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
-    return <PrintMathInline key={key} latex={latex} />;
+    return <PrintMathInline key={key} latex={latex} attrs={node.attrs} />;
   }
 
   if (node.type !== 'text' || typeof node.text !== 'string') {
@@ -356,7 +395,7 @@ function renderPageBlocks(
 
     if (block.type === 'mathBlock') {
       const latex = typeof block.attrs?.latex === 'string' ? block.attrs.latex : '';
-      return <PrintMathBlock key={key} latex={latex} />;
+      return <PrintMathBlock key={key} latex={latex} attrs={block.attrs} />;
     }
 
     if (block.type === 'codeBlock') {
@@ -375,7 +414,7 @@ function renderPageBlocks(
         Number.isFinite(rawIndent) && rawIndent >= 1 && rawIndent <= 8
           ? Math.floor(rawIndent)
           : undefined;
-      const doubleSpan = paragraphNeedsDoubleSpan(block);
+      const lineSpan = getParagraphLineSpan(block);
       const children = Array.isArray(block.content)
         ? block.content.map((child, cIdx) =>
             renderInlineNode(child, `${key}-c${cIdx}`, revealRedactions),
@@ -391,7 +430,7 @@ function renderPageBlocks(
           key={key}
           data-block-id={blockId}
           data-indent={indent ? String(indent) : undefined}
-          data-line-span={doubleSpan ? '2' : undefined}
+          data-line-span={lineSpan >= 2 ? String(lineSpan) : undefined}
         >
           {children && children.length > 0 ? children : null}
         </p>
@@ -727,7 +766,7 @@ const PrintFloatLayer: React.FC<{
   );
 };
 
-interface PrintSheetProps {
+export interface PrintSheetProps {
   page: NotebookPage;
   pageIndex: number;
   totalPages: number;
@@ -741,7 +780,7 @@ interface PrintSheetProps {
   getAssetUrl: (assetId: string) => string | null;
 }
 
-const PrintSheet: React.FC<PrintSheetProps> = ({
+export const PrintSheet: React.FC<PrintSheetProps> = ({
   page,
   pageIndex,
   totalPages,
